@@ -148,9 +148,9 @@ mod tests {
 
     #[test]
     fn the_engine_can_be_moved_to_another_thread() {
-        // The desktop app keeps the engine behind a mutex shared between
-        // threads, which needs the engine to be `Send`. This only compiles
-        // if it is.
+        // The desktop app moves the engine to the worker thread that owns
+        // it, which needs the engine to be `Send`. This only compiles if it
+        // is.
         fn assert_send<T: Send>() {}
         assert_send::<LlamaEngine>();
     }

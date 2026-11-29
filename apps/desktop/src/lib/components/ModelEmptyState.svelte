@@ -7,6 +7,7 @@
   import { i18n } from '../i18n'
 
   interface Props {
+    /** Where the model stands: none yet, or loading. */
     model: ModelState
     /** Asks for a model file and loads it. */
     onChooseModel: () => void

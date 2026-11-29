@@ -8,6 +8,7 @@
   import Markdown from './Markdown.svelte'
 
   interface Props {
+    /** The message to show. */
     message: ChatMessage
     /** Opens a web link in the user's browser. */
     onOpenLink: (url: string) => Promise<void>

@@ -102,10 +102,16 @@ fn failure(what: &str, error: impl std::fmt::Display) -> InferenceError {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::CString;
+    use std::ffi::{CString, NulError};
     use std::path::PathBuf;
 
     use super::*;
+
+    /// The error a text with a NUL character gives when it is turned into
+    /// a C string, as llama-cpp-2 does before calling llama.cpp.
+    fn nul_error() -> NulError {
+        CString::new("a\0b").unwrap_err()
+    }
 
     /// Checks the error is a generic engine failure that keeps the
     /// library's message for the logs.
@@ -135,6 +141,14 @@ mod tests {
     }
 
     #[test]
+    fn a_path_with_a_nul_character_is_a_model_it_cannot_read() {
+        assert_eq!(
+            LlamaModelLoadError::NullError(nul_error()).into_port_error(),
+            InferenceError::ModelNotFound
+        );
+    }
+
+    #[test]
     fn a_model_llama_cpp_fails_to_load_is_an_engine_failure() {
         assert_engine_failure_mentioning(
             LlamaModelLoadError::NullResult.into_port_error(),
@@ -161,6 +175,14 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_template_with_a_nul_character_is_unsupported() {
+        assert_eq!(
+            ChatTemplateError::NullError(nul_error()).into_port_error(),
+            InferenceError::UnsupportedChatTemplate
+        );
+    }
+
+    #[test]
     fn a_chat_template_llama_cpp_does_not_recognise_is_unsupported() {
         assert_eq!(
             ApplyChatTemplateError::FfiError(-1).into_port_error(),
@@ -177,11 +199,23 @@ mod tests {
     }
 
     #[test]
-    fn a_message_with_a_nul_character_is_an_engine_failure() {
-        let nul = CString::new("a\0b").unwrap_err();
+    fn a_template_that_cannot_take_a_text_or_give_one_back_is_an_engine_failure() {
+        let not_utf8 = String::from_utf8(vec![0xFF]).unwrap_err();
 
         assert_engine_failure_mentioning(
-            NewLlamaChatMessageError::NulError(nul).into_port_error(),
+            ApplyChatTemplateError::NulError(nul_error()).into_port_error(),
+            "nul byte",
+        );
+        assert_engine_failure_mentioning(
+            ApplyChatTemplateError::FromUtf8Error(not_utf8).into_port_error(),
+            "invalid utf-8",
+        );
+    }
+
+    #[test]
+    fn a_message_with_a_nul_character_is_an_engine_failure() {
+        assert_engine_failure_mentioning(
+            NewLlamaChatMessageError::NulError(nul_error()).into_port_error(),
             "nul byte",
         );
     }
@@ -207,6 +241,10 @@ mod tests {
         assert_engine_failure_mentioning(
             DecodeError::Unknown(-3).into_port_error(),
             "Decode Error -3",
+        );
+        assert_engine_failure_mentioning(
+            DecodeError::NTokensZero.into_port_error(),
+            "n_tokens == 0",
         );
     }
 

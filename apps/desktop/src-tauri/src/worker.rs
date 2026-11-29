@@ -212,10 +212,10 @@ impl<E: InferenceEngine> Worker<E> {
 }
 
 /// The code of a failed use case. An engine failure carries details that
-/// the code drops, so they are written to the standard error first.
+/// the code drops, so they are written to the log first.
 fn error_code(error: ApplicationError) -> ErrorCode {
     if let ApplicationError::Inference(InferenceError::EngineFailure(details)) = &error {
-        eprintln!("libria: inference engine failure: {details}");
+        tracing::error!("inference engine failure: {details}");
     }
     error.into()
 }
@@ -240,6 +240,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::logging::capture::log_of;
     use crate::{MessageView, RoleView};
 
     /// How long a test waits for a request that should be answered at once.
@@ -426,6 +427,17 @@ mod tests {
             worker.load_model(PathBuf::new()),
             Err(ErrorCode::InvalidModelPath)
         );
+    }
+
+    #[test]
+    fn the_details_of_an_engine_failure_are_logged_and_the_code_is_returned() {
+        let failure = InferenceError::EngineFailure("out of memory".to_owned());
+        let mut code = None;
+
+        let log = log_of(|| code = Some(error_code(failure.into())));
+
+        assert_eq!(code, Some(ErrorCode::EngineFailure));
+        assert!(log.contains("out of memory"), "log: {log:?}");
     }
 
     #[test]

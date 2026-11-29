@@ -173,4 +173,83 @@ mod tests {
             assert_eq!(serde_json::to_value(code).unwrap(), name);
         }
     }
+
+    /// Every code, in declaration order.
+    const EVERY_CODE: [ErrorCode; 13] = [
+        ErrorCode::EmptyMessage,
+        ErrorCode::InvalidModelPath,
+        ErrorCode::ModelNotFound,
+        ErrorCode::UnsupportedFormat,
+        ErrorCode::NoModelLoaded,
+        ErrorCode::ContextTooLong,
+        ErrorCode::MissingChatTemplate,
+        ErrorCode::UnsupportedChatTemplate,
+        ErrorCode::EmptyReply,
+        ErrorCode::Busy,
+        ErrorCode::EngineFailure,
+        ErrorCode::EngineStopped,
+        ErrorCode::Internal,
+    ];
+
+    /// Does nothing when run. Its `match` has no `_` arm, so a new variant
+    /// stops the build here: add it to `EVERY_CODE` above, and to
+    /// `ERROR_CODES` in src/lib/api.ts, which the test below compares.
+    fn reminder_to_list(code: ErrorCode) {
+        match code {
+            ErrorCode::EmptyMessage
+            | ErrorCode::InvalidModelPath
+            | ErrorCode::ModelNotFound
+            | ErrorCode::UnsupportedFormat
+            | ErrorCode::NoModelLoaded
+            | ErrorCode::ContextTooLong
+            | ErrorCode::MissingChatTemplate
+            | ErrorCode::UnsupportedChatTemplate
+            | ErrorCode::EmptyReply
+            | ErrorCode::Busy
+            | ErrorCode::EngineFailure
+            | ErrorCode::EngineStopped
+            | ErrorCode::Internal => {}
+        }
+    }
+
+    /// The codes listed in `ERROR_CODES`, the frontend's copy of this enum.
+    fn frontend_codes() -> Vec<String> {
+        // Read at compile time, so this test is rebuilt when api.ts changes.
+        let api = include_str!("../../src/lib/api.ts");
+        let start = api
+            .find("ERROR_CODES = [")
+            .expect("api.ts declares ERROR_CODES");
+        let list = &api[start..];
+        let end = list.find(']').expect("ERROR_CODES has an end");
+        // The codes are the quoted strings: every second piece between quotes.
+        list[..end]
+            .split('\'')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn the_frontend_lists_every_code_and_no_other() {
+        let mut backend: Vec<String> = EVERY_CODE
+            .into_iter()
+            .map(|code| {
+                reminder_to_list(code);
+                serde_json::to_value(code)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        let mut frontend = frontend_codes();
+        backend.sort();
+        frontend.sort();
+
+        assert_eq!(
+            frontend, backend,
+            "ERROR_CODES in src/lib/api.ts must list exactly the ErrorCode variants"
+        );
+    }
 }

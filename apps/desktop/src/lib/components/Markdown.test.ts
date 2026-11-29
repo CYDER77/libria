@@ -81,7 +81,8 @@ describe('a hostile reply', () => {
 
     expect(container.querySelector('script')).toBeNull()
     expect(container.querySelector('[onerror]')).toBeNull()
+    // Asserting that nothing ran would prove nothing here: jsdom never runs
+    // a script added through innerHTML, nor loads an image to fail it.
     expect(container.textContent).toContain('<script>window.pwned = true</script>')
-    expect('pwned' in window).toBe(false)
   })
 })

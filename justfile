@@ -51,5 +51,12 @@ web: web-deps
 dev: web-deps
     cd {{web_dir}} && npm run tauri dev
 
+# The executable lands in target/release/libria. No installer is made yet
+# (bundle.active is false in tauri.conf.json). Unlike `dev`, this build
+# applies the window's Content Security Policy.
+# Build the desktop app for release: optimised, with the frontend embedded.
+build: web-deps
+    cd {{web_dir}} && npm run tauri build
+
 # Everything a change must pass before it is committed.
 ci: fmt lint test web deny

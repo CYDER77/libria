@@ -67,8 +67,13 @@ export class ChatSession {
     return this.#model.status !== 'loading' && !this.#generating
   }
 
-  /** Asks the user for a model file and loads it. */
+  /** Asks the user for a model file and loads it, unless that cannot be done now. */
   async chooseModel(): Promise<void> {
+    // The worker would refuse it as busy, and the failed load would then
+    // claim that no model is loaded while one is still running.
+    if (!this.canChooseModel) {
+      return
+    }
     try {
       const path = await this.#backend.chooseModelFile()
       if (path !== null) {

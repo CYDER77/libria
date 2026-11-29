@@ -22,10 +22,15 @@ function pending(): { promise: Promise<void>; control: Pending } {
 export class FakeBackend implements Backend {
   /** What the file dialog returns; null plays a cancelled dialog. */
   dialogAnswer: string | null = '/home/user/models/qwen2.5-0.5b-instruct-q4_k_m.gguf'
+  /** Every path it was asked to load, oldest first. */
   readonly loads: string[] = []
+  /** Every message text it was asked to send, oldest first. */
   readonly sent: string[] = []
+  /** Every link it was asked to open, oldest first. */
   readonly opened: string[] = []
+  /** Every text it was asked to put on the clipboard, oldest first. */
   readonly copied: string[] = []
+  /** How many times it was asked to stop a reply. */
   stops = 0
   /** The chunk callback of the last message sent, kept after the reply ends. */
   lastOnChunk: ((chunk: string) => void) | null = null
@@ -75,10 +80,13 @@ export class FakeBackend implements Backend {
     }
   }
 
-  /** Ends the pending reply; the worker keeps what was streamed. */
-  finishReply({ interrupted = false } = {}): void {
+  /**
+   * Ends the pending reply. The worker keeps what was streamed, or `kept`
+   * when given, to play a worker whose text differs from what the screen saw.
+   */
+  finishReply({ interrupted = false, kept }: { interrupted?: boolean; kept?: string } = {}): void {
     if (this.#reply !== null) {
-      this.conversation.push({ role: 'assistant', text: this.#reply.text, interrupted })
+      this.conversation.push({ role: 'assistant', text: kept ?? this.#reply.text, interrupted })
       this.#reply.control.resolve()
       this.#reply = null
     }

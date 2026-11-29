@@ -76,6 +76,27 @@ describe('choosing a model', () => {
     expect(session.canChooseModel).toBe(false)
   })
 
+  it('ignores a second choice while a model is loading', async () => {
+    void session.chooseModel()
+    await flush()
+
+    void session.chooseModel()
+    await flush()
+
+    expect(backend.loads).toHaveLength(1)
+  })
+
+  it('ignores a new choice while a reply is being written, keeping the model', async () => {
+    await loadAModel()
+    void session.send('Bonjour')
+
+    void session.chooseModel()
+    await flush()
+
+    expect(backend.loads).toHaveLength(1)
+    expect(session.model).toEqual({ status: 'ready', file: 'qwen2.5-0.5b-instruct-q4_k_m.gguf' })
+  })
+
   it('reports an unexpected failure as internal', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {})
     backend.chooseModelFile = () => Promise.reject(new Error('IPC down'))
@@ -83,6 +104,16 @@ describe('choosing a model', () => {
     await session.chooseModel()
 
     expect(session.error).toBe('internal')
+  })
+})
+
+describe('sending before any model is ready', () => {
+  it('sends nothing and shows nothing', async () => {
+    void session.send('Bonjour')
+    await flush()
+
+    expect(backend.sent).toEqual([])
+    expect(session.messages).toEqual([])
   })
 })
 
@@ -95,6 +126,16 @@ describe('sending a message', () => {
     void session.send('Bonjour')
 
     expect(session.canSend).toBe(false)
+  })
+
+  it('sends nothing while a reply is being written', async () => {
+    void session.send('Bonjour')
+
+    void session.send('Encore')
+    await flush()
+
+    expect(backend.sent).toEqual(['Bonjour'])
+    expect(session.messages).toHaveLength(2)
   })
 
   it('shows the message and an empty reply being written', () => {
@@ -120,13 +161,14 @@ describe('sending a message', () => {
   it('replaces the streamed text with the conversation kept by the worker', async () => {
     const sending = session.send('Bonjour')
     backend.emit('Salut')
-    backend.finishReply()
+    // The worker holds more than the screen received: its version wins.
+    backend.finishReply({ kept: 'Salut !' })
     await sending
 
     expect(session.generating).toBe(false)
     expect(session.messages).toEqual([
       { role: 'user', text: 'Bonjour', interrupted: false, streaming: false },
-      { role: 'assistant', text: 'Salut', interrupted: false, streaming: false },
+      { role: 'assistant', text: 'Salut !', interrupted: false, streaming: false },
     ])
   })
 
@@ -188,6 +230,45 @@ describe('stopping a reply', () => {
       text: 'Il était une fois',
       interrupted: true,
     })
+  })
+})
+
+describe('when the worker cannot answer', () => {
+  beforeEach(loadAModel)
+
+  it('reports a conversation it cannot reload and ends the reply shown so far', async () => {
+    backend.getConversation = () => Promise.reject('engine_stopped')
+    const sending = session.send('Bonjour')
+    backend.emit('Sal')
+    backend.finishReply()
+    await sending
+
+    expect(session.error).toBe('engine_stopped')
+    expect(session.generating).toBe(false)
+    expect(session.messages.at(-1)).toEqual({
+      role: 'assistant',
+      text: 'Sal',
+      interrupted: false,
+      streaming: false,
+    })
+  })
+
+  it('keeps the reply’s own failure rather than the reload’s', async () => {
+    backend.getConversation = () => Promise.reject('engine_stopped')
+    const sending = session.send('Bonjour')
+    backend.failReply('context_too_long')
+    await sending
+
+    expect(session.error).toBe('context_too_long')
+  })
+
+  it('reports a stop request that failed', async () => {
+    backend.stopGeneration = () => Promise.reject('engine_stopped')
+    void session.send('Raconte une histoire')
+
+    await session.stop()
+
+    expect(session.error).toBe('engine_stopped')
   })
 })
 

@@ -6,8 +6,9 @@ use libria_domain::{GenerationParams, Message, ModelDescriptor};
 /// whatever library runs it. Every call blocks until it is done.
 ///
 /// Methods take `&mut self` because an engine holds the loaded model and
-/// runs one generation at a time. Sharing an engine between threads is the
-/// caller's job (a mutex in the desktop app), not this port's.
+/// runs one generation at a time. Deciding which thread drives the engine
+/// is the caller's job, not this port's: the desktop app gives it to one
+/// worker thread that owns it.
 pub trait InferenceEngine {
     /// Loads the model that later replies will use, in place of any model
     /// loaded before.

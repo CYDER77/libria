@@ -29,6 +29,13 @@ tauri-plugin-dialog = "2.8.4"
 # Opens the links of the model's replies in the default browser, outside the
 # app's window.
 tauri-plugin-opener = "2.7.3"
+# Writes the app's own log events (an engine failure's details), in the
+# same log as llama.cpp's messages, which libria-llama sends to `tracing`.
+tracing = "0.1.44"
+# Decides where the log goes (the standard error output) and what is kept.
+# Without it, every `tracing` event, llama.cpp's included, is dropped.
+# `env-filter` lets RUST_LOG ask for more detail than warnings and errors.
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # `v4` makes random identifiers, for the conversation.
 uuid = { workspace = true, features = ["v4"] }
 

@@ -115,10 +115,14 @@ impl Conversation {
     /// when no reply was started.
     pub fn interrupt_reply(&mut self, partial_text: impl Into<String>) -> Result<(), DomainError> {
         self.ensure_reply_in_progress()?;
-        // A blank partial text carries nothing worth keeping, and a blank
-        // message is not allowed, so that case only ends the reply.
-        if let Ok(message) = Message::interrupted_reply(partial_text) {
-            self.messages.push(message);
+        match Message::interrupted_reply(partial_text) {
+            Ok(message) => self.messages.push(message),
+            // A blank partial text carries nothing worth keeping, and a
+            // blank message is not allowed, so that case only ends the reply.
+            Err(DomainError::EmptyText) => {}
+            // Any other refusal is a broken rule the caller must hear about;
+            // the reply then stays in progress, as with `complete_reply`.
+            Err(other) => return Err(other),
         }
         self.reply_in_progress = false;
         Ok(())

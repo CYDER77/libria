@@ -18,6 +18,14 @@ It installs the npm packages if needed (`npm ci`), starts Vite on port
 1420, builds the Rust side and opens the window. The model runs on the
 CPU; GPU builds of the desktop app are not wired yet.
 
+```sh
+just build   # release build: target/release/libria, no installer yet
+```
+
+The release build embeds the frontend and applies the window's Content
+Security Policy, which `just dev` does not (see [Untrusted
+replies](#untrusted-replies)).
+
 Prerequisites, in addition to those of the repository README: Node.js
 with npm, and the system libraries of Tauri. On Arch Linux:
 
@@ -43,8 +51,9 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ worker th
   worker busy: a second load or send is refused at once with the `busy`
   code. `get_conversation` waits for the job to end; `stop_generation`
   sets a shared flag that the worker reads between two chunks.
-- **The logic is tested without a window**: `worker.rs`, `error_code.rs`
-  and `views.rs` are plain Rust, tested with `FakeEngine`.
+- **The logic is tested without a window**: `worker.rs`, `error_code.rs`,
+  `views.rs` and `logging.rs` are plain Rust, tested with `FakeEngine`
+  (and, for the log, with a damaged GGUF file read by the real engine).
   `tests/real_model.rs` runs the worker with the real engine
   (`just test-model`).
 
@@ -67,8 +76,17 @@ A failed command rejects with a stable code, never a text: `empty_message`,
 `unsupported_chat_template`, `empty_reply`, `busy`, `engine_failure`,
 `engine_stopped`, `internal`. The UI translates each one. The list lives
 in `src-tauri/src/error_code.rs` and is mirrored by hand in
-`src/lib/api.ts`. Details of an `engine_failure` are written to the
-standard error output.
+`src/lib/api.ts`; a test in `error_code.rs` fails when the two lists
+differ. Details of an `engine_failure` are written to the log.
+
+### Log
+
+`src-tauri/src/logging.rs` sends the log to the standard error output
+through `tracing`. llama.cpp's own messages arrive there too, since
+`libria-llama` forwards them; that is where the real reason a model
+failed to load is found ("bad GGUF version", "unknown model
+architecture"…). Only warnings and errors are kept by default;
+`RUST_LOG` asks for more, for example `RUST_LOG=info just dev`.
 
 ### The frontend
 
@@ -111,6 +129,16 @@ profile only. Images and styles are removed, since they could make the
 app fetch a remote URL; `![alt](url)` stays a plain link. A click on a
 link never navigates the window: `http` and `https` links open in the
 default browser, others do nothing.
+
+Behind those two barriers, the built app sets a strict Content Security
+Policy (`app.security.csp` in `src-tauri/tauri.conf.json`): scripts,
+styles and every other resource may come only from the app's own files,
+the page may connect only to the IPC channel of the Rust commands, and
+plugins, frames, form submissions and `<base>` are refused. Even markup
+that got past the sanitizer could then run no inline script and reach
+nothing outside the app. `src-tauri/tests/window_security.rs` checks the
+policy. Tauri injects it into the embedded page, so it applies to
+`just build` only: `just dev` loads the page from Vite without it.
 
 ### Translations
 

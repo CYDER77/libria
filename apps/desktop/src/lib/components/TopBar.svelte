@@ -8,6 +8,7 @@
   import LanguageSwitch from './LanguageSwitch.svelte'
 
   interface Props {
+    /** Where the model stands, shown next to the app's name. */
     model: ModelState
     /** Whether to show the model: not while the empty state shows it. */
     showModel: boolean

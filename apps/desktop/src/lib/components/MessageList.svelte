@@ -9,6 +9,7 @@
   import MessageItem from './MessageItem.svelte'
 
   interface Props {
+    /** The conversation, oldest message first. */
     messages: readonly ChatMessage[]
     /** Opens a web link in the user's browser. */
     onOpenLink: (url: string) => Promise<void>

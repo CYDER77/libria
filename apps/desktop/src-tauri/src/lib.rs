@@ -6,6 +6,7 @@
 
 mod commands;
 mod error_code;
+mod logging;
 mod views;
 mod worker;
 
@@ -19,6 +20,7 @@ use uuid::Uuid;
 
 /// Starts the app and blocks until its window is closed.
 pub fn run() -> tauri::Result<()> {
+    logging::init();
     let engine = LlamaEngine::new(LlamaSettings::default());
     // A single conversation, kept in memory only for now.
     let conversation_id = ConversationId::from_uuid(Uuid::new_v4());

@@ -27,6 +27,29 @@ Each reply re-reads the whole conversation in a fresh context. This is
 simple and always correct, but slower on long conversations than reusing
 the previous reply's work, which is a later optimisation.
 
+## Which models load
+
+Two things decide whether a GGUF chat model works, and both depend on the
+llama.cpp that `llama-cpp-2` bundles (0.1.161 today):
+
+- **Its architecture** (`general.architecture` in the file) must be one
+  llama.cpp knows. If not, loading fails as an `EngineFailure` and
+  llama.cpp's log says `unknown model architecture: '<name>'`. Example:
+  `lfm3`, known to llama.cpp since its v0.9.0, which no published
+  `llama-cpp-2` bundles yet.
+- **Its chat template** must be one that llama.cpp's built-in template
+  engine (`llama_chat_apply_template`) recognises. That engine does not
+  run the template's Jinja code: it looks for the markers of 54 known
+  formats (`<|im_start|>` for ChatML, `<start_of_turn>` for Gemma 1 to
+  3…) and writes the matching layout itself. An unrecognised template is
+  refused with `UnsupportedChatTemplate` when the model loads. Example:
+  Gemma 4, whose turns are marked `<|turn>` and `<turn|>`.
+
+llama.cpp's own Jinja engine lives in its `common` helper library, which
+this crate leaves out to keep the build short, and `llama-cpp-2` does not
+expose it to Rust anyway. [ROADMAP.md](../../ROADMAP.md) has the plan for
+both cases.
+
 ## Settings
 
 `LlamaSettings` is given to `LlamaEngine::new` and applies to every model the

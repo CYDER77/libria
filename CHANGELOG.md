@@ -113,6 +113,13 @@ The first release: chat with a local GGUF model in a desktop window.
   is refused as too long until the app restarts.
 - A reply cut short by `max_tokens` or by a full context window is
   recorded as complete, not as interrupted.
+- Models of an architecture unknown to the bundled llama.cpp (from
+  `llama-cpp-2` 0.1.161), such as LFM3, fail to load as an engine
+  failure; the log names the architecture.
+- Models whose chat format llama.cpp's built-in template engine does not
+  recognise, such as Gemma 4, are refused with
+  `unsupported_chat_template`: the Jinja template stored in the file is
+  not run.
 - The desktop app runs the model on the CPU only.
 - Generation settings use their defaults and cannot be changed.
 - No installer; tested on Arch Linux only.

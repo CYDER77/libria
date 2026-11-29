@@ -94,11 +94,25 @@ Version 0.1.0 is deliberately small. In particular:
 - **A reply cut short by a limit looks complete.** A reply stops at 2048
   tokens, or earlier when the context window is full; it is then shown
   as finished, not as "Stopped before the end".
+- **Some recent model families are refused.** LibrIA runs the llama.cpp
+  bundled with `llama-cpp-2` 0.1.161, which does not know every model
+  architecture. A model of a newer family, such as LFM3, fails to load
+  with "The inference engine failed", and the log says
+  `unknown model architecture: 'lfm3'`.
+- **Some chat templates are not recognised.** The conversation is laid
+  out with llama.cpp's built-in template engine. It does not run the
+  Jinja template stored in the model file: it recognises 54 known formats
+  (ChatML as used by Qwen, Llama 3, Mistral, Gemma 1 to 3, Phi, DeepSeek…)
+  by their markers. A model with a newer format, such as Gemma 4, is
+  refused when it loads with "The chat template of this model is not
+  supported".
 - **CPU only.** The inference adapter can use a GPU (`cuda` and `vulkan`
   features of `libria-llama`), but the desktop app does not enable them
   yet.
 - **Fixed settings.** Temperature, top_p and the reply length use their
   defaults (0.8, 0.95 and 2048 tokens); they cannot be changed yet.
+
+What is planned to lift these limits is listed in [ROADMAP.md](ROADMAP.md).
 
 ## Layout
 

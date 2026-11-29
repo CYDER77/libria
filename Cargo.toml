@@ -20,6 +20,13 @@ publish = false
 [workspace.dependencies]
 libria-domain = { path = "crates/libria-domain" }
 
+# External crates shared by several members, pinned here once.
+# Derives std::error::Error for the typed error enum of each crate.
+thiserror = "2.0.21"
+# Identifiers of domain entities. Default features only: parsing and
+# formatting, no random generation, so the domain stays free of I/O.
+uuid = "1.29.3"
+
 # Lints shared by every crate that opts in with `[lints] workspace = true`.
 # They turn the code rules of CLAUDE.md into compiler checks. `just lint`
 # runs clippy with `-D warnings`, so every "warn" below fails the build.

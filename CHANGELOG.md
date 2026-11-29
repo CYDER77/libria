@@ -13,3 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Shared package metadata and lints, pinned stable toolchain.
 - `just ci` pipeline: rustfmt, clippy, tests and cargo-deny.
 - Dual MIT / Apache-2.0 licence.
+- Domain model in `libria-domain`, validated at construction:
+  `Conversation` (turn-taking: no user message while a reply is in
+  progress; replies end complete or interrupted), `Message` and `Role`,
+  `GenerationParams` (temperature, top_p, max_tokens, seed with documented
+  ranges and defaults), `ModelDescriptor` and `ModelFormat` (GGUF), and
+  the `DomainError` enum.
+- Dependencies `thiserror` and `uuid`; `Unicode-3.0` added to the allowed
+  licences for `unicode-ident`.

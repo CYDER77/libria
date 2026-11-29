@@ -7,12 +7,14 @@
 // The domain must never need unsafe code; `forbid` cannot be overridden.
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-mod tests {
-    // Placeholder that proves the test pipeline runs for this crate.
-    // Remove it once the first real domain test exists.
-    #[test]
-    fn crate_is_wired_into_the_workspace() {
-        assert_eq!(env!("CARGO_PKG_NAME"), "libria-domain");
-    }
-}
+mod conversation;
+mod error;
+mod generation;
+mod message;
+mod model;
+
+pub use conversation::{Conversation, ConversationId};
+pub use error::DomainError;
+pub use generation::{GenerationParams, MaxTokens, Seed, Temperature, TopP};
+pub use message::{Message, Role};
+pub use model::{ModelDescriptor, ModelFormat};

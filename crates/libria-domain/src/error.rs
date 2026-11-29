@@ -1,0 +1,51 @@
+/// A domain rule that was broken. Each variant names one rule, so callers
+/// can react to it and the UI can pick a translated message for it.
+///
+/// The `#[error]` texts are for logs and developers only. User-visible
+/// text goes through the i18n layer, keyed on the variant.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DomainError {
+    /// A message text was empty or only whitespace.
+    #[error("message text is empty or only whitespace")]
+    EmptyText,
+    /// The conversation was asked for a new turn while the model was still
+    /// writing its reply.
+    #[error("a reply is in progress")]
+    ReplyInProgress,
+    /// A reply was completed or interrupted, but none had been started.
+    #[error("no reply is in progress")]
+    NoReplyInProgress,
+    /// A temperature was outside 0.0 to 2.0, or was NaN.
+    #[error("temperature must be between 0.0 and 2.0")]
+    InvalidTemperature,
+    /// A top_p was zero or below, above one, or NaN.
+    #[error("top_p must be above 0.0 and at most 1.0")]
+    InvalidTopP,
+    /// A max_tokens was zero.
+    #[error("max_tokens must be at least 1")]
+    InvalidMaxTokens,
+    /// A fixed seed used the value reserved to mean "random".
+    #[error("seed {} is reserved to mean a random seed", u32::MAX)]
+    ReservedSeed,
+    /// A model display name was empty or only whitespace.
+    #[error("model display name is empty or only whitespace")]
+    EmptyModelName,
+    /// A model file path was empty.
+    #[error("model file path is empty")]
+    EmptyModelPath,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_domain_error_is_a_standard_error_with_a_message() {
+        let error: &dyn std::error::Error = &DomainError::EmptyText;
+
+        assert_eq!(
+            error.to_string(),
+            "message text is empty or only whitespace"
+        );
+    }
+}

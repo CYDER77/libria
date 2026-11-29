@@ -15,15 +15,18 @@ ignore = []
 
 [licenses]
 # Allow-list of licences, kept to those actually present in the dependency
-# graph. Today the graph holds only our own crates, licensed
-# "MIT OR Apache-2.0". Before adding a dependency with another licence,
-# add that licence here with a one-line reason.
+# graph. Before adding a dependency with another licence, add that licence
+# here with a one-line reason.
 allow = [
     # MIT: permissive; requires keeping the copyright and licence notice.
     "MIT",
     # Apache-2.0: permissive; adds an explicit patent grant and requires
     # keeping notices and stating significant changes.
     "Apache-2.0",
+    # Unicode-3.0: permissive licence of the Unicode data tables embedded in
+    # unicode-ident (pulled in by thiserror's macros); only asks to keep
+    # the notice.
+    "Unicode-3.0",
 ]
 # Below this confidence, a licence file that cargo-deny cannot match to a
 # known text is reported instead of guessed.

@@ -8,12 +8,13 @@
 // overridden.
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-mod tests {
-    // Placeholder that proves the test pipeline runs for this crate.
-    // Remove it once the first real use-case test exists.
-    #[test]
-    fn crate_is_wired_into_the_workspace() {
-        assert_eq!(env!("CARGO_PKG_NAME"), "libria-application");
-    }
-}
+mod error;
+
+pub use error::ApplicationError;
+
+// Compiled for this crate's own tests, and for other crates only when they
+// enable the `test-support` feature, so fakes never ship in the app.
+#[cfg(any(test, feature = "test-support"))]
+pub mod fakes;
+pub mod ports;
+pub mod use_cases;

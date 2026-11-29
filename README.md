@@ -5,7 +5,7 @@ running locally. You pick a model file (GGUF first), open one or more
 conversations, and everything runs on your machine.
 
 **Status:** early development. The repository holds the workspace
-skeleton and the domain model; nothing is usable yet.
+skeleton, the domain model and the first use cases; nothing is usable yet.
 
 ## Layout
 
@@ -14,8 +14,10 @@ The code follows a hexagonal (ports and adapters) architecture:
 - `crates/libria-domain`: entities and business rules, no I/O:
   conversations and their turn-taking rules, messages, generation
   settings and model descriptors.
-- `crates/libria-application`: use cases and ports (traits), depends on
-  the domain only.
+- `crates/libria-application`: use cases (load a model, send a message
+  and stream the reply) and ports (traits, such as the inference engine),
+  depends on the domain only. In-memory fakes of the ports, for tests,
+  sit behind the `test-support` feature.
 
 Adapter crates and the desktop app will be added later.
 

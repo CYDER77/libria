@@ -21,3 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the `DomainError` enum.
 - Dependencies `thiserror` and `uuid`; `Unicode-3.0` added to the allowed
   licences for `unicode-ident`.
+- `InferenceEngine` port in `libria-application`: synchronous model
+  loading and streamed generation, cancelled between chunks by the
+  caller's sink, with the `InferenceError` enum.
+- Use cases `load_model` and `send_message`: the reply is streamed to the
+  caller, kept as interrupted when cancelled or when the engine fails,
+  and the conversation always ends ready for the next message.
+- `ApplicationError` enum, including `EmptyReply` for a reply with no text.
+- `FakeEngine` (scripted chunks, optional failure, recorded calls) behind
+  the new `test-support` feature.

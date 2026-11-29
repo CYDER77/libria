@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
-name = "libria"
+name = "libria-application"
+version = "0.1.0"
+dependencies = [
+ "libria-domain",
+]
+
+[[package]]
+name = "libria-domain"
 version = "0.1.0"

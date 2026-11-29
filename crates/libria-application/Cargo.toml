@@ -1,0 +1,13 @@
+[package]
+name = "libria-application"
+description = "LibrIA use cases and the ports (traits) that adapters implement."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libria-domain.workspace = true
+
+[lints]
+workspace = true

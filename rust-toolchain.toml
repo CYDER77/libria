@@ -1,0 +1,6 @@
+# Read by rustup: everyone building LibrIA uses the latest stable Rust with
+# the formatter and linter that `just ci` needs.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

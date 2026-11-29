@@ -1,0 +1,51 @@
+# cargo-deny configuration, run by `just deny`.
+# Reference: https://embarkstudios.github.io/cargo-deny/
+# Checks the whole dependency graph for security advisories, licences,
+# banned or duplicated crates, and untrusted sources.
+
+[advisories]
+# The RustSec database is fetched on each run, so this check needs network.
+# Fail on unmaintained or unsound crates we depend on directly (spelled
+# out because the default changed between cargo-deny versions).
+unmaintained = "workspace"
+unsound = "workspace"
+# A yanked version was withdrawn by its author, usually for a bug.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Allow-list of licences, kept to those actually present in the dependency
+# graph. Today the graph holds only our own crates, licensed
+# "MIT OR Apache-2.0". Before adding a dependency with another licence,
+# add that licence here with a one-line reason.
+allow = [
+    # MIT: permissive; requires keeping the copyright and licence notice.
+    "MIT",
+    # Apache-2.0: permissive; adds an explicit patent grant and requires
+    # keeping notices and stating significant changes.
+    "Apache-2.0",
+]
+# Below this confidence, a licence file that cargo-deny cannot match to a
+# known text is reported instead of guessed.
+confidence-threshold = 0.8
+# Fail when an allowed licence is no longer used, so the list stays minimal.
+unused-allowed-license = "deny"
+exceptions = []
+
+[bans]
+# Two versions of the same crate bloat the build; report it, decide case by case.
+multiple-versions = "warn"
+# A `*` version accepts any future release, breaking changes included.
+wildcards = "deny"
+# Path dependencies between our private crates have no version; that is fine.
+allow-wildcard-paths = true
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+# Only crates.io, no unknown registries or git repositories.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

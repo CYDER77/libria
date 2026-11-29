@@ -1,6 +1,43 @@
-[package]
-name = "libria"
+# Virtual workspace: this file has no [package] of its own. It lists the
+# crates and holds the settings they all share, so each crate's manifest
+# stays short and the rules cannot drift between crates.
+[workspace]
+# Resolver 3 (Rust 1.84+) picks dependency versions that are compatible
+# with our Rust version and is the default for edition 2024 packages.
+# A virtual workspace does not infer it from the edition, so we set it.
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
+# These crates make up one application and are not meant for crates.io.
+# Being "private" also lets cargo-deny accept path dependencies between them.
+publish = false
 
-[dependencies]
+# Internal crates, declared once so members can write `name.workspace = true`.
+[workspace.dependencies]
+libria-domain = { path = "crates/libria-domain" }
+
+# Lints shared by every crate that opts in with `[lints] workspace = true`.
+# They turn the code rules of CLAUDE.md into compiler checks. `just lint`
+# runs clippy with `-D warnings`, so every "warn" below fails the build.
+[workspace.lints.rust]
+# Unsafe is allowed only in adapter crates, one justified block at a time,
+# through a local `#[allow(unsafe_code)]`. "deny" (not "forbid") keeps that
+# escape hatch open; domain and application forbid it in their lib.rs.
+unsafe_code = "deny"
+# Every public item needs a doc comment.
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+# No unwrap/expect/panic outside tests (clippy.toml allows them in tests).
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+# `todo!()` and `unimplemented!()` are panics too.
+todo = "warn"
+unimplemented = "warn"
+# Each unsafe block must carry a `// SAFETY:` comment saying why it is sound.
+undocumented_unsafe_blocks = "warn"

@@ -19,6 +19,7 @@ publish = false
 # Internal crates, declared once so members can write `name.workspace = true`.
 [workspace.dependencies]
 libria-domain = { path = "crates/libria-domain" }
+libria-application = { path = "crates/libria-application" }
 
 # External crates shared by several members, pinned here once.
 # Derives std::error::Error for the typed error enum of each crate.

@@ -49,6 +49,15 @@ pub enum InferenceError {
     /// The conversation is longer than the model's context window.
     #[error("conversation is longer than the model's context window")]
     ContextTooLong,
+    /// The model file carries no chat template, so the engine cannot lay
+    /// out the conversation the way the model was trained to read it. This
+    /// is usually a base model rather than a chat (instruct) model.
+    #[error("the model file has no chat template")]
+    MissingChatTemplate,
+    /// The model file carries a chat template that this engine cannot
+    /// apply.
+    #[error("the model's chat template is not supported by this engine")]
+    UnsupportedChatTemplate,
     /// Any other failure of the engine. The text comes from the underlying
     /// library and is meant for logs, never shown as is.
     #[error("inference engine failure: {0}")]

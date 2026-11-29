@@ -30,3 +30,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ApplicationError` enum, including `EmptyReply` for a reply with no text.
 - `FakeEngine` (scripted chunks, optional failure, recorded calls) behind
   the new `test-support` feature.
+- `InferenceError::MissingChatTemplate` and
+  `InferenceError::UnsupportedChatTemplate`, for models whose chat
+  template is absent or cannot be applied.
+- `libria-llama` crate: `LlamaEngine`, the llama.cpp implementation of
+  `InferenceEngine` (through `llama-cpp-2`), and `LlamaSettings` (GPU
+  layers, context window). It starts the backend once per process, builds
+  the prompt from the GGUF chat template, streams valid UTF-8 even when a
+  character spans two tokens, stops on end of generation, `max_tokens`,
+  full context or cancellation, refuses a conversation longer than the
+  context window, and checks the model file before loading it.
+- Cargo features `cuda` and `vulkan` on `libria-llama`; CPU by default.
+- `just test-model` recipe for the tests that need a real model
+  (`LIBRIA_TEST_MODEL`); Qwen2.5-0.5B-Instruct suggested.
+- `BSD-3-Clause` (bindgen) and `ISC` (libloading) added to the allowed
+  licences; both are build-time dependencies of llama-cpp-2.
+
+### Changed
+
+- `just lint` and `just test` enable the `test-support` feature instead of
+  `--all-features`, so the GPU features are not built by `just ci`.

@@ -27,6 +27,13 @@ allow = [
     # unicode-ident (pulled in by thiserror's macros); only asks to keep
     # the notice.
     "Unicode-3.0",
+    # BSD-3-Clause: permissive; keep the notice and do not use the authors'
+    # names to promote the product. Used by bindgen, which generates the
+    # llama.cpp bindings at build time and does not ship in the app.
+    "BSD-3-Clause",
+    # ISC: permissive, equivalent to MIT. Used by libloading, through
+    # bindgen's clang-sys, at build time only.
+    "ISC",
 ]
 # Below this confidence, a licence file that cargo-deny cannot match to a
 # known text is reported instead of guessed.

@@ -1,0 +1,27 @@
+[package]
+name = "libria-llama"
+description = "LibrIA inference adapter: runs GGUF models with llama.cpp."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# CPU only by default. Each GPU feature compiles llama.cpp with that GPU
+# backend and needs its toolkit installed (see README.md).
+# NVIDIA GPUs.
+cuda = ["llama-cpp-2/cuda"]
+# Most GPUs (AMD, Intel, NVIDIA) through the Vulkan API.
+vulkan = ["llama-cpp-2/vulkan"]
+
+[dependencies]
+libria-application.workspace = true
+libria-domain.workspace = true
+# Safe Rust bindings to llama.cpp, which runs GGUF models. Its default
+# `common` feature (llama.cpp's helper library: JSON schemas, Jinja, ...)
+# is not used here and slows the build, so only `openmp` is kept: it lets
+# llama.cpp spread the work over all CPU cores.
+llama-cpp-2 = { version = "0.1.161", default-features = false, features = ["openmp"] }
+
+[lints]
+workspace = true

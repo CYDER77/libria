@@ -1,0 +1,91 @@
+# LibrIA desktop app
+
+The Tauri v2 shell that puts the use cases in a window. The frontend is
+Svelte 5 + TypeScript built by Vite (no SvelteKit); the Rust side lives in
+`src-tauri/` (crate `libria-desktop`, executable `libria`).
+
+For now the window shows a bare test page: choose a GGUF model, chat with
+it, stop a reply. The real UI design comes later.
+
+## Running it
+
+```sh
+just dev   # from the repository root
+```
+
+It installs the npm packages if needed (`npm ci`), starts Vite on port
+1420, builds the Rust side and opens the window. The model runs on the
+CPU; GPU builds of the desktop app are not wired yet.
+
+Prerequisites, in addition to those of the repository README: Node.js
+with npm, and the system libraries of Tauri. On Arch Linux:
+
+```sh
+sudo pacman -S --needed nodejs npm webkit2gtk-4.1 base-devel curl wget file \
+  openssl appmenu-gtk-module libappindicator-gtk3 librsvg xdotool
+```
+
+## How it works
+
+```
+Svelte page ──invoke──▶ Tauri command ──request──▶ worker thread
+     ▲                   (commands.rs)   (channel)   (worker.rs: engine
+     │                                               + conversation)
+     └───────── Channel<String>: reply chunks, in order ◀──┘
+```
+
+- **One worker thread** (`ChatWorker`) owns the inference engine and the
+  conversation. Commands post requests to it over a channel and wait for
+  its answer on Tauri's thread pool for blocking work, so the window never
+  freezes.
+- **One long job at a time.** Loading a model or writing a reply makes the
+  worker busy: a second load or send is refused at once with the `busy`
+  code. `get_conversation` waits for the job to end; `stop_generation`
+  sets a shared flag that the worker reads between two chunks.
+- **The logic is tested without a window**: `worker.rs`, `error_code.rs`
+  and `views.rs` are plain Rust, tested with `FakeEngine`.
+  `tests/real_model.rs` runs the worker with the real engine
+  (`just test-model`).
+
+### Commands
+
+| Command            | Arguments                           | Resolves with          |
+|--------------------|-------------------------------------|------------------------|
+| `load_model`       | `path`: string                      | nothing, once loaded   |
+| `send_message`     | `text`: string, `onChunk`: Channel  | nothing, once replied  |
+| `stop_generation`  | none                                | nothing, at once       |
+| `get_conversation` | none                                | `{ messages: [...] }`  |
+
+`src/lib/api.ts` wraps them with types.
+
+### Errors
+
+A failed command rejects with a stable code, never a text: `empty_message`,
+`invalid_model_path`, `model_not_found`, `unsupported_format`,
+`no_model_loaded`, `context_too_long`, `missing_chat_template`,
+`unsupported_chat_template`, `empty_reply`, `busy`, `engine_failure`,
+`engine_stopped`, `internal`. The UI translates each one. The list lives
+in `src-tauri/src/error_code.rs` and is mirrored by hand in
+`src/lib/api.ts`. Details of an `engine_failure` are written to the
+standard error output.
+
+### Translations
+
+Every visible text comes from `src/lib/i18n`: `en.ts` is the reference
+and `fr.ts` must have the same shape, which the type check enforces. The
+language is picked once from the system's preferred languages, English
+by default.
+
+### Permissions
+
+`src-tauri/capabilities/default.json` grants the window a single
+permission, `dialog:allow-open`, to show the file picker. LibrIA's own
+commands need no permission entry.
+
+## Dependency versions
+
+Tauri is held at 2.12 (Rust `tauri ~2.12.7`, npm `@tauri-apps/api` and
+`@tauri-apps/cli` `~2.12`): tauri 2.13 moved to version 0.19 of the GTK
+bindings, while `tauri-plugin-dialog` 2.8.4 still uses 0.18, and two
+versions of a native library cannot be linked into one program. Move all
+of them together once the plugin follows.

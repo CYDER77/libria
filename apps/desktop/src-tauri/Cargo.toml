@@ -1,0 +1,43 @@
+[package]
+name = "libria-desktop"
+description = "LibrIA desktop app: the Tauri shell that exposes the use cases to the UI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The executable is named after the app. It must differ from the library's
+# name (libria_desktop), or their debug files collide on Windows
+# (https://github.com/rust-lang/cargo/issues/8519).
+[[bin]]
+name = "libria"
+path = "src/main.rs"
+
+[dependencies]
+libria-application.workspace = true
+libria-domain.workspace = true
+libria-llama.workspace = true
+# Derives the serialization of what the commands send to the frontend.
+serde = { version = "1.0.229", features = ["derive"] }
+# The desktop shell: window, webview and the commands the frontend calls.
+# Held at 2.12 (`~`) because tauri-plugin-dialog 2.8.4 still uses GTK
+# bindings 0.18, while tauri 2.13 moved to 0.19 and the two cannot be
+# linked together. Move both once the plugin follows.
+tauri = { version = "~2.12.7", features = [] }
+# The native file picker, to choose a model file.
+tauri-plugin-dialog = "2.8.4"
+# `v4` makes random identifiers, for the conversation.
+uuid = { workspace = true, features = ["v4"] }
+
+[build-dependencies]
+# Checks tauri.conf.json and the capabilities at build time. Same release
+# line as tauri 2.12, so both use the same tauri-utils.
+tauri-build = { version = "~2.7.6", features = [] }
+
+[dev-dependencies]
+libria-application = { workspace = true, features = ["test-support"] }
+# Checks the JSON the frontend receives.
+serde_json = "1.0.154"
+
+[lints]
+workspace = true

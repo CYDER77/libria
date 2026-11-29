@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "What the main window may do beyond calling LibrIA's own commands (which need no permission): open the file picker to choose a model.",
+  "windows": ["main"],
+  "permissions": ["dialog:allow-open"]
+}

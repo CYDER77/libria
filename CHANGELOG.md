@@ -45,6 +45,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`LIBRIA_TEST_MODEL`); Qwen2.5-0.5B-Instruct suggested.
 - `BSD-3-Clause` (bindgen) and `ISC` (libloading) added to the allowed
   licences; both are build-time dependencies of llama-cpp-2.
+- `FakeEngine::requiring_a_loaded_model`, so a fake refuses to reply with
+  `NoModelLoaded` until a model has loaded, as a real engine does.
+- Desktop app in `apps/desktop` (Tauri 2.12, Svelte 5, TypeScript, Vite):
+  - `ChatWorker`: one thread owns the engine and the conversation; it
+    runs one long job (load or reply) at a time and refuses a second one
+    as busy; a stop flag interrupts a reply between two chunks.
+  - Commands `load_model`, `send_message` (streams the reply through a
+    Tauri channel), `stop_generation` and `get_conversation`; none blocks
+    the UI thread.
+  - `ErrorCode`: failures cross to the frontend as stable snake_case
+    codes, translated by the UI.
+  - A bare test page, with a typed English/French i18n layer.
+  - Minimal capabilities: only `dialog:allow-open`, for the file picker.
+  - Ignored tests running the worker with a real model, in
+    `just test-model`.
+- `just dev` starts the app; `just web` type-checks the frontend and
+  builds it, and runs in `just ci`.
+- Licences for Tauri's dependencies: `Zlib` and
+  `Apache-2.0 WITH LLVM-exception` allowed, `MPL-2.0` allowed for five
+  named crates only (Servo's CSS crates and option-ext).
 
 ### Changed
 

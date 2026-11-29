@@ -11,6 +11,8 @@ pub struct FakeEngine {
     chunks: Vec<String>,
     generate_failure: Option<InferenceError>,
     load_failure: Option<InferenceError>,
+    requires_loaded_model: bool,
+    model_loaded: bool,
     load_calls: Vec<ModelDescriptor>,
     generate_calls: Vec<GenerateCall>,
 }
@@ -42,6 +44,16 @@ impl FakeEngine {
         }
     }
 
+    /// The same engine, but it refuses to reply with
+    /// [`InferenceError::NoModelLoaded`] until a model has loaded
+    /// successfully, like a real engine does.
+    pub fn requiring_a_loaded_model(self) -> Self {
+        Self {
+            requires_loaded_model: true,
+            ..self
+        }
+    }
+
     /// An engine that fails to load any model with `error`.
     pub fn failing_to_load(error: InferenceError) -> Self {
         Self {
@@ -64,6 +76,7 @@ impl FakeEngine {
 impl InferenceEngine for FakeEngine {
     fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), InferenceError> {
         self.load_calls.push(model.clone());
+        self.model_loaded = self.load_failure.is_none();
         match &self.load_failure {
             Some(error) => Err(error.clone()),
             None => Ok(()),
@@ -80,6 +93,9 @@ impl InferenceEngine for FakeEngine {
             messages: messages.to_vec(),
             params,
         });
+        if self.requires_loaded_model && !self.model_loaded {
+            return Err(InferenceError::NoModelLoaded);
+        }
         for chunk in &self.chunks {
             if on_chunk(chunk).is_break() {
                 return Ok(());
@@ -157,6 +173,37 @@ mod tests {
             engine.load_model(&some_model()),
             Err(InferenceError::ModelNotFound)
         );
+    }
+
+    #[test]
+    fn when_told_to_it_refuses_to_reply_until_a_model_is_loaded() {
+        let mut engine = FakeEngine::replying(&["Hi"]).requiring_a_loaded_model();
+        let mut received = Vec::new();
+        let mut collect = |chunk: &str| {
+            received.push(chunk.to_owned());
+            ControlFlow::Continue(())
+        };
+
+        let before_loading = engine.generate(&[], GenerationParams::default(), &mut collect);
+        engine.load_model(&some_model()).unwrap();
+        let after_loading = engine.generate(&[], GenerationParams::default(), &mut collect);
+
+        assert_eq!(before_loading, Err(InferenceError::NoModelLoaded));
+        assert_eq!(after_loading, Ok(()));
+        assert_eq!(received, ["Hi"]);
+    }
+
+    #[test]
+    fn when_told_to_it_still_refuses_to_reply_after_a_failed_load() {
+        let mut engine =
+            FakeEngine::failing_to_load(InferenceError::ModelNotFound).requiring_a_loaded_model();
+
+        let _ = engine.load_model(&some_model());
+        let result = engine.generate(&[], GenerationParams::default(), &mut |_: &str| {
+            ControlFlow::Continue(())
+        });
+
+        assert_eq!(result, Err(InferenceError::NoModelLoaded));
     }
 
     #[test]

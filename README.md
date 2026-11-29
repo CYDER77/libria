@@ -5,8 +5,8 @@ running locally. You pick a model file (GGUF first), open one or more
 conversations, and everything runs on your machine.
 
 **Status:** early development. The repository holds the domain model,
-the first use cases and the llama.cpp inference adapter; there is no app
-to run yet.
+the first use cases, the llama.cpp inference adapter and a desktop shell
+whose bare test page can load a GGUF model and chat with it.
 
 ## Layout
 
@@ -22,13 +22,18 @@ The code follows a hexagonal (ports and adapters) architecture:
 - `crates/libria-llama`: inference adapter that runs GGUF models with
   llama.cpp, on the CPU or, with the `cuda` or `vulkan` feature, on the
   GPU. See its [README](crates/libria-llama/README.md).
+- `apps/desktop`: the Tauri desktop app. A worker thread owns the engine
+  and the conversation; thin Tauri commands pass it requests, and a
+  Svelte page drives them. See its [README](apps/desktop/README.md).
 
-Other adapter crates and the desktop app will be added later.
+Other adapter crates (storage, model hub) will be added later.
 
 ## Development
 
-Prerequisites: [rustup](https://rustup.rs/), [just](https://just.systems/)
-and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny). The Rust
+Prerequisites: [rustup](https://rustup.rs/), [just](https://just.systems/),
+[cargo-deny](https://github.com/EmbarkStudios/cargo-deny), Node.js with
+npm, and the system libraries of Tauri (see the
+[desktop README](apps/desktop/README.md)). The Rust
 version and components are pinned in `rust-toolchain.toml`. llama.cpp is
 compiled from source, which needs a C/C++ compiler, CMake and libclang:
 on Arch Linux, `sudo pacman -S --needed base-devel cmake clang` (other
@@ -37,7 +42,8 @@ setups and GPU builds: see the
 
 ```sh
 just              # list the recipes
-just ci           # format check, clippy, tests and cargo-deny
+just dev          # start the desktop app
+just ci           # format, clippy, tests, frontend checks and cargo-deny
 just test-model   # tests with a real model, read from LIBRIA_TEST_MODEL
 ```
 

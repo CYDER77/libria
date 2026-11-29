@@ -22,15 +22,34 @@ test:
     cargo test --workspace --features {{features}}
 
 # The model's path is read from LIBRIA_TEST_MODEL (crates/libria-llama/README.md
-# suggests one). Extra arguments go to cargo: `just test-model --features vulkan`.
+# suggests one). Extra arguments go to the libria-llama run only:
+# `just test-model --features vulkan`. The desktop run uses the CPU build.
 # Run the tests that need a real GGUF chat model.
 test-model *cargo_args:
     @test -n "${LIBRIA_TEST_MODEL:-}" || { echo "Set LIBRIA_TEST_MODEL to the path of a GGUF chat model (see crates/libria-llama/README.md)." >&2; exit 1; }
     cargo test -p libria-llama --test real_model {{cargo_args}} -- --ignored
+    cargo test -p libria-desktop --test real_model -- --ignored
 
 # Check advisories, licences, bans and sources of the dependency graph.
 deny:
     cargo deny check
 
+# The desktop app's frontend (Svelte, TypeScript, Vite) lives here.
+web_dir := "apps/desktop"
+
+# npm writes node_modules/.package-lock.json on each install, so a copy
+# newer than package-lock.json means the packages are up to date.
+# Install the frontend's npm packages, as package-lock.json pins them, when missing or stale.
+web-deps:
+    cd {{web_dir}} && { test node_modules/.package-lock.json -nt package-lock.json || npm ci; }
+
+# Type-check the frontend (svelte-check, tsc) and build its bundle.
+web: web-deps
+    cd {{web_dir}} && npm run check && npm run build
+
+# Start the desktop app; the frontend reloads on save, Rust rebuilds on save.
+dev: web-deps
+    cd {{web_dir}} && npm run tauri dev
+
 # Everything a change must pass before it is committed.
-ci: fmt lint test deny
+ci: fmt lint test web deny

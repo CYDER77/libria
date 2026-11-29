@@ -1,0 +1,44 @@
+import type { ErrorCode } from '../api'
+
+/**
+ * Every user-visible text of the UI, in English. This object is the
+ * reference: its shape is the `Messages` type that every other language
+ * must match, so a missing or extra text fails the type check. Texts with
+ * a variable part are functions.
+ */
+export const en = {
+  model: {
+    choose: 'Choose a model…',
+    fileFilter: 'GGUF models',
+    none: 'No model loaded.',
+    loading: (file: string) => `Loading ${file}…`,
+    loaded: (file: string) => `Model: ${file}`,
+  },
+  chat: {
+    you: 'You',
+    assistant: 'LibrIA',
+    interrupted: '(stopped)',
+    placeholder: 'Write a message…',
+    send: 'Send',
+    stop: 'Stop',
+  },
+  errors: {
+    empty_message: 'Write something before sending.',
+    invalid_model_path: 'This path does not point to a model file.',
+    model_not_found: 'The model file cannot be found or read.',
+    unsupported_format: 'This file is not a GGUF model.',
+    no_model_loaded: 'Choose a model first.',
+    context_too_long: 'The conversation is too long for this model.',
+    missing_chat_template:
+      'This model has no chat template. It is probably a base model: pick a chat (instruct) model.',
+    unsupported_chat_template: 'The chat template of this model is not supported.',
+    empty_reply: 'The model replied with no text.',
+    busy: 'Wait for the current task to finish.',
+    engine_failure: 'The inference engine failed. See the logs for details.',
+    engine_stopped: 'The inference engine has stopped. Restart LibrIA.',
+    internal: 'Something unexpected went wrong.',
+  } satisfies Record<ErrorCode, string>,
+}
+
+/** The shape every language's texts must have. */
+export type Messages = typeof en

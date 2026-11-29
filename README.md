@@ -5,8 +5,9 @@ running locally. You pick a model file (GGUF first), open one or more
 conversations, and everything runs on your machine.
 
 **Status:** early development. The repository holds the domain model,
-the first use cases, the llama.cpp inference adapter and a desktop shell
-whose bare test page can load a GGUF model and chat with it.
+the first use cases, the llama.cpp inference adapter and a desktop app
+with a chat screen: load a GGUF model and chat with it, in English or
+French.
 
 ## Layout
 
@@ -24,7 +25,7 @@ The code follows a hexagonal (ports and adapters) architecture:
   GPU. See its [README](crates/libria-llama/README.md).
 - `apps/desktop`: the Tauri desktop app. A worker thread owns the engine
   and the conversation; thin Tauri commands pass it requests, and a
-  Svelte page drives them. See its [README](apps/desktop/README.md).
+  Svelte chat screen drives them. See its [README](apps/desktop/README.md).
 
 Other adapter crates (storage, model hub) will be added later.
 

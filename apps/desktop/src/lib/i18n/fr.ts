@@ -2,20 +2,44 @@ import type { Messages } from './en'
 
 /** Every user-visible text of the UI, in French. */
 export const fr: Messages = {
+  app: {
+    name: 'LibrIA',
+  },
+  language: {
+    label: 'Langue',
+  },
   model: {
-    choose: 'Choisir un modèle…',
+    choose: 'Choisir un fichier .gguf…',
+    change: 'Changer de modèle',
     fileFilter: 'Modèles GGUF',
-    none: 'Aucun modèle chargé.',
+    emptyTitle: 'Choisissez un modèle pour commencer',
+    emptyBody:
+      'LibrIA fonctionne entièrement sur votre ordinateur. Choisissez un modèle de conversation (instruct) au format GGUF.',
     loading: (file) => `Chargement de ${file}…`,
-    loaded: (file) => `Modèle : ${file}`,
+    ready: 'Le modèle est prêt. Écrivez votre premier message.',
+    none: 'Aucun modèle chargé',
   },
   chat: {
+    conversation: 'Conversation',
     you: 'Vous',
     assistant: 'LibrIA',
-    interrupted: '(interrompu)',
+    writing: 'LibrIA écrit…',
+    interrupted: 'Interrompu avant la fin',
+    message: 'Message',
     placeholder: 'Écrivez un message…',
+    placeholderNoModel: 'Choisissez un modèle pour commencer à écrire',
+    hint: 'Entrée pour envoyer · Maj+Entrée pour aller à la ligne',
+    hintGenerating: 'Échap pour arrêter',
     send: 'Envoyer',
     stop: 'Arrêter',
+  },
+  code: {
+    copy: 'Copier',
+    copied: 'Copié',
+    copyFailed: 'Copie impossible',
+  },
+  common: {
+    dismiss: 'Fermer',
   },
   errors: {
     empty_message: 'Écrivez quelque chose avant d’envoyer.',

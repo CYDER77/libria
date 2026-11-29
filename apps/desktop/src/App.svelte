@@ -1,142 +1,93 @@
 <!--
-  Bare test page: pick a model, chat with it, stop a reply. It exercises the
-  four commands; the real UI design comes later.
+  The chat screen: top bar, then the conversation (or the invitation to
+  choose a model), then the field to write in. Every action goes through
+  a ChatSession; the Backend it uses is passed in, so tests can fake it.
 -->
 <script lang="ts">
-  import { open } from '@tauri-apps/plugin-dialog'
+  import type { Backend } from './lib/backend'
+  import { ChatSession } from './lib/chat/session.svelte'
+  import Composer from './lib/components/Composer.svelte'
+  import ErrorBanner from './lib/components/ErrorBanner.svelte'
+  import MessageList from './lib/components/MessageList.svelte'
+  import ModelEmptyState from './lib/components/ModelEmptyState.svelte'
+  import TopBar from './lib/components/TopBar.svelte'
+  import { i18n } from './lib/i18n'
 
-  import {
-    errorCode,
-    getConversation,
-    loadModel,
-    sendMessage,
-    stopGeneration,
-    type ErrorCode,
-    type MessageView,
-  } from './lib/api'
-  import { m } from './lib/i18n'
-
-  let messages = $state<MessageView[]>([])
-  let modelStatus = $state(m.model.none)
-  let loading = $state(false)
-  let replying = $state(false)
-  /** The message being answered, shown until the conversation is reloaded. */
-  let pending = $state<string | null>(null)
-  /** The reply streamed so far. */
-  let draft = $state('')
-  let input = $state('')
-  let error = $state<ErrorCode | null>(null)
-
-  function fileName(path: string): string {
-    return path.split(/[\\/]/).pop() ?? path
+  interface Props {
+    /** The system around the screen: Tauri in the app, a fake in tests. */
+    backend: Backend
   }
 
-  async function chooseModel() {
-    const path = await open({
-      multiple: false,
-      directory: false,
-      filters: [{ name: m.model.fileFilter, extensions: ['gguf'] }],
-    })
-    if (path === null) {
-      return
-    }
-    error = null
-    loading = true
-    modelStatus = m.model.loading(fileName(path))
-    try {
-      await loadModel(path)
-      modelStatus = m.model.loaded(fileName(path))
-    } catch (rejection) {
-      error = errorCode(rejection)
-      modelStatus = m.model.none
-    } finally {
-      loading = false
-    }
-  }
+  let { backend }: Props = $props()
 
-  async function send(event: SubmitEvent) {
-    event.preventDefault()
-    error = null
-    pending = input
-    input = ''
-    draft = ''
-    replying = true
-    // Ignores any chunk that would arrive after the reply has ended.
-    let streaming = true
-    try {
-      await sendMessage(pending, (chunk) => {
-        if (streaming) {
-          draft += chunk
-        }
-      })
-    } catch (rejection) {
-      error = errorCode(rejection)
-    } finally {
-      streaming = false
-      replying = false
-      await reloadConversation()
-      pending = null
-      draft = ''
-    }
-  }
+  // The backend is fixed for the life of the screen: reading it once is intended.
+  // svelte-ignore state_referenced_locally
+  const session = new ChatSession(backend)
 
-  /** The worker's conversation is the reference: it replaces what was streamed. */
-  async function reloadConversation() {
-    try {
-      messages = (await getConversation()).messages
-    } catch (rejection) {
-      error = errorCode(rejection)
-    }
-  }
+  const showEmptyState = $derived(
+    session.messages.length === 0 && session.model.status !== 'ready',
+  )
 </script>
 
-<main>
-  <header>
-    <button onclick={chooseModel} disabled={loading || replying}>{m.model.choose}</button>
-    <span>{modelStatus}</span>
-  </header>
+<div class="app">
+  <TopBar
+    model={session.model}
+    showModel={!showEmptyState}
+    canChooseModel={session.canChooseModel}
+    onChooseModel={() => session.chooseModel()}
+  />
 
-  <ol>
-    {#each messages as message, index (index)}
-      <li>
-        <strong>{message.role === 'user' ? m.chat.you : m.chat.assistant}</strong>
-        <p>{message.text}</p>
-        {#if message.interrupted}<em>{m.chat.interrupted}</em>{/if}
-      </li>
-    {/each}
-    {#if pending !== null}
-      <li>
-        <strong>{m.chat.you}</strong>
-        <p>{pending}</p>
-      </li>
-      <li>
-        <strong>{m.chat.assistant}</strong>
-        <p>{draft}</p>
-      </li>
+  <main class="main">
+    {#if showEmptyState}
+      <ModelEmptyState model={session.model} onChooseModel={() => session.chooseModel()} />
+    {:else if session.messages.length === 0}
+      <p class="ready">{i18n.m.model.ready}</p>
+    {:else}
+      <MessageList
+        messages={session.messages}
+        onOpenLink={(url) => backend.openLink(url)}
+        onCopy={(text) => backend.copyText(text)}
+      />
     {/if}
-  </ol>
+  </main>
 
-  {#if error !== null}
-    <p role="alert">{m.errors[error]}</p>
-  {/if}
-
-  <form onsubmit={send}>
-    <textarea bind:value={input} placeholder={m.chat.placeholder} rows="3"></textarea>
-    <button type="submit" disabled={loading || replying}>{m.chat.send}</button>
-    <button type="button" onclick={stopGeneration} disabled={!replying}>{m.chat.stop}</button>
-  </form>
-</main>
+  <footer class="footer">
+    {#if session.error !== null}
+      <div class="error">
+        <ErrorBanner code={session.error} onDismiss={() => session.dismissError()} />
+      </div>
+    {/if}
+    <Composer
+      enabled={session.model.status === 'ready'}
+      generating={session.generating}
+      onSend={(text) => session.send(text)}
+      onStop={() => session.stop()}
+    />
+  </footer>
+</div>
 
 <style>
-  main {
-    max-width: 50rem;
-    margin: 0 auto;
-    font-family: system-ui, sans-serif;
+  .app {
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    height: 100%;
   }
-  p {
-    white-space: pre-wrap;
+
+  .main {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
   }
-  textarea {
+
+  .ready {
     width: 100%;
+    max-width: var(--column);
+    margin: auto;
+    padding: 0 1.5rem;
+    color: var(--text-muted);
+  }
+
+  .error {
+    padding: 0.75rem 1.5rem 0;
   }
 </style>

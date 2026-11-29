@@ -43,9 +43,9 @@ web_dir := "apps/desktop"
 web-deps:
     cd {{web_dir}} && { test node_modules/.package-lock.json -nt package-lock.json || npm ci; }
 
-# Type-check the frontend (svelte-check, tsc) and build its bundle.
+# Type-check the frontend (svelte-check, tsc), run its tests (Vitest) and build its bundle.
 web: web-deps
-    cd {{web_dir}} && npm run check && npm run build
+    cd {{web_dir}} && npm run check && npm test && npm run build
 
 # Start the desktop app; the frontend reloads on save, Rust rebuilds on save.
 dev: web-deps

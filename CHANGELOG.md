@@ -65,8 +65,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Licences for Tauri's dependencies: `Zlib` and
   `Apache-2.0 WITH LLVM-exception` allowed, `MPL-2.0` allowed for five
   named crates only (Servo's CSS crates and option-ext).
+- Chat screen in the desktop app (Svelte 5), replacing the test page:
+  - an empty state inviting to choose a `.gguf` file (native dialog,
+    filtered), a loading indicator, then the model's file name in the
+    top bar with a button to change it;
+  - the conversation with names in the left margin and streamed replies;
+    it follows new text unless the user has scrolled up, and comes back
+    down when the user sends a message;
+  - a field where Enter sends and Shift+Enter starts a new line (not
+    while an input method composes); Stop (or Escape) replaces Send
+    while a reply is written;
+  - replies rendered as Markdown (markdown-it, raw HTML off, images off)
+    and sanitized with DOMPurify; code blocks with their language and a
+    copy button; web links open in the default browser;
+  - English and French texts switchable at run time, the system
+    language by default, the choice remembered; error codes translated;
+  - light and dark themes following the system, visible keyboard focus
+    everywhere, reduced motion respected.
+- `ChatSession` (the screen's state and actions) and the `Backend`
+  interface it talks through: `tauriBackend` in the app, `FakeBackend`
+  in tests.
+- Frontend tests with Vitest, Testing Library and jsdom, run by
+  `just web` and therefore `just ci`.
+- `tauri-plugin-opener` 2.7, allowed to open `http` and `https` URLs
+  only (`opener:allow-open-url` with a scope).
 
 ### Changed
 
 - `just lint` and `just test` enable the `test-support` feature instead of
   `--all-features`, so the GPU features are not built by `just ci`.
+- `just web` also runs the frontend tests.
+- The i18n layer is reactive (`i18n.m`, `i18n.locale`) instead of a
+  language fixed at start-up.

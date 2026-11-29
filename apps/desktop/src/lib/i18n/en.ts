@@ -7,20 +7,44 @@ import type { ErrorCode } from '../api'
  * a variable part are functions.
  */
 export const en = {
+  app: {
+    name: 'LibrIA',
+  },
+  language: {
+    label: 'Language',
+  },
   model: {
-    choose: 'Choose a model…',
+    choose: 'Choose a .gguf file…',
+    change: 'Change model',
     fileFilter: 'GGUF models',
-    none: 'No model loaded.',
+    emptyTitle: 'Choose a model to begin',
+    emptyBody:
+      'LibrIA runs entirely on your computer. Pick a chat (instruct) model in GGUF format.',
     loading: (file: string) => `Loading ${file}…`,
-    loaded: (file: string) => `Model: ${file}`,
+    ready: 'The model is ready. Write your first message.',
+    none: 'No model loaded',
   },
   chat: {
+    conversation: 'Conversation',
     you: 'You',
     assistant: 'LibrIA',
-    interrupted: '(stopped)',
+    writing: 'LibrIA is writing…',
+    interrupted: 'Stopped before the end',
+    message: 'Message',
     placeholder: 'Write a message…',
+    placeholderNoModel: 'Choose a model to start writing',
+    hint: 'Enter to send · Shift+Enter for a new line',
+    hintGenerating: 'Escape to stop',
     send: 'Send',
     stop: 'Stop',
+  },
+  code: {
+    copy: 'Copy',
+    copied: 'Copied',
+    copyFailed: 'Could not copy',
+  },
+  common: {
+    dismiss: 'Dismiss',
   },
   errors: {
     empty_message: 'Write something before sending.',

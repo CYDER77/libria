@@ -2,6 +2,11 @@
 // The types below mirror the Rust ones by hand: keep both sides in sync.
 
 import { Channel, invoke } from '@tauri-apps/api/core'
+import { open } from '@tauri-apps/plugin-dialog'
+import { openUrl } from '@tauri-apps/plugin-opener'
+
+import type { Backend } from './backend'
+import { i18n } from './i18n'
 
 /** Why a command failed. Mirrors `ErrorCode` in src-tauri/src/error_code.rs. */
 export const ERROR_CODES = [
@@ -76,4 +81,29 @@ export function stopGeneration(): Promise<void> {
 /** The conversation so far; asked during a reply, resolves once it ends. */
 export function getConversation(): Promise<ConversationView> {
   return invoke('get_conversation')
+}
+
+/** Asks the user for a GGUF file with the system's file dialog. */
+function chooseModelFile(): Promise<string | null> {
+  return open({
+    multiple: false,
+    directory: false,
+    filters: [{ name: i18n.m.model.fileFilter, extensions: ['gguf'] }],
+  })
+}
+
+/**
+ * The real Backend: LibrIA's commands, the dialog and opener plugins, and
+ * the webview's clipboard. Not unit-tested: it only forwards to Tauri.
+ */
+export const tauriBackend: Backend = {
+  chooseModelFile,
+  loadModel,
+  sendMessage,
+  stopGeneration,
+  getConversation,
+  // The opener plugin only lets http and https through
+  // (src-tauri/capabilities/default.json).
+  openLink: (url) => openUrl(url),
+  copyText: (text) => navigator.clipboard.writeText(text),
 }

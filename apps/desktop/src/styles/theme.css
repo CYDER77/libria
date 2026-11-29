@@ -1,0 +1,143 @@
+/*
+  LibrIA's look: one set of design tokens, a light "paper" palette and a
+  dark "ink" one, picked by the system setting (prefers-color-scheme).
+  Components read only these variables, never a raw colour.
+*/
+
+:root {
+  color-scheme: light dark;
+
+  --bg: #f7f5f0;
+  --surface: #fdfcf9;
+  --surface-sunken: #efebe3;
+  --text: #24221e;
+  --text-muted: #6b665c;
+  --border: #e2ddd3;
+  --border-strong: #cdc6b8;
+  --accent: #2f6b66;
+  --accent-hover: #24534f;
+  --accent-contrast: #ffffff;
+  --accent-soft: rgb(47 107 102 / 0.1);
+  --code-bg: #f1eee7;
+  --danger: #9e3a2a;
+  --danger-bg: #f8eae6;
+  --danger-border: #eac8bf;
+  --focus: #2f6b66;
+  --shadow: 0 1px 2px rgb(36 34 30 / 0.06), 0 4px 16px rgb(36 34 30 / 0.06);
+
+  --font-ui:
+    system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Cantarell, Ubuntu, sans-serif;
+  --font-mono:
+    ui-monospace, 'SFMono-Regular', 'JetBrains Mono', 'Cascadia Code', 'DejaVu Sans Mono',
+    Menlo, Consolas, monospace;
+
+  --radius: 10px;
+  --radius-small: 6px;
+  --column: 46rem;
+  --gutter: 7rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15171a;
+    --surface: #1b1e22;
+    --surface-sunken: #202429;
+    --text: #e7e4dd;
+    --text-muted: #9d988e;
+    --border: #2a2e34;
+    --border-strong: #3b4048;
+    --accent: #86c6be;
+    --accent-hover: #a5d7d0;
+    --accent-contrast: #0f1f1d;
+    --accent-soft: rgb(134 198 190 / 0.12);
+    --code-bg: #1e2126;
+    --danger: #f0a596;
+    --danger-bg: #2d1c19;
+    --danger-border: #573129;
+    --focus: #86c6be;
+    --shadow: 0 1px 2px rgb(0 0 0 / 0.3), 0 4px 16px rgb(0 0 0 / 0.25);
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 16px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+#app {
+  height: 100%;
+}
+
+button,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+::selection {
+  background: var(--accent-soft);
+}
+
+/* Keyboard focus is always visible, and only drawn for the keyboard. */
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* Read by screen readers, invisible on screen. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* A small turning ring, for work that takes a while (loading a model). */
+.spinner {
+  display: inline-block;
+  flex: none;
+  width: 0.9rem;
+  height: 0.9rem;
+  border: 2px solid var(--border-strong);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.9s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

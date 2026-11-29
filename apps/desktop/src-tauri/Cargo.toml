@@ -26,6 +26,9 @@ serde = { version = "1.0.229", features = ["derive"] }
 tauri = { version = "~2.12.7", features = [] }
 # The native file picker, to choose a model file.
 tauri-plugin-dialog = "2.8.4"
+# Opens the links of the model's replies in the default browser, outside the
+# app's window.
+tauri-plugin-opener = "2.7.3"
 # `v4` makes random identifiers, for the conversation.
 uuid = { workspace = true, features = ["v4"] }
 

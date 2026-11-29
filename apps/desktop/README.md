@@ -4,8 +4,9 @@ The Tauri v2 shell that puts the use cases in a window. The frontend is
 Svelte 5 + TypeScript built by Vite (no SvelteKit); the Rust side lives in
 `src-tauri/` (crate `libria-desktop`, executable `libria`).
 
-For now the window shows a bare test page: choose a GGUF model, chat with
-it, stop a reply. The real UI design comes later.
+The window holds one chat screen: choose a GGUF model, chat with it,
+stop a reply. Replies are rendered as Markdown; the UI speaks English and
+French and follows the system's light or dark theme.
 
 ## Running it
 
@@ -69,18 +70,78 @@ in `src-tauri/src/error_code.rs` and is mirrored by hand in
 `src/lib/api.ts`. Details of an `engine_failure` are written to the
 standard error output.
 
+### The frontend
+
+```
+src/
+  App.svelte               the screen: top bar, conversation, field
+  main.ts                  mounts App with the real backend
+  styles/theme.css         colours (light and dark), fonts, focus ring
+  lib/
+    api.ts                 typed commands, error codes, tauriBackend
+    backend.ts             Backend: what the screen asks of the system
+    chat/session.svelte.ts ChatSession: the screen's state and actions
+    markdown.ts            Markdown to safe HTML
+    autoscroll.ts          the auto-scroll rule
+    i18n/                  texts in English and French
+    components/            TopBar, LanguageSwitch, ModelEmptyState,
+                           MessageList, MessageItem, Markdown,
+                           ErrorBanner, Composer
+    testing/               FakeBackend, for tests
+```
+
+- **Components hold no rule.** `ChatSession` decides what happens (load,
+  send, stream, stop, errors); it reaches Tauri only through the
+  `Backend` interface, so it is tested with `FakeBackend`, without a
+  window. `tauriBackend` (in `api.ts`) only forwards to Tauri and is not
+  unit-tested.
+- **The worker's conversation is the reference.** Chunks are shown as they
+  arrive; once a reply ends, the screen reloads the conversation from the
+  worker.
+- **Auto-scroll.** The list follows new text while the user is within
+  48 px of its bottom; once they scroll up, it stays still until they
+  come back down or send a message.
+
+### Untrusted replies
+
+What the model writes is untrusted. `lib/markdown.ts` renders it with
+markdown-it with raw HTML off (an HTML tag in a reply shows as text) and
+then cleans the result with DOMPurify, the reference HTML sanitizer, HTML
+profile only. Images and styles are removed, since they could make the
+app fetch a remote URL; `![alt](url)` stays a plain link. A click on a
+link never navigates the window: `http` and `https` links open in the
+default browser, others do nothing.
+
 ### Translations
 
 Every visible text comes from `src/lib/i18n`: `en.ts` is the reference
-and `fr.ts` must have the same shape, which the type check enforces. The
-language is picked once from the system's preferred languages, English
-by default.
+and `fr.ts` must have the same shape, which the type check enforces.
+`i18n.m` holds the texts of the current language; setting `i18n.locale`
+switches every text at once, updates `<html lang>` and remembers the
+choice in the webview's local storage. Without a stored choice, the
+language comes from the system's preferred languages, English by
+default.
+
+### Theme
+
+`src/styles/theme.css` defines every colour twice, light and dark, and
+picks one with `prefers-color-scheme`. On Linux, Tauri reads the
+desktop's colour-scheme setting (through the XDG portal) and passes it
+on to the webview, so the dark theme follows GNOME's.
+
+### Tests
+
+`npm test` (run by `just web` and `just ci`) runs the frontend tests with
+Vitest, Testing Library and jsdom. They sit next to the code they test
+(`*.test.ts`).
 
 ### Permissions
 
-`src-tauri/capabilities/default.json` grants the window a single
-permission, `dialog:allow-open`, to show the file picker. LibrIA's own
-commands need no permission entry.
+`src-tauri/capabilities/default.json` grants the window two permissions:
+`dialog:allow-open`, to show the file picker, and
+`opener:allow-open-url` restricted to `http://*` and `https://*`, to open
+links in the default browser (no other scheme, no other application).
+LibrIA's own commands need no permission entry.
 
 ## Dependency versions
 
@@ -89,3 +150,5 @@ Tauri is held at 2.12 (Rust `tauri ~2.12.7`, npm `@tauri-apps/api` and
 bindings, while `tauri-plugin-dialog` 2.8.4 still uses 0.18, and two
 versions of a native library cannot be linked into one program. Move all
 of them together once the plugin follows.
+`tauri-plugin-opener` 2.7.3 needs only `tauri ^2.12`, so it does not
+change this.

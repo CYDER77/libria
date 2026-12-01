@@ -7,14 +7,16 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use libria_application::ApplicationError;
-use libria_application::ports::{InferenceEngine, InferenceError};
+use libria_application::ports::{
+    Clock, ConversationRepository, IdGenerator, InferenceEngine, InferenceError,
+};
 use libria_application::use_cases;
-use libria_domain::{Conversation, ConversationId, GenerationParams, ModelDescriptor, ModelFormat};
+use libria_domain::{ConversationId, GenerationParams, ModelDescriptor, ModelFormat};
 
 use crate::{ConversationView, ErrorCode};
 
 /// A handle to the thread that owns the inference engine and the
-/// conversation, so that the slow work (loading a model, writing a reply)
+/// conversations, so that the slow work (loading a model, writing a reply)
 /// never runs on the thread that draws the window.
 ///
 /// Every method waits for the worker's answer, except
@@ -50,23 +52,29 @@ enum Request {
         answer: Sender<Result<(), ErrorCode>>,
     },
     GetConversation {
-        answer: Sender<ConversationView>,
+        answer: Sender<Result<ConversationView, ErrorCode>>,
     },
 }
 
 impl ChatWorker {
-    /// Starts the worker thread, which takes `engine` and an empty
-    /// conversation identified by `conversation_id`. Fails only when the
-    /// operating system cannot start a thread.
-    pub fn spawn<E>(engine: E, conversation_id: ConversationId) -> io::Result<Self>
-    where
-        E: InferenceEngine + Send + 'static,
-    {
+    /// Starts the worker thread, which takes the engine, and the
+    /// repository, clock and id generator that keep the conversations. The
+    /// first message starts a conversation. Fails only when the operating
+    /// system cannot start a thread.
+    pub fn spawn(
+        engine: impl InferenceEngine + Send + 'static,
+        repository: impl ConversationRepository + Send + 'static,
+        clock: impl Clock + Send + 'static,
+        ids: impl IdGenerator + Send + 'static,
+    ) -> io::Result<Self> {
         let (requests, inbox) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let worker = Worker {
-            engine,
-            conversation: Conversation::new(conversation_id),
+            engine: Box::new(engine),
+            repository: Box::new(repository),
+            clock: Box::new(clock),
+            ids: Box::new(ids),
+            open: None,
             stop: Arc::clone(&stop),
         };
         thread::Builder::new()
@@ -86,10 +94,10 @@ impl ChatWorker {
         self.run_job(|answer| Request::LoadModel { model, answer })
     }
 
-    /// Appends the user's `text` to the conversation and has the model
-    /// reply, handing each piece of the reply to `on_chunk` as soon as it
-    /// is written. Returns once the reply has ended: finished, stopped or
-    /// failed.
+    /// Appends the user's `text` to the open conversation, started first if
+    /// there is none, and has the model reply, handing each piece of the
+    /// reply to `on_chunk` as soon as it is written. Returns once the reply
+    /// has ended: finished, stopped or failed.
     pub fn send_message(
         &self,
         text: String,
@@ -110,10 +118,10 @@ impl ChatWorker {
         self.stop.store(true, Ordering::SeqCst);
     }
 
-    /// The conversation so far. Asked during a long job, it is answered
-    /// once that job ends.
+    /// The open conversation so far, empty before the first message. Asked
+    /// during a long job, it is answered once that job ends.
     pub fn conversation(&self) -> Result<ConversationView, ErrorCode> {
-        self.ask(|answer| Request::GetConversation { answer })
+        self.ask(|answer| Request::GetConversation { answer })?
     }
 
     /// Posts a long job unless one is already running, and waits for its
@@ -149,14 +157,23 @@ impl ChatWorker {
 }
 
 /// What lives on the worker thread. Only that thread touches the engine
-/// and the conversation, so they need no lock.
-struct Worker<E> {
-    engine: E,
-    conversation: Conversation,
+/// and the conversations, so they need no lock.
+///
+/// The ports are boxed trait objects (`Box<dyn …>`) rather than generic
+/// parameters: the use cases take them as `dyn` anyway, and the struct
+/// stays readable with four of them.
+struct Worker {
+    engine: Box<dyn InferenceEngine + Send>,
+    repository: Box<dyn ConversationRepository + Send>,
+    clock: Box<dyn Clock + Send>,
+    ids: Box<dyn IdGenerator + Send>,
+    /// The conversation the screen shows, once the first message has
+    /// started it. Only its id: the repository holds the conversation.
+    open: Option<ConversationId>,
     stop: Arc<AtomicBool>,
 }
 
-impl<E: InferenceEngine> Worker<E> {
+impl Worker {
     /// Handles requests one at a time until every handle is dropped.
     fn run(mut self, inbox: Receiver<Request>) {
         for request in inbox {
@@ -179,16 +196,17 @@ impl<E: InferenceEngine> Worker<E> {
                 let _ = answer.send(self.send_message(&text, on_chunk));
             }
             Request::GetConversation { answer } => {
-                let _ = answer.send(ConversationView::from(&self.conversation));
+                let _ = answer.send(self.conversation());
             }
         }
     }
 
     fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), ErrorCode> {
-        use_cases::load_model(&mut self.engine, model).map_err(error_code)
+        use_cases::load_model(self.engine.as_mut(), model).map_err(error_code)
     }
 
     fn send_message(&mut self, text: &str, mut on_chunk: ChunkSink) -> Result<(), ErrorCode> {
+        let id = self.open_conversation_id()?;
         let stop = &self.stop;
         let mut forward = |chunk: &str| {
             on_chunk(chunk);
@@ -201,13 +219,42 @@ impl<E: InferenceEngine> Worker<E> {
             }
         };
         use_cases::send_message(
-            &mut self.engine,
-            &mut self.conversation,
+            self.engine.as_mut(),
+            self.repository.as_mut(),
+            self.clock.as_ref(),
+            id,
             text,
             GenerationParams::default(),
             &mut forward,
         )
         .map_err(error_code)
+    }
+
+    /// The open conversation, empty when no message has started one.
+    fn conversation(&self) -> Result<ConversationView, ErrorCode> {
+        let Some(id) = self.open else {
+            return Ok(ConversationView { messages: vec![] });
+        };
+        let conversation =
+            use_cases::open_conversation(self.repository.as_ref(), id).map_err(error_code)?;
+        Ok(ConversationView::from(&conversation))
+    }
+
+    /// The id of the open conversation, created now when there is none.
+    // Temporary: the screen holds one conversation and has no way yet to
+    // start or pick one, so the first message starts it.
+    fn open_conversation_id(&mut self) -> Result<ConversationId, ErrorCode> {
+        if let Some(id) = self.open {
+            return Ok(id);
+        }
+        let conversation = use_cases::create_conversation(
+            self.repository.as_mut(),
+            self.clock.as_ref(),
+            self.ids.as_mut(),
+        )
+        .map_err(error_code)?;
+        self.open = Some(conversation.id());
+        Ok(conversation.id())
     }
 }
 
@@ -236,8 +283,10 @@ mod tests {
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::Duration;
 
-    use libria_application::fakes::FakeEngine;
-    use uuid::Uuid;
+    use libria_application::fakes::{
+        FakeClock, FakeConversationRepository, FakeEngine, FakeIdGenerator,
+    };
+    use libria_application::ports::RepositoryError;
 
     use super::*;
     use crate::logging::capture::log_of;
@@ -246,19 +295,26 @@ mod tests {
     /// How long a test waits for a request that should be answered at once.
     const TIME_LIMIT: Duration = Duration::from_secs(5);
 
-    fn some_id() -> ConversationId {
-        ConversationId::from_uuid(Uuid::from_u128(1))
-    }
-
     fn some_model_path() -> PathBuf {
         PathBuf::from("/models/tiny.gguf")
+    }
+
+    /// A worker driving `engine` and `repository`, with fake time and ids.
+    fn worker_with(engine: FakeEngine, repository: FakeConversationRepository) -> ChatWorker {
+        ChatWorker::spawn(
+            engine,
+            repository,
+            FakeClock::default(),
+            FakeIdGenerator::default(),
+        )
+        .unwrap()
     }
 
     /// A worker whose engine replies with `chunks`, but only once a model
     /// is loaded, as a real engine does.
     fn worker_replying(chunks: &[&str]) -> ChatWorker {
         let engine = FakeEngine::replying(chunks).requiring_a_loaded_model();
-        ChatWorker::spawn(engine, some_id()).unwrap()
+        worker_with(engine, FakeConversationRepository::default())
     }
 
     fn loaded_worker_replying(chunks: &[&str]) -> ChatWorker {
@@ -340,6 +396,49 @@ mod tests {
     }
 
     #[test]
+    fn before_any_message_the_conversation_is_empty() {
+        let worker = worker_replying(&["Hi"]);
+
+        assert_eq!(
+            worker.conversation(),
+            Ok(ConversationView { messages: vec![] })
+        );
+    }
+
+    #[test]
+    fn every_message_goes_to_the_same_conversation() {
+        let worker = loaded_worker_replying(&["Hi"]);
+
+        worker
+            .send_message("Hello".to_owned(), ignore_chunks)
+            .unwrap();
+        worker
+            .send_message("Again".to_owned(), ignore_chunks)
+            .unwrap();
+
+        assert_eq!(
+            worker.conversation().unwrap().messages,
+            [
+                message(RoleView::User, "Hello", false),
+                message(RoleView::Assistant, "Hi", false),
+                message(RoleView::User, "Again", false),
+                message(RoleView::Assistant, "Hi", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_conversation_that_cannot_be_stored_is_reported_as_internal() {
+        let mut repository = FakeConversationRepository::default();
+        repository.fail_saves_after(0, RepositoryError::StorageFailure("disk full".to_owned()));
+        let worker = worker_with(FakeEngine::replying(&["Hi"]), repository);
+
+        let result = worker.send_message("Hello".to_owned(), ignore_chunks);
+
+        assert_eq!(result, Err(ErrorCode::Internal));
+    }
+
+    #[test]
     fn stopping_during_a_reply_interrupts_it_and_keeps_the_text_so_far() {
         let worker = loaded_worker_replying(&["Once", " upon", " a time"]);
         let stopper = worker.clone();
@@ -411,7 +510,7 @@ mod tests {
     #[test]
     fn a_model_the_engine_cannot_load_returns_the_engine_s_reason() {
         let engine = FakeEngine::failing_to_load(InferenceError::ModelNotFound);
-        let worker = ChatWorker::spawn(engine, some_id()).unwrap();
+        let worker = worker_with(engine, FakeConversationRepository::default());
 
         assert_eq!(
             worker.load_model(some_model_path()),

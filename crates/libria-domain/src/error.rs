@@ -33,6 +33,15 @@ pub enum DomainError {
     /// A model file path was empty.
     #[error("model file path is empty")]
     EmptyModelPath,
+    /// A conversation title was empty or only whitespace.
+    #[error("conversation title is empty or only whitespace")]
+    EmptyTitle,
+    /// A conversation title was longer than the limit.
+    #[error(
+        "conversation title is longer than {} characters",
+        crate::Title::MAX_CHARS
+    )]
+    TitleTooLong,
 }
 
 #[cfg(test)]

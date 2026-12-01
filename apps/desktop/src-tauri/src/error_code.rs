@@ -1,5 +1,5 @@
 use libria_application::ApplicationError;
-use libria_application::ports::InferenceError;
+use libria_application::ports::{InferenceError, RepositoryError};
 use libria_domain::DomainError;
 use serde::Serialize;
 
@@ -51,6 +51,7 @@ impl From<ApplicationError> for ErrorCode {
         match error {
             ApplicationError::Domain(error) => error.into(),
             ApplicationError::Inference(error) => error.into(),
+            ApplicationError::Repository(error) => error.into(),
             ApplicationError::EmptyReply => Self::EmptyReply,
         }
     }
@@ -72,6 +73,21 @@ impl From<DomainError> for ErrorCode {
             | DomainError::InvalidTopP
             | DomainError::InvalidMaxTokens
             | DomainError::ReservedSeed => Self::Internal,
+            // No command renames a conversation yet. They get codes of
+            // their own when one does.
+            DomainError::EmptyTitle | DomainError::TitleTooLong => Self::Internal,
+        }
+    }
+}
+
+impl From<RepositoryError> for ErrorCode {
+    fn from(error: RepositoryError) -> Self {
+        match error {
+            // The worker only reaches the conversation it created, and
+            // keeps conversations in memory, so neither can happen yet.
+            // They get codes of their own once conversations are stored
+            // on disk and the user can pick one.
+            RepositoryError::NotFound | RepositoryError::StorageFailure(_) => Self::Internal,
         }
     }
 }
@@ -141,6 +157,15 @@ mod tests {
                 ErrorCode::EngineFailure,
             ),
             (ApplicationError::EmptyReply, ErrorCode::EmptyReply),
+            // No command renames a conversation or opens one by id yet,
+            // and conversations are only kept in memory.
+            (DomainError::EmptyTitle.into(), ErrorCode::Internal),
+            (DomainError::TitleTooLong.into(), ErrorCode::Internal),
+            (RepositoryError::NotFound.into(), ErrorCode::Internal),
+            (
+                RepositoryError::StorageFailure("disk full".to_owned()).into(),
+                ErrorCode::Internal,
+            ),
         ];
 
         for (error, code) in cases {

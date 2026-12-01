@@ -66,7 +66,7 @@ impl From<Role> for RoleView {
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::ConversationId;
+    use libria_domain::{ConversationId, Timestamp};
     use uuid::Uuid;
 
     use super::*;
@@ -74,13 +74,17 @@ mod tests {
     /// A conversation where the user asked twice and the second reply was
     /// stopped early.
     fn conversation_with_an_interrupted_reply() -> Conversation {
-        let mut conversation = Conversation::new(ConversationId::from_uuid(Uuid::from_u128(1)));
-        conversation.add_user_message("Hi").unwrap();
+        let id = ConversationId::from_uuid(Uuid::from_u128(1));
+        let now = Timestamp::from_unix_millis(1_000);
+        let mut conversation = Conversation::new(id, now);
+        conversation.add_user_message("Hi", now).unwrap();
         conversation.start_reply().unwrap();
-        conversation.complete_reply("Hello!").unwrap();
-        conversation.add_user_message("Tell me a story").unwrap();
+        conversation.complete_reply("Hello!", now).unwrap();
+        conversation
+            .add_user_message("Tell me a story", now)
+            .unwrap();
         conversation.start_reply().unwrap();
-        conversation.interrupt_reply("Once upon").unwrap();
+        conversation.interrupt_reply("Once upon", now).unwrap();
         conversation
     }
 

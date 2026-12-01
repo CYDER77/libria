@@ -1,6 +1,6 @@
 use libria_domain::DomainError;
 
-use crate::ports::InferenceError;
+use crate::ports::{InferenceError, RepositoryError};
 
 /// Why a use case failed: a domain rule was broken, a port failed, or the
 /// use case itself could not finish.
@@ -15,6 +15,10 @@ pub enum ApplicationError {
     /// The inference engine failed.
     #[error(transparent)]
     Inference(#[from] InferenceError),
+    /// The conversation repository failed, or has no conversation with the
+    /// requested id.
+    #[error(transparent)]
+    Repository(#[from] RepositoryError),
     /// The model finished its reply without writing any text, so there is
     /// no assistant message to keep.
     #[error("the model finished without writing any text")]

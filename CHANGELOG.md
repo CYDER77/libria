@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Conversations have a title, creation and update times, and the name of
+  the model that last replied. The title is taken from the first user
+  message (tidied, cut to 80 characters with an ellipsis) until the user
+  picks one; a chosen title is never blank nor longer than 80
+  characters. Renaming does not change the update time.
+- Ports `ConversationRepository` (save, load, list summaries most
+  recently updated first, delete), `Clock` and `IdGenerator`, with
+  in-memory fakes; `InferenceEngine::loaded_model` says which model would
+  reply.
+- Use cases `create_conversation`, `list_conversations`,
+  `open_conversation`, `rename_conversation` and `delete_conversation`.
+
+### Changed
+
+- `send_message` takes a conversation id and saves the conversation after
+  the user's message and again once the reply ends, so a crash loses at
+  most the reply in progress.
+- The desktop worker keeps its conversation in a repository (in memory
+  for now) and starts it with the first message.
+
 ## [0.1.0] - 2026-11-29
 
 The first release: chat with a local GGUF model in a desktop window.

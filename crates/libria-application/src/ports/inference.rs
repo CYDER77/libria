@@ -14,6 +14,11 @@ pub trait InferenceEngine {
     /// loaded before.
     fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), InferenceError>;
 
+    /// The model that replies would use now, or `None` when no model is
+    /// loaded. After a failed load this says which model, if any, is still
+    /// in memory.
+    fn loaded_model(&self) -> Option<&ModelDescriptor>;
+
     /// Writes the reply that follows `messages` (system prompt first, if
     /// any), handing each piece of text to `on_chunk` as soon as it exists.
     ///

@@ -1,5 +1,4 @@
 use std::ops::ControlFlow;
-use std::path::Path;
 
 use libria_application::ports::{InferenceEngine, InferenceError};
 use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat};
@@ -45,8 +44,12 @@ impl InferenceEngine for LlamaEngine {
             ModelFormat::Gguf => model_file::check_gguf_file(model.path())?,
         }
         self.loaded = None;
-        self.loaded = Some(LoadedModel::load(model.path(), self.settings)?);
+        self.loaded = Some(LoadedModel::load(model, self.settings)?);
         Ok(())
+    }
+
+    fn loaded_model(&self) -> Option<&ModelDescriptor> {
+        self.loaded.as_ref().map(|loaded| &loaded.descriptor)
     }
 
     fn generate(
@@ -63,20 +66,26 @@ impl InferenceEngine for LlamaEngine {
     }
 }
 
-/// A model in memory, with the chat template read from its file.
+/// A model in memory, with the chat template read from its file and the
+/// description it was loaded from.
 #[derive(Debug)]
 struct LoadedModel {
+    descriptor: ModelDescriptor,
     model: LlamaModel,
     template: LlamaChatTemplate,
 }
 
 impl LoadedModel {
-    fn load(path: &Path, settings: LlamaSettings) -> Result<Self, InferenceError> {
+    fn load(descriptor: &ModelDescriptor, settings: LlamaSettings) -> Result<Self, InferenceError> {
         let params = LlamaModelParams::default().with_n_gpu_layers(settings.gpu_layers);
-        let model = LlamaModel::load_from_file(backend()?, path, &params)
+        let model = LlamaModel::load_from_file(backend()?, descriptor.path(), &params)
             .map_err(IntoPortError::into_port_error)?;
         let template = chat::chat_template(&model)?;
-        Ok(Self { model, template })
+        Ok(Self {
+            descriptor: descriptor.clone(),
+            model,
+            template,
+        })
     }
 
     /// The tokens of the prompt the model reads for `messages`.
@@ -144,6 +153,21 @@ mod tests {
             engine().load_model(&gguf_at(file.path())),
             Err(InferenceError::EngineFailure(_))
         ));
+    }
+
+    #[test]
+    fn no_model_is_reported_before_any_load() {
+        assert_eq!(engine().loaded_model(), None);
+    }
+
+    #[test]
+    fn no_model_is_reported_after_a_failed_load() {
+        let file = TempFile::with_bytes("engine-damaged-twice.gguf", b"GGUF\0\0\0\0");
+        let mut engine = engine();
+
+        let _ = engine.load_model(&gguf_at(file.path()));
+
+        assert_eq!(engine.loaded_model(), None);
     }
 
     #[test]

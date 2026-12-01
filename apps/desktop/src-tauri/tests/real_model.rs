@@ -10,17 +10,22 @@
 use std::path::PathBuf;
 use std::sync::mpsc;
 
+use libria_application::fakes::{FakeClock, FakeConversationRepository, FakeIdGenerator};
 use libria_desktop::{ChatWorker, MessageView, RoleView};
-use libria_domain::ConversationId;
 use libria_llama::{LlamaEngine, LlamaSettings};
-use uuid::Uuid;
 
 fn loaded_worker() -> ChatWorker {
     let path = std::env::var_os("LIBRIA_TEST_MODEL")
         .map(PathBuf::from)
         .expect("LIBRIA_TEST_MODEL must hold the path of a GGUF chat model");
     let engine = LlamaEngine::new(LlamaSettings::default());
-    let worker = ChatWorker::spawn(engine, ConversationId::from_uuid(Uuid::from_u128(1))).unwrap();
+    let worker = ChatWorker::spawn(
+        engine,
+        FakeConversationRepository::default(),
+        FakeClock::default(),
+        FakeIdGenerator::default(),
+    )
+    .unwrap();
     worker.load_model(path).unwrap();
     worker
 }

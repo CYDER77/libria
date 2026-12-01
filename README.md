@@ -119,18 +119,19 @@ What is planned to lift these limits is listed in [ROADMAP.md](ROADMAP.md).
 The code follows a hexagonal (ports and adapters) architecture:
 
 - `crates/libria-domain`: entities and business rules, no I/O:
-  conversations and their turn-taking rules, messages, generation
-  settings and model descriptors.
-- `crates/libria-application`: use cases (load a model, send a message
-  and stream the reply) and ports (traits, such as the inference engine),
-  depends on the domain only. In-memory fakes of the ports, for tests,
-  sit behind the `test-support` feature.
+  conversations (turn-taking rules, title, creation and update times,
+  last model used), messages, generation settings and model descriptors.
+- `crates/libria-application`: use cases (load a model; create, list,
+  open, rename and delete a conversation; send a message and stream the
+  reply) and ports (traits: inference engine, conversation repository,
+  clock, id generator), depends on the domain only. In-memory fakes of
+  the ports, for tests, sit behind the `test-support` feature.
 - `crates/libria-llama`: inference adapter that runs GGUF models with
   llama.cpp, on the CPU or, with the `cuda` or `vulkan` feature, on the
   GPU. See its [README](crates/libria-llama/README.md).
 - `apps/desktop`: the Tauri desktop app. A worker thread owns the engine
-  and the conversation; thin Tauri commands pass it requests, and a
-  Svelte chat screen drives them. See its [README](apps/desktop/README.md).
+  and the conversations (in memory for now); thin Tauri commands pass it
+  requests, and a Svelte chat screen drives them. See its [README](apps/desktop/README.md).
 
 Other adapter crates (storage, model hub) will be added later.
 

@@ -9,11 +9,14 @@ publish.workspace = true
 [features]
 # Exposes the in-memory fakes of every port (module `fakes`) so that other
 # crates can test against them. The crate's own tests always see them.
-test-support = []
+test-support = ["dep:uuid"]
 
 [dependencies]
 libria-domain.workspace = true
 thiserror.workspace = true
+# Only for the fake id generator, which numbers its UUIDs, so it comes
+# with `test-support`. The app's real ids are made by an adapter.
+uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
 # Tests build conversations, whose ids wrap a UUID made by the caller.

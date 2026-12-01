@@ -39,21 +39,28 @@ sudo pacman -S --needed nodejs npm webkit2gtk-4.1 base-devel curl wget file \
 ```
 Svelte page ──invoke──▶ Tauri command ──request──▶ worker thread
      ▲                   (commands.rs)   (channel)   (worker.rs: engine
-     │                                               + conversation)
+     │                                               + conversations)
      └───────── Channel<String>: reply chunks, in order ◀──┘
 ```
 
 - **One worker thread** (`ChatWorker`) owns the inference engine and the
-  conversation. Commands post requests to it over a channel and wait for
-  its answer on Tauri's thread pool for blocking work, so the window never
-  freezes.
+  conversations: a repository, a clock and an id generator, through which
+  the use cases create, load and save them. Until conversations are kept
+  on disk, the repository is `MemoryRepository` (`memory_repository.rs`),
+  the clock and ids are real (`system.rs`), and the worker holds one open
+  conversation, started by the first message. Commands post requests to
+  it over a channel and wait for its answer on Tauri's thread pool for
+  blocking work, so the window never freezes.
 - **One long job at a time.** Loading a model or writing a reply makes the
   worker busy: a second load or send is refused at once with the `busy`
   code. `get_conversation` waits for the job to end; `stop_generation`
   sets a shared flag that the worker reads between two chunks.
 - **The logic is tested without a window**: `worker.rs`, `error_code.rs`,
-  `views.rs` and `logging.rs` are plain Rust, tested with `FakeEngine`
-  (and, for the log, with a damaged GGUF file read by the real engine).
+  `views.rs`, `logging.rs`, `memory_repository.rs` and `system.rs` are
+  plain Rust; the worker is tested with the application's fakes
+  (`FakeEngine`, `FakeConversationRepository`, `FakeClock`,
+  `FakeIdGenerator`), and the log with a damaged GGUF file read by the
+  real engine.
   `tests/real_model.rs` runs the worker with the real engine
   (`just test-model`).
 

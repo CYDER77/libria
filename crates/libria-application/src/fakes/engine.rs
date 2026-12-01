@@ -12,7 +12,7 @@ pub struct FakeEngine {
     generate_failure: Option<InferenceError>,
     load_failure: Option<InferenceError>,
     requires_loaded_model: bool,
-    model_loaded: bool,
+    loaded_model: Option<ModelDescriptor>,
     load_calls: Vec<ModelDescriptor>,
     generate_calls: Vec<GenerateCall>,
 }
@@ -76,11 +76,20 @@ impl FakeEngine {
 impl InferenceEngine for FakeEngine {
     fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), InferenceError> {
         self.load_calls.push(model.clone());
-        self.model_loaded = self.load_failure.is_none();
         match &self.load_failure {
-            Some(error) => Err(error.clone()),
-            None => Ok(()),
+            Some(error) => {
+                self.loaded_model = None;
+                Err(error.clone())
+            }
+            None => {
+                self.loaded_model = Some(model.clone());
+                Ok(())
+            }
         }
+    }
+
+    fn loaded_model(&self) -> Option<&ModelDescriptor> {
+        self.loaded_model.as_ref()
     }
 
     fn generate(
@@ -93,7 +102,7 @@ impl InferenceEngine for FakeEngine {
             messages: messages.to_vec(),
             params,
         });
-        if self.requires_loaded_model && !self.model_loaded {
+        if self.requires_loaded_model && self.loaded_model.is_none() {
             return Err(InferenceError::NoModelLoaded);
         }
         for chunk in &self.chunks {
@@ -204,6 +213,29 @@ mod tests {
         });
 
         assert_eq!(result, Err(InferenceError::NoModelLoaded));
+    }
+
+    #[test]
+    fn it_reports_no_model_before_any_load() {
+        assert_eq!(FakeEngine::default().loaded_model(), None);
+    }
+
+    #[test]
+    fn it_reports_the_model_it_loaded() {
+        let mut engine = FakeEngine::default();
+
+        engine.load_model(&some_model()).unwrap();
+
+        assert_eq!(engine.loaded_model(), Some(&some_model()));
+    }
+
+    #[test]
+    fn it_reports_no_model_after_a_failed_load() {
+        let mut engine = FakeEngine::failing_to_load(InferenceError::ModelNotFound);
+
+        let _ = engine.load_model(&some_model());
+
+        assert_eq!(engine.loaded_model(), None);
     }
 
     #[test]

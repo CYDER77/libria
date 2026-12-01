@@ -33,8 +33,8 @@ pub enum StartupError {
         /// What the store answered.
         source: RepositoryError,
     },
-    /// The operating system could not start the worker thread.
-    #[error("could not start the worker thread: {0}")]
+    /// The operating system could not start one of the worker's threads.
+    #[error("could not start a worker thread: {0}")]
     Worker(io::Error),
 }
 

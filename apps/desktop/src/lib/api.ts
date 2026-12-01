@@ -2,6 +2,7 @@
 // The types below mirror the Rust ones by hand: keep both sides in sync.
 
 import { Channel, invoke } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { open } from '@tauri-apps/plugin-dialog'
 import { openUrl } from '@tauri-apps/plugin-opener'
 
@@ -20,6 +21,11 @@ export const ERROR_CODES = [
   'unsupported_chat_template',
   'empty_reply',
   'busy',
+  'model_in_use',
+  'conversation_not_found',
+  'storage_failure',
+  'empty_title',
+  'title_too_long',
   'engine_failure',
   'engine_stopped',
   'internal',
@@ -39,9 +45,36 @@ export interface MessageView {
   interrupted: boolean
 }
 
-/** The conversation so far. Mirrors `ConversationView`. */
+/**
+ * Where a conversation stands with the model: no reply asked for, a reply
+ * waiting behind other conversations, or a reply being written. Mirrors
+ * `GenerationStateView`.
+ */
+export type GenerationState = 'idle' | 'queued' | 'generating'
+
+/** A conversation as stored. Mirrors `ConversationView`. */
 export interface ConversationView {
+  /** Names the conversation in the other commands. */
+  id: string
+  /** Null until it has one. */
+  title: string | null
+  state: GenerationState
   messages: MessageView[]
+}
+
+/** One line of the list of conversations. Mirrors `ConversationSummaryView`. */
+export interface ConversationSummary {
+  id: string
+  title: string | null
+  /** When it last changed, in milliseconds since the Unix epoch. */
+  updatedAt: number
+  state: GenerationState
+}
+
+/** A conversation that changed state. Mirrors `StateChangeView`. */
+export interface GenerationStateChange {
+  conversationId: string
+  state: GenerationState
 }
 
 function isErrorCode(value: unknown): value is ErrorCode {
@@ -65,22 +98,62 @@ export function loadModel(path: string): Promise<void> {
   return invoke('load_model', { path })
 }
 
+/** Starts a new, empty conversation. */
+export function createConversation(): Promise<ConversationView> {
+  return invoke('create_conversation')
+}
+
+/** Every conversation, the most recently updated first. */
+export function listConversations(): Promise<ConversationSummary[]> {
+  return invoke('list_conversations')
+}
+
+/** The conversation as stored, answered at once even during a reply. */
+export function openConversation(conversationId: string): Promise<ConversationView> {
+  return invoke('open_conversation', { conversationId })
+}
+
+/** Gives the conversation the title the user chose. */
+export function renameConversation(conversationId: string, title: string): Promise<void> {
+  return invoke('rename_conversation', { conversationId, title })
+}
+
+/** Deletes the conversation for good, withdrawing or stopping its reply. */
+export function deleteConversation(conversationId: string): Promise<void> {
+  return invoke('delete_conversation', { conversationId })
+}
+
 /**
- * Sends `text` and calls `onChunk` with each piece of the reply, in order.
- * Resolves once the reply has ended (finished, stopped or failed).
+ * Sends `text` in the conversation and calls `onChunk` with each piece of
+ * the reply, in order. The reply may wait behind other conversations
+ * first. Resolves once the reply has ended (finished, stopped or failed),
+ * or once it was withdrawn before starting.
  */
-export function sendMessage(text: string, onChunk: (chunk: string) => void): Promise<void> {
-  return invoke('send_message', { text, onChunk: new Channel<string>(onChunk) })
+export function sendMessage(
+  conversationId: string,
+  text: string,
+  onChunk: (chunk: string) => void,
+): Promise<void> {
+  return invoke('send_message', { conversationId, text, onChunk: new Channel<string>(onChunk) })
 }
 
-/** Asks the reply in progress to stop; its text so far is kept. */
-export function stopGeneration(): Promise<void> {
-  return invoke('stop_generation')
+/**
+ * Withdraws the conversation's waiting reply, or asks the one being
+ * written to stop; its text so far is kept.
+ */
+export function stopGeneration(conversationId: string): Promise<void> {
+  return invoke('stop_generation', { conversationId })
 }
 
-/** The conversation so far; asked during a reply, resolves once it ends. */
-export function getConversation(): Promise<ConversationView> {
-  return invoke('get_conversation')
+/**
+ * Calls `handler` each time a conversation changes state. Resolves with
+ * the function that stops listening. The event's name mirrors
+ * `GENERATION_STATE_EVENT` in src-tauri/src/views.rs.
+ */
+export function onGenerationStateChange(
+  handler: (change: GenerationStateChange) => void,
+): Promise<UnlistenFn> {
+  return listen<GenerationStateChange>('generation-state', (event) => handler(event.payload))
 }
 
 /** Asks the user for a GGUF file with the system's file dialog. */
@@ -99,9 +172,10 @@ function chooseModelFile(): Promise<string | null> {
 export const tauriBackend: Backend = {
   chooseModelFile,
   loadModel,
+  createConversation,
   sendMessage,
   stopGeneration,
-  getConversation,
+  openConversation,
   // The opener plugin only lets http and https through
   // (src-tauri/capabilities/default.json).
   openLink: (url) => openUrl(url),

@@ -2,7 +2,7 @@
 // stays pending until the test settles it, so a test can look at the
 // screen in the middle of a load or of a streamed reply.
 
-import type { ErrorCode, MessageView } from '../api'
+import type { ConversationView, ErrorCode, MessageView } from '../api'
 import type { Backend } from '../backend'
 
 interface Pending {
@@ -18,23 +18,28 @@ function pending(): { promise: Promise<void>; control: Pending } {
   return { promise, control }
 }
 
+/** The id of the conversation a FakeBackend starts. */
+export const CONVERSATION_ID = 'conversation-1'
+
 /** A scriptable Backend that records every call. */
 export class FakeBackend implements Backend {
   /** What the file dialog returns; null plays a cancelled dialog. */
   dialogAnswer: string | null = '/home/user/models/qwen2.5-0.5b-instruct-q4_k_m.gguf'
   /** Every path it was asked to load, oldest first. */
   readonly loads: string[] = []
-  /** Every message text it was asked to send, oldest first. */
-  readonly sent: string[] = []
+  /** How many conversations it was asked to start. */
+  created = 0
+  /** Every message it was asked to send, oldest first. */
+  readonly sent: { conversationId: string; text: string }[] = []
   /** Every link it was asked to open, oldest first. */
   readonly opened: string[] = []
   /** Every text it was asked to put on the clipboard, oldest first. */
   readonly copied: string[] = []
-  /** How many times it was asked to stop a reply. */
-  stops = 0
+  /** The conversation of each stop asked for, oldest first. */
+  readonly stops: string[] = []
   /** The chunk callback of the last message sent, kept after the reply ends. */
   lastOnChunk: ((chunk: string) => void) | null = null
-  /** The worker's conversation, as `getConversation` reports it. */
+  /** The worker's conversation, as `openConversation` reports it. */
   readonly conversation: MessageView[] = []
 
   #load: Pending | null = null
@@ -63,8 +68,18 @@ export class FakeBackend implements Backend {
     this.#load = null
   }
 
-  sendMessage(text: string, onChunk: (chunk: string) => void): Promise<void> {
-    this.sent.push(text)
+  /** Starts the one conversation it holds, named `conversation-1`. */
+  createConversation(): Promise<ConversationView> {
+    this.created += 1
+    return Promise.resolve({ id: CONVERSATION_ID, title: null, state: 'idle', messages: [] })
+  }
+
+  sendMessage(
+    conversationId: string,
+    text: string,
+    onChunk: (chunk: string) => void,
+  ): Promise<void> {
+    this.sent.push({ conversationId, text })
     this.lastOnChunk = onChunk
     this.conversation.push({ role: 'user', text, interrupted: false })
     const { promise, control } = pending()
@@ -103,13 +118,18 @@ export class FakeBackend implements Backend {
     }
   }
 
-  stopGeneration(): Promise<void> {
-    this.stops += 1
+  stopGeneration(conversationId: string): Promise<void> {
+    this.stops.push(conversationId)
     return Promise.resolve()
   }
 
-  getConversation(): Promise<{ messages: MessageView[] }> {
-    return Promise.resolve({ messages: this.conversation.map((message) => ({ ...message })) })
+  openConversation(conversationId: string): Promise<ConversationView> {
+    return Promise.resolve({
+      id: conversationId,
+      title: null,
+      state: 'idle',
+      messages: this.conversation.map((message) => ({ ...message })),
+    })
   }
 
   openLink(url: string): Promise<void> {

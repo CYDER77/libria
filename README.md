@@ -126,18 +126,21 @@ The code follows a hexagonal (ports and adapters) architecture:
   last model used), messages, generation settings and model descriptors.
 - `crates/libria-application`: use cases (load a model; create, list,
   open, rename and delete a conversation; send a message and stream the
-  reply) and ports (traits: inference engine, conversation repository,
-  clock, id generator), depends on the domain only. In-memory fakes of
-  the ports, and contract test suites that every implementation of a
-  port runs, sit behind the `test-support` feature.
+  reply), the generation queue that lets several conversations share
+  one model (one reply at a time, first asked first written), and ports
+  (traits: inference engine, conversation repository, clock, id
+  generator, reply listener), depends on the domain only. In-memory
+  fakes of the ports, and contract test suites that every implementation
+  of a port runs, sit behind the `test-support` feature.
 - `crates/libria-llama`: inference adapter that runs GGUF models with
   llama.cpp, on the CPU or, with the `cuda` or `vulkan` feature, on the
   GPU. See its [README](crates/libria-llama/README.md).
 - `crates/libria-store`: storage adapter that keeps conversations in a
   SQLite file, with versioned schema migrations. See its
   [README](crates/libria-store/README.md).
-- `apps/desktop`: the Tauri desktop app. A worker thread owns the engine
-  and the conversations (stored by `libria-store`); thin Tauri commands pass it
+- `apps/desktop`: the Tauri desktop app. One thread owns the conversations
+  (stored by `libria-store`) and the generation queue and always
+  answers; another owns the engine. Thin Tauri commands pass them
   requests, and a Svelte chat screen drives them. See its [README](apps/desktop/README.md).
 
 Another adapter crate (model hub) will be added later.

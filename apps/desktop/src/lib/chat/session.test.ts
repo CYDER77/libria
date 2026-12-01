@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { FakeBackend } from '../testing/fake-backend'
+import { CONVERSATION_ID, FakeBackend } from '../testing/fake-backend'
 import { ChatSession } from './session.svelte'
 
 /** Lets pending promise callbacks run. */
@@ -19,6 +19,16 @@ async function loadAModel() {
   await flush()
   backend.finishLoading()
   await loading
+}
+
+/**
+ * Sends `text` and waits until the backend has it, so that the test can
+ * stream the reply; returns the send, which ends with the reply.
+ */
+async function startSending(text: string): Promise<{ sending: Promise<void> }> {
+  const sending = session.send(text)
+  await flush()
+  return { sending }
 }
 
 describe('choosing a model', () => {
@@ -108,11 +118,12 @@ describe('choosing a model', () => {
 })
 
 describe('sending before any model is ready', () => {
-  it('sends nothing and shows nothing', async () => {
+  it('sends nothing, starts no conversation and shows nothing', async () => {
     void session.send('Bonjour')
     await flush()
 
     expect(backend.sent).toEqual([])
+    expect(backend.created).toBe(0)
     expect(session.messages).toEqual([])
   })
 })
@@ -134,8 +145,34 @@ describe('sending a message', () => {
     void session.send('Encore')
     await flush()
 
-    expect(backend.sent).toEqual(['Bonjour'])
+    expect(backend.sent).toEqual([{ conversationId: CONVERSATION_ID, text: 'Bonjour' }])
     expect(session.messages).toHaveLength(2)
+  })
+
+  it('starts a conversation with the first message, then sends every message to it', async () => {
+    const first = await startSending('Bonjour')
+    backend.finishReply()
+    await first.sending
+    const second = await startSending('Encore')
+    backend.finishReply()
+    await second.sending
+
+    expect(backend.created).toBe(1)
+    expect(backend.sent).toEqual([
+      { conversationId: CONVERSATION_ID, text: 'Bonjour' },
+      { conversationId: CONVERSATION_ID, text: 'Encore' },
+    ])
+  })
+
+  it('reports a conversation that cannot be started, and keeps nothing', async () => {
+    backend.createConversation = () => Promise.reject('storage_failure')
+
+    await session.send('Bonjour')
+
+    expect(session.error).toBe('storage_failure')
+    expect(session.generating).toBe(false)
+    expect(session.messages).toEqual([])
+    expect(backend.sent).toEqual([])
   })
 
   it('shows the message and an empty reply being written', () => {
@@ -148,8 +185,8 @@ describe('sending a message', () => {
     ])
   })
 
-  it('streams each chunk into the last message', () => {
-    void session.send('Bonjour')
+  it('streams each chunk into the last message', async () => {
+    await startSending('Bonjour')
 
     backend.emit('Bon')
     backend.emit('jour !')
@@ -159,7 +196,7 @@ describe('sending a message', () => {
   })
 
   it('replaces the streamed text with the conversation kept by the worker', async () => {
-    const sending = session.send('Bonjour')
+    const { sending } = await startSending('Bonjour')
     backend.emit('Salut')
     // The worker holds more than the screen received: its version wins.
     backend.finishReply({ kept: 'Salut !' })
@@ -173,7 +210,7 @@ describe('sending a message', () => {
   })
 
   it('ignores a chunk that arrives after the reply has ended', async () => {
-    const sending = session.send('Bonjour')
+    const { sending } = await startSending('Bonjour')
     backend.emit('Salut')
     backend.finishReply()
     await sending
@@ -184,7 +221,7 @@ describe('sending a message', () => {
   })
 
   it('reports a failed reply and keeps what the worker kept', async () => {
-    const sending = session.send('Bonjour')
+    const { sending } = await startSending('Bonjour')
     backend.emit('Sal')
     backend.failReply('context_too_long')
     await sending
@@ -200,9 +237,9 @@ describe('sending a message', () => {
   })
 
   it('clears the previous error when a new message is sent', async () => {
-    const first = session.send('Bonjour')
+    const first = await startSending('Bonjour')
     backend.failReply('empty_reply')
-    await first
+    await first.sending
 
     void session.send('Encore')
 
@@ -213,12 +250,12 @@ describe('sending a message', () => {
 describe('stopping a reply', () => {
   beforeEach(loadAModel)
 
-  it('asks the worker to stop and keeps the reply as interrupted', async () => {
-    const sending = session.send('Raconte une histoire')
+  it('asks the worker to stop the conversation’s reply and keeps it as interrupted', async () => {
+    const { sending } = await startSending('Raconte une histoire')
     backend.emit('Il était une fois')
 
     await session.stop()
-    expect(backend.stops).toBe(1)
+    expect(backend.stops).toEqual([CONVERSATION_ID])
     // The reply goes on until the worker has actually stopped.
     expect(session.generating).toBe(true)
 
@@ -237,8 +274,8 @@ describe('when the worker cannot answer', () => {
   beforeEach(loadAModel)
 
   it('reports a conversation it cannot reload and ends the reply shown so far', async () => {
-    backend.getConversation = () => Promise.reject('engine_stopped')
-    const sending = session.send('Bonjour')
+    backend.openConversation = () => Promise.reject('engine_stopped')
+    const { sending } = await startSending('Bonjour')
     backend.emit('Sal')
     backend.finishReply()
     await sending
@@ -254,8 +291,8 @@ describe('when the worker cannot answer', () => {
   })
 
   it('keeps the reply’s own failure rather than the reload’s', async () => {
-    backend.getConversation = () => Promise.reject('engine_stopped')
-    const sending = session.send('Bonjour')
+    backend.openConversation = () => Promise.reject('engine_stopped')
+    const { sending } = await startSending('Bonjour')
     backend.failReply('context_too_long')
     await sending
 
@@ -264,7 +301,7 @@ describe('when the worker cannot answer', () => {
 
   it('reports a stop request that failed', async () => {
     backend.stopGeneration = () => Promise.reject('engine_stopped')
-    void session.send('Raconte une histoire')
+    await startSending('Raconte une histoire')
 
     await session.stop()
 

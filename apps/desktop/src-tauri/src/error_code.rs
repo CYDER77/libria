@@ -33,8 +33,21 @@ pub enum ErrorCode {
     UnsupportedChatTemplate,
     /// The model finished its reply without writing any text.
     EmptyReply,
-    /// The engine is already loading a model or writing a reply.
+    /// The conversation already waits for a reply, or a model is already
+    /// loading.
     Busy,
+    /// The model cannot change while a reply is queued or being written.
+    ModelInUse,
+    /// No conversation has the id the command named: it was deleted, or
+    /// never existed.
+    ConversationNotFound,
+    /// The conversations could not be read or saved (disk full, damaged
+    /// file); details go to the logs.
+    StorageFailure,
+    /// A conversation title was empty or only whitespace.
+    EmptyTitle,
+    /// A conversation title was longer than the limit.
+    TitleTooLong,
     /// The engine failed in an unexpected way; details go to the logs.
     EngineFailure,
     /// The engine's thread has stopped, so nothing works until the app
@@ -53,6 +66,8 @@ impl From<ApplicationError> for ErrorCode {
             ApplicationError::Inference(error) => error.into(),
             ApplicationError::Repository(error) => error.into(),
             ApplicationError::EmptyReply => Self::EmptyReply,
+            ApplicationError::ReplyPending | ApplicationError::ModelLoading => Self::Busy,
+            ApplicationError::ModelInUse => Self::ModelInUse,
         }
     }
 }
@@ -61,7 +76,8 @@ impl From<DomainError> for ErrorCode {
     fn from(error: DomainError) -> Self {
         match error {
             DomainError::EmptyText => Self::EmptyMessage,
-            // The worker runs one reply at a time, so this only means busy.
+            // The use cases never save a conversation in the middle of a
+            // reply; meeting one means it is busy.
             DomainError::ReplyInProgress => Self::Busy,
             // The display name comes from the file name, so a blank one
             // means the path names no file.
@@ -73,9 +89,8 @@ impl From<DomainError> for ErrorCode {
             | DomainError::InvalidTopP
             | DomainError::InvalidMaxTokens
             | DomainError::ReservedSeed => Self::Internal,
-            // No command renames a conversation yet. They get codes of
-            // their own when one does.
-            DomainError::EmptyTitle | DomainError::TitleTooLong => Self::Internal,
+            DomainError::EmptyTitle => Self::EmptyTitle,
+            DomainError::TitleTooLong => Self::TitleTooLong,
             // Only a store rebuilding a conversation meets these, and it
             // reports them as a storage failure.
             DomainError::InterruptedNonAssistantMessage | DomainError::MisplacedSystemMessage => {
@@ -88,12 +103,9 @@ impl From<DomainError> for ErrorCode {
 impl From<RepositoryError> for ErrorCode {
     fn from(error: RepositoryError) -> Self {
         match error {
-            // The worker only reaches the conversation it created, so it
-            // is always there. A storage failure (disk full, damaged file)
-            // has no code of its own yet; the worker logs its details.
-            // Both get codes of their own once the user can pick a
-            // conversation.
-            RepositoryError::NotFound | RepositoryError::StorageFailure(_) => Self::Internal,
+            RepositoryError::NotFound => Self::ConversationNotFound,
+            // The worker logs the details before they are dropped here.
+            RepositoryError::StorageFailure(_) => Self::StorageFailure,
         }
     }
 }
@@ -171,14 +183,18 @@ mod tests {
                 ErrorCode::EngineFailure,
             ),
             (ApplicationError::EmptyReply, ErrorCode::EmptyReply),
-            // No command renames a conversation or opens one by id yet,
-            // and storage failures have no code of their own yet.
-            (DomainError::EmptyTitle.into(), ErrorCode::Internal),
-            (DomainError::TitleTooLong.into(), ErrorCode::Internal),
-            (RepositoryError::NotFound.into(), ErrorCode::Internal),
+            (ApplicationError::ReplyPending, ErrorCode::Busy),
+            (ApplicationError::ModelLoading, ErrorCode::Busy),
+            (ApplicationError::ModelInUse, ErrorCode::ModelInUse),
+            (DomainError::EmptyTitle.into(), ErrorCode::EmptyTitle),
+            (DomainError::TitleTooLong.into(), ErrorCode::TitleTooLong),
+            (
+                RepositoryError::NotFound.into(),
+                ErrorCode::ConversationNotFound,
+            ),
             (
                 RepositoryError::StorageFailure("disk full".to_owned()).into(),
-                ErrorCode::Internal,
+                ErrorCode::StorageFailure,
             ),
         ];
 
@@ -203,6 +219,11 @@ mod tests {
             ),
             (ErrorCode::EmptyReply, "empty_reply"),
             (ErrorCode::Busy, "busy"),
+            (ErrorCode::ModelInUse, "model_in_use"),
+            (ErrorCode::ConversationNotFound, "conversation_not_found"),
+            (ErrorCode::StorageFailure, "storage_failure"),
+            (ErrorCode::EmptyTitle, "empty_title"),
+            (ErrorCode::TitleTooLong, "title_too_long"),
             (ErrorCode::EngineFailure, "engine_failure"),
             (ErrorCode::EngineStopped, "engine_stopped"),
             (ErrorCode::Internal, "internal"),
@@ -214,7 +235,7 @@ mod tests {
     }
 
     /// Every code, in declaration order.
-    const EVERY_CODE: [ErrorCode; 13] = [
+    const EVERY_CODE: [ErrorCode; 18] = [
         ErrorCode::EmptyMessage,
         ErrorCode::InvalidModelPath,
         ErrorCode::ModelNotFound,
@@ -225,6 +246,11 @@ mod tests {
         ErrorCode::UnsupportedChatTemplate,
         ErrorCode::EmptyReply,
         ErrorCode::Busy,
+        ErrorCode::ModelInUse,
+        ErrorCode::ConversationNotFound,
+        ErrorCode::StorageFailure,
+        ErrorCode::EmptyTitle,
+        ErrorCode::TitleTooLong,
         ErrorCode::EngineFailure,
         ErrorCode::EngineStopped,
         ErrorCode::Internal,
@@ -245,6 +271,11 @@ mod tests {
             | ErrorCode::UnsupportedChatTemplate
             | ErrorCode::EmptyReply
             | ErrorCode::Busy
+            | ErrorCode::ModelInUse
+            | ErrorCode::ConversationNotFound
+            | ErrorCode::StorageFailure
+            | ErrorCode::EmptyTitle
+            | ErrorCode::TitleTooLong
             | ErrorCode::EngineFailure
             | ErrorCode::EngineStopped
             | ErrorCode::Internal => {}

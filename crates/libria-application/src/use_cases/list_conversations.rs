@@ -11,13 +11,12 @@ pub fn list_conversations(
 
 #[cfg(test)]
 mod tests {
-    use std::ops::ControlFlow;
-
-    use libria_domain::{ConversationId, GenerationParams, Timestamp, Title};
+    use libria_domain::{ConversationId, Timestamp, Title};
 
     use super::*;
-    use crate::fakes::{FakeClock, FakeConversationRepository, FakeEngine, FakeIdGenerator};
-    use crate::use_cases::{create_conversation, rename_conversation, send_message};
+    use crate::fakes::{FakeClock, FakeConversationRepository, FakeIdGenerator, FakeReplyListener};
+    use crate::queue::GenerationQueue;
+    use crate::use_cases::{create_conversation, rename_conversation, submit_message};
 
     fn at(millis: i64) -> Timestamp {
         Timestamp::from_unix_millis(millis)
@@ -77,16 +76,14 @@ mod tests {
         let [a, b, c] = setup.ids[..] else { panic!() };
         setup.clock.set(at(40));
 
-        send_message(
-            &mut FakeEngine::replying(&["Hi"]),
+        submit_message(
+            &mut GenerationQueue::new(),
             &mut setup.repository,
             &setup.clock,
             a,
             "Hello",
-            GenerationParams::default(),
-            &mut |_: &str| ControlFlow::Continue(()),
-        )
-        .unwrap();
+            FakeReplyListener::default(),
+        );
 
         assert_eq!(listed_ids(&setup.repository), [a, c, b]);
     }

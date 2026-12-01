@@ -10,12 +10,21 @@ export interface Backend {
   chooseModelFile(): Promise<string | null>
   /** Loads the model at `path`; resolves once it is loaded. */
   loadModel(path: string): Promise<void>
-  /** Sends `text`, streams the reply to `onChunk`; resolves once the reply has ended. */
-  sendMessage(text: string, onChunk: (chunk: string) => void): Promise<void>
-  /** Asks the reply in progress to stop. */
-  stopGeneration(): Promise<void>
+  /** Starts a new, empty conversation. */
+  createConversation(): Promise<ConversationView>
+  /**
+   * Sends `text` in the conversation, streams the reply to `onChunk`;
+   * resolves once the reply has ended.
+   */
+  sendMessage(
+    conversationId: string,
+    text: string,
+    onChunk: (chunk: string) => void,
+  ): Promise<void>
+  /** Asks the conversation's reply to stop. */
+  stopGeneration(conversationId: string): Promise<void>
   /** The conversation as the worker holds it: the reference. */
-  getConversation(): Promise<ConversationView>
+  openConversation(conversationId: string): Promise<ConversationView>
   /** Opens a web link in the user's default browser, outside the app. */
   openLink(url: string): Promise<void>
   /** Puts `text` on the system clipboard. */

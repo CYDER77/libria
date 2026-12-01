@@ -4,9 +4,11 @@
 mod clock;
 mod engine;
 mod ids;
+mod listener;
 mod repository;
 
 pub use clock::FakeClock;
 pub use engine::{FakeEngine, GenerateCall};
 pub use ids::FakeIdGenerator;
+pub use listener::FakeReplyListener;
 pub use repository::FakeConversationRepository;

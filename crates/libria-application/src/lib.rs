@@ -19,4 +19,5 @@ pub mod contract;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fakes;
 pub mod ports;
+pub mod queue;
 pub mod use_cases;

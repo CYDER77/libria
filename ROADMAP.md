@@ -39,22 +39,55 @@ The limitations of the current release are listed in the README's
   on the CPU. Forward them as features of the desktop crate (Vulkan is
   the path for the maintainer's AMD integrated GPU).
 
+## Performance
+
+- **Keep one llama.cpp context per conversation.** Each reply opens a
+  fresh context and has the model re-read the whole conversation before
+  its first word, so the wait grows with the conversation. Measured on
+  2026-12-01: Qwen2.5-0.5B-Instruct Q4_K_M, release build, CPU only (AMD
+  Ryzen AI 9 HX 370), time from the request to the first chunk, median
+  of three:
+
+  | Conversation | 4 threads (llama.cpp's default, used today) | 12 threads |
+  |--------------|---------------------------------------------|------------|
+  | 370 tokens   | 0.9 s                                       | 0.4 s      |
+  | 530 tokens   | 1.2 s                                       | 0.6 s      |
+  | 1,150 tokens | 2.8 s                                       | 1.5 s      |
+  | 2,080 tokens | 5.4 s                                       | 2.9 s      |
+  | 3,000 tokens | 8.2 s                                       | 4.4 s      |
+  | 3,940 tokens | 11.4 s                                      | 6.5 s      |
+
+  That is about 2.9 ms per token for the smallest model LibrIA targets;
+  a 7B model (not measured here) reads several times slower. Keeping a
+  conversation's context (its key-value cache) would make the next reply
+  read only the new message. The cost is memory: about 12 KiB per token
+  for this model (48 MiB for a full 4096-token window) and about 128 KiB
+  per token for a 7B model with grouped-query attention (512 MiB), for each
+  context kept. Since the queue lets conversations take turns, keeping
+  only the last conversation's context helps only when the same one
+  asks twice in a row; a small cache of contexts, or saving a context
+  to disk between turns, are the options to weigh. The 12-thread column
+  shows a cheaper first gain, not taken yet: llama.cpp uses 4 threads
+  unless told otherwise. Measured with a throwaway test that times
+  `generate` with `max_tokens` set to 1; it was not kept.
+
 ## Conversations
 
 - **A "new conversation" action.** Once a conversation fills the
   context window, every message is refused as `context_too_long` and
-  only a restart helps. The `create_conversation` use case exists; a
-  command and a button remain.
+  only a restart helps. The `create_conversation` command exists; a
+  button remains.
 - **Tell a reply cut by a limit from a finished one.** When generation
   stops at `max_tokens` or because the context window is full, the port
   returns `Ok` and the reply is recorded as complete. Have
   `InferenceEngine::generate` return why it stopped, and record such a
   reply as interrupted.
-- **Hold several conversations on screen.** The domain, the use cases
-  and the SQLite store (`libria-store`) handle several conversations,
-  but the desktop app shows only the one started since it opened;
-  earlier ones stay in `libria.db`, out of reach. The project plan has a
-  list of conversations on screen.
+- **Hold several conversations on screen.** The commands (list, create,
+  open, rename, delete), the generation queue and the `generation-state`
+  event are there, but the screen shows only the conversation started
+  since it opened; earlier ones stay in `libria.db`, out of reach. The
+  project plan has a list of conversations on screen, each showing
+  whether its reply waits or is being written.
 - **Editable generation settings.** Temperature, top_p and `max_tokens`
   always use their defaults.
 

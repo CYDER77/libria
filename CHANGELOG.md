@@ -30,17 +30,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Conversation::restore` and `Message::restore` rebuild stored
   conversations and messages, checking the domain's rules (new errors
   `MisplacedSystemMessage` and `InterruptedNonAssistantMessage`).
+- `GenerationQueue` in `libria-application`: several conversations share
+  one loaded model. One reply is written at a time, first asked first
+  written; each conversation is idle, queued or generating, and every
+  change is reported. A queued reply can be withdrawn and a running one
+  stopped, without touching the others. Loading a model is refused while
+  a reply is queued or being written (`ModelInUse`) or another model
+  loads (`ModelLoading`); a message sent during a load waits for it.
+- Use cases `submit_message`, `start_next_reply`, `write_reply` and
+  `finish_reply` move a message and its reply through the queue; only
+  `write_reply` touches the engine, so it can run on a thread of its own.
+  Port `ReplyListener` hears a reply's chunks and how it ended, with the
+  fake `FakeReplyListener`; `FakeEngine::echoing` repeats the last
+  message, so each conversation gets a reply of its own.
+- Desktop commands `create_conversation`, `list_conversations`,
+  `open_conversation`, `rename_conversation` and
+  `delete_conversation`, and the `generation-state` event that pushes
+  each conversation's state to the page. New error codes `model_in_use`,
+  `conversation_not_found`, `storage_failure`, `empty_title` and
+  `title_too_long`.
 
 ### Changed
 
-- `send_message` takes a conversation id and saves the conversation after
-  the user's message and again once the reply ends, so a crash loses at
-  most the reply in progress.
-- The desktop worker keeps its conversation in a repository and starts
-  it with the first message. The repository is `libria.db` in the user's
-  data folder, opened before the window opens; when it cannot be opened,
-  the app exits and logs why. Storage failures are logged with their
-  details.
+- `send_message` is replaced by the four use cases of the queue. The
+  user's message is saved as soon as it is sent, before its reply waits,
+  and the reply once it ends, so a crash loses at most the reply in
+  progress. The reply is added to the conversation as stored when it
+  ends: a title changed meanwhile is kept, and a conversation deleted
+  meanwhile stays deleted.
+- `delete_conversation` takes the queue: it withdraws the conversation's
+  queued reply, or stops the one being written.
+- The desktop worker keeps its conversations in a repository: `libria.db`
+  in the user's data folder, opened before the window opens; when it
+  cannot be opened, the app exits and logs why. Storage failures are
+  logged with their details and reach the page as `storage_failure`.
+- The desktop worker runs two threads: a coordinator, which keeps the
+  conversations and the queue and answers at once, even while a reply is
+  written or a model loads, and an engine thread. `send_message` and
+  `stop_generation` take a conversation id, and `get_conversation` is
+  replaced by `open_conversation`. A second message in a conversation
+  that waits for its reply is refused as `busy`; a message in another
+  conversation waits its turn instead. A panic in the engine stops it,
+  and every request then fails with `engine_stopped`.
+- The chat screen starts its conversation with the first message
+  (`create_conversation`) and reloads it with `open_conversation`. The
+  window may listen to events (`core:event:allow-listen` and
+  `core:event:allow-unlisten`).
 - `sha2` 0.11.2, yanked, is replaced by 0.11.3 in `Cargo.lock`.
 
 ## [0.1.0] - 2026-11-29

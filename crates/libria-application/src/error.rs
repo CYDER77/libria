@@ -23,4 +23,15 @@ pub enum ApplicationError {
     /// no assistant message to keep.
     #[error("the model finished without writing any text")]
     EmptyReply,
+    /// The conversation already waits for a reply, queued or being
+    /// written: its next message must wait until that reply ends.
+    #[error("a reply is already queued or being written for this conversation")]
+    ReplyPending,
+    /// The model cannot change while a reply is queued or being written:
+    /// those replies were asked of the model loaded now.
+    #[error("a reply is queued or being written with the current model")]
+    ModelInUse,
+    /// Another model is still loading.
+    #[error("a model is already loading")]
+    ModelLoading,
 }

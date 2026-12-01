@@ -7,8 +7,8 @@ use libria_domain::{GenerationParams, Message, ModelDescriptor};
 ///
 /// Methods take `&mut self` because an engine holds the loaded model and
 /// runs one generation at a time. Deciding which thread drives the engine
-/// is the caller's job, not this port's: the desktop app gives it to one
-/// worker thread that owns it.
+/// is the caller's job, not this port's: the desktop app gives it to a
+/// thread of its own, which only loads models and writes replies.
 pub trait InferenceEngine {
     /// Loads the model that later replies will use, in place of any model
     /// loaded before.

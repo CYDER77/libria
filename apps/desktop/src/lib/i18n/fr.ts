@@ -53,6 +53,12 @@ export const fr: Messages = {
     unsupported_chat_template: 'Le gabarit de conversation de ce modèle n’est pas pris en charge.',
     empty_reply: 'Le modèle a répondu sans texte.',
     busy: 'Attendez la fin de la tâche en cours.',
+    model_in_use: 'Arrêtez ou attendez la fin des réponses en cours avant de changer de modèle.',
+    conversation_not_found: 'Cette conversation n’existe plus.',
+    storage_failure:
+      'Les conversations n’ont pas pu être enregistrées ou lues. Les détails sont dans les journaux.',
+    empty_title: 'Donnez un titre à la conversation.',
+    title_too_long: 'Ce titre est trop long.',
     engine_failure: 'Le moteur d’inférence a échoué. Les détails sont dans les journaux.',
     engine_stopped: 'Le moteur d’inférence s’est arrêté. Redémarrez LibrIA.',
     internal: 'Une erreur inattendue s’est produite.',

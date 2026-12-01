@@ -32,6 +32,8 @@ export class ChatSession {
   #messages = $state<ChatMessage[]>([])
   #generating = $state(false)
   #error = $state<ErrorCode | null>(null)
+  /** The conversation shown, once the first message has started it. */
+  #conversationId: string | null = null
 
   constructor(backend: Backend) {
     this.#backend = backend
@@ -112,7 +114,8 @@ export class ChatSession {
     // A chunk that would arrive after the reply has ended is dropped.
     let streaming = true
     try {
-      await this.#backend.sendMessage(text, (chunk) => {
+      const conversationId = await this.#conversation()
+      await this.#backend.sendMessage(conversationId, text, (chunk) => {
         if (streaming) {
           this.#appendToReply(chunk)
         }
@@ -126,6 +129,12 @@ export class ChatSession {
     }
   }
 
+  /** The id of the conversation shown, started now when there is none. */
+  async #conversation(): Promise<string> {
+    this.#conversationId ??= (await this.#backend.createConversation()).id
+    return this.#conversationId
+  }
+
   #appendToReply(chunk: string): void {
     const reply = this.#messages.at(-1)
     if (reply !== undefined) {
@@ -135,8 +144,13 @@ export class ChatSession {
 
   /** The worker's conversation is the reference: it replaces what was streamed. */
   async #reloadConversation(): Promise<void> {
+    if (this.#conversationId === null) {
+      // No conversation could be started, so the worker kept nothing.
+      this.#messages = []
+      return
+    }
     try {
-      const conversation = await this.#backend.getConversation()
+      const conversation = await this.#backend.openConversation(this.#conversationId)
       this.#messages = conversation.messages.map(shown)
     } catch (rejection) {
       this.#error ??= errorCode(rejection)
@@ -148,8 +162,11 @@ export class ChatSession {
 
   /** Asks the reply in progress to stop; it ends once the worker has stopped. */
   async stop(): Promise<void> {
+    if (this.#conversationId === null) {
+      return
+    }
     try {
-      await this.#backend.stopGeneration()
+      await this.#backend.stopGeneration(this.#conversationId)
     } catch (rejection) {
       this.#error = errorCode(rejection)
     }

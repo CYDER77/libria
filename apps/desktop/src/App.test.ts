@@ -6,7 +6,7 @@ import App from './App.svelte'
 import { i18n, type Locale } from './lib/i18n'
 import { en } from './lib/i18n/en'
 import { fr } from './lib/i18n/fr'
-import { FakeBackend } from './lib/testing/fake-backend'
+import { CONVERSATION_ID, FakeBackend } from './lib/testing/fake-backend'
 
 const MODEL_FILE = 'qwen2.5-0.5b-instruct-q4_k_m.gguf'
 
@@ -102,7 +102,7 @@ describe('chatting', () => {
     backend.emit('Il était une fois')
 
     await userEvent.click(screen.getByRole('button', { name: en.chat.stop }))
-    expect(backend.stops).toBe(1)
+    expect(backend.stops).toEqual([CONVERSATION_ID])
     backend.finishReply({ interrupted: true })
 
     expect(await screen.findByText(en.chat.interrupted)).toBeDefined()

@@ -1,8 +1,9 @@
 //! LibrIA desktop app: the Tauri shell around the use cases.
 //!
-//! The inference engine and the conversations live on a worker thread of
-//! their own ([`ChatWorker`]); the Tauri commands only pass requests to it.
-//! Failures reach the frontend as [`ErrorCode`]s, which the UI translates.
+//! The inference engine and the conversations live on the threads of the
+//! [`ChatWorker`]; the Tauri commands only pass requests to it. Failures
+//! reach the frontend as [`ErrorCode`]s, which the UI translates, and each
+//! conversation's state changes as [`GENERATION_STATE_EVENT`] events.
 
 mod commands;
 mod error_code;
@@ -14,11 +15,15 @@ mod worker;
 
 pub use error_code::ErrorCode;
 pub use startup::StartupError;
-pub use views::{ConversationView, MessageView, RoleView};
+pub use views::{
+    ConversationSummaryView, ConversationView, GENERATION_STATE_EVENT, GenerationStateView,
+    MessageView, RoleView, StateChangeView,
+};
 pub use worker::ChatWorker;
 
+use libria_application::queue::StateChange;
 use libria_llama::{LlamaEngine, LlamaSettings};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 use crate::system::{RandomIds, SystemClock};
 
@@ -35,9 +40,13 @@ fn start() -> Result<(), StartupError> {
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             commands::load_model,
+            commands::create_conversation,
+            commands::list_conversations,
+            commands::open_conversation,
+            commands::rename_conversation,
+            commands::delete_conversation,
             commands::send_message,
             commands::stop_generation,
-            commands::get_conversation,
         ])
         .build(tauri::generate_context!())?;
     // The worker starts between `build` and `run` rather than in Tauri's
@@ -46,7 +55,13 @@ fn start() -> Result<(), StartupError> {
     // here, whereas Tauri turns a failed `setup` into a panic.
     let conversations = startup::open_conversations(&app.path().app_data_dir()?)?;
     let engine = LlamaEngine::new(LlamaSettings::default());
-    let worker = ChatWorker::spawn(engine, conversations, SystemClock, RandomIds)
+    let window = app.handle().clone();
+    let on_state = move |change: StateChange| {
+        // Fails only when the window is gone, and then no one is left to
+        // tell.
+        let _ = window.emit(GENERATION_STATE_EVENT, StateChangeView::from(change));
+    };
+    let worker = ChatWorker::spawn(engine, conversations, SystemClock, RandomIds, on_state)
         .map_err(StartupError::Worker)?;
     app.manage(worker);
     app.run(|_, _| {});

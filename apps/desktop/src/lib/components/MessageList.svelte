@@ -9,24 +9,35 @@
   import MessageItem from './MessageItem.svelte'
 
   interface Props {
+    /**
+     * Names the conversation shown: when it changes, the list follows the
+     * bottom of the new one, wherever the user had scrolled the old one.
+     */
+    conversation?: string | null
     /** The conversation, oldest message first. */
     messages: readonly ChatMessage[]
+    /** Whether the reply being asked for waits for the model to be free. */
+    waiting?: boolean
     /** Opens a web link in the user's browser. */
     onOpenLink: (url: string) => Promise<void>
     /** Puts text on the clipboard. */
     onCopy: (text: string) => Promise<void>
   }
 
-  let { messages, onOpenLink, onCopy }: Props = $props()
+  let { conversation = null, messages, waiting = false, onOpenLink, onCopy }: Props = $props()
 
   const follower = new BottomFollower()
   const userTurns = $derived(messages.filter((message) => message.role === 'user').length)
   const writing = $derived(messages.some((message) => message.streaming))
+  // Derived, so that the effect below runs when the value changes, not
+  // each time the prop is read again.
+  const shownConversation = $derived(conversation)
 
   // `.pre` runs before the DOM changes, so following is back on before the
   // new message lands in the list.
   $effect.pre(() => {
     void userTurns
+    void shownConversation
     follower.resume()
   })
 </script>
@@ -43,7 +54,7 @@
 >
   <ol class="turns">
     {#each messages as message, index (index)}
-      <MessageItem {message} {onOpenLink} {onCopy} />
+      <MessageItem {message} waiting={waiting && message.streaming} {onOpenLink} {onCopy} />
     {/each}
   </ol>
 </div>
@@ -71,7 +82,9 @@
     list-style: none;
   }
 
-  @media (max-width: 64rem) {
+  /* By the width of the conversation, not the window's: the sidebar takes
+     part of it (the `chat` container is declared in App.svelte). */
+  @container chat (max-width: 64rem) {
     .turns {
       padding-right: 0;
     }

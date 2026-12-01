@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { readStored } from '../storage'
 import { CONVERSATION_ID, FakeBackend } from '../testing/fake-backend'
-import { ChatSession } from './session.svelte'
+import { ChatSession, LAST_CONVERSATION_KEY } from './session.svelte'
 
 /** Lets pending promise callbacks run. */
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
@@ -131,7 +132,7 @@ describe('sending before any model is ready', () => {
 describe('sending a message', () => {
   beforeEach(loadAModel)
 
-  it('can send only once a model is ready and no reply is being written', async () => {
+  it('can send only once a model is ready and no reply is asked for in the conversation', async () => {
     expect(session.canSend).toBe(true)
 
     void session.send('Bonjour')
@@ -170,7 +171,7 @@ describe('sending a message', () => {
     await session.send('Bonjour')
 
     expect(session.error).toBe('storage_failure')
-    expect(session.generating).toBe(false)
+    expect(session.replying).toBe(false)
     expect(session.messages).toEqual([])
     expect(backend.sent).toEqual([])
   })
@@ -178,7 +179,7 @@ describe('sending a message', () => {
   it('shows the message and an empty reply being written', () => {
     void session.send('Bonjour')
 
-    expect(session.generating).toBe(true)
+    expect(session.replying).toBe(true)
     expect(session.messages).toEqual([
       { role: 'user', text: 'Bonjour', interrupted: false, streaming: false },
       { role: 'assistant', text: '', interrupted: false, streaming: true },
@@ -202,7 +203,7 @@ describe('sending a message', () => {
     backend.finishReply({ kept: 'Salut !' })
     await sending
 
-    expect(session.generating).toBe(false)
+    expect(session.replying).toBe(false)
     expect(session.messages).toEqual([
       { role: 'user', text: 'Bonjour', interrupted: false, streaming: false },
       { role: 'assistant', text: 'Salut !', interrupted: false, streaming: false },
@@ -227,7 +228,7 @@ describe('sending a message', () => {
     await sending
 
     expect(session.error).toBe('context_too_long')
-    expect(session.generating).toBe(false)
+    expect(session.replying).toBe(false)
     expect(session.messages.at(-1)).toEqual({
       role: 'assistant',
       text: 'Sal',
@@ -257,12 +258,12 @@ describe('stopping a reply', () => {
     await session.stop()
     expect(backend.stops).toEqual([CONVERSATION_ID])
     // The reply goes on until the worker has actually stopped.
-    expect(session.generating).toBe(true)
+    expect(session.replying).toBe(true)
 
     backend.finishReply({ interrupted: true })
     await sending
 
-    expect(session.generating).toBe(false)
+    expect(session.replying).toBe(false)
     expect(session.messages.at(-1)).toMatchObject({
       text: 'Il était une fois',
       interrupted: true,
@@ -281,7 +282,7 @@ describe('when the worker cannot answer', () => {
     await sending
 
     expect(session.error).toBe('engine_stopped')
-    expect(session.generating).toBe(false)
+    expect(session.replying).toBe(false)
     expect(session.messages.at(-1)).toEqual({
       role: 'assistant',
       text: 'Sal',
@@ -319,5 +320,454 @@ describe('the error banner', () => {
     session.dismissError()
 
     expect(session.error).toBeNull()
+  })
+})
+
+/** A question of the user and the model's answer, as stored. */
+function exchange(question: string, answer: string) {
+  return [
+    { role: 'user' as const, text: question, interrupted: false },
+    { role: 'assistant' as const, text: answer, interrupted: false },
+  ]
+}
+
+/** The ids of the conversations listed, in order. */
+function listed(): string[] {
+  return session.conversations.map(({ id }) => id)
+}
+
+/** The texts of the conversation shown. */
+function shownTexts(): string[] {
+  return session.messages.map(({ text }) => text)
+}
+
+/** The state of the conversation `id`, as the list shows it. */
+function stateOf(id: string) {
+  return session.conversations.find((conversation) => conversation.id === id)?.state
+}
+
+describe('the list of conversations', () => {
+  it('lists the stored conversations at start, as the worker orders them', async () => {
+    const older = backend.addConversation({ title: 'Older', updatedAt: 1_000 })
+    const newer = backend.addConversation({ title: 'Newer', updatedAt: 2_000 })
+
+    await session.start()
+
+    expect(listed()).toEqual([newer, older])
+    expect(session.conversations[0]).toEqual({
+      id: newer,
+      title: 'Newer',
+      updatedAt: 2_000,
+      state: 'idle',
+    })
+  })
+
+  it('starts on a new conversation, with nothing saved, when none was open before', async () => {
+    backend.addConversation({ title: 'Older' })
+
+    await session.start()
+
+    expect(session.openId).toBeNull()
+    expect(session.messages).toEqual([])
+    expect(backend.created).toBe(0)
+  })
+
+  it('reports a list that cannot be read', async () => {
+    backend.listConversations = () => Promise.reject('storage_failure')
+
+    await session.start()
+
+    expect(session.error).toBe('storage_failure')
+    expect(session.conversations).toEqual([])
+  })
+
+  it('shows a new conversation as soon as its first message is sent, with its title', async () => {
+    await session.start()
+    await loadAModel()
+
+    await startSending('How do I make crêpes?')
+
+    expect(listed()).toEqual([CONVERSATION_ID])
+    expect(session.conversations[0]).toMatchObject({
+      title: 'How do I make crêpes?',
+      state: 'generating',
+    })
+  })
+
+  it('follows each conversation’s state as the worker reports it', async () => {
+    const id = backend.addConversation({ title: 'Trip' })
+    await session.start()
+
+    backend.changeState(id, 'queued')
+    expect(stateOf(id)).toBe('queued')
+
+    backend.changeState(id, 'generating')
+    expect(stateOf(id)).toBe('generating')
+
+    backend.changeState(id, 'idle')
+    expect(stateOf(id)).toBe('idle')
+  })
+
+  it('puts the conversation written in last at the top once its reply has ended', async () => {
+    const older = backend.addConversation({ title: 'Older', updatedAt: 1_000 })
+    const newer = backend.addConversation({ title: 'Newer', updatedAt: 2_000 })
+    await session.start()
+    await loadAModel()
+    await session.openConversation(older)
+
+    const { sending } = await startSending('Again')
+    backend.finishReply()
+    await sending
+
+    expect(listed()).toEqual([older, newer])
+  })
+
+  it('stops listening to the worker once disposed', async () => {
+    await session.start()
+    expect(backend.listeners).toBe(1)
+
+    session.dispose()
+
+    expect(backend.listeners).toBe(0)
+  })
+})
+
+describe('opening a conversation', () => {
+  beforeEach(loadAModel)
+
+  it('shows the messages it holds', async () => {
+    const id = backend.addConversation({ title: 'Crêpes', messages: exchange('Crêpes?', 'Flour.') })
+    await session.start()
+
+    await session.openConversation(id)
+
+    expect(session.openId).toBe(id)
+    expect(shownTexts()).toEqual(['Crêpes?', 'Flour.'])
+    expect(session.canSend).toBe(true)
+  })
+
+  it('remembers it for the next start', async () => {
+    const id = backend.addConversation({ title: 'Crêpes' })
+    await session.start()
+
+    await session.openConversation(id)
+
+    expect(readStored(LAST_CONVERSATION_KEY)).toBe(id)
+  })
+
+  it('sends the next message to it', async () => {
+    const id = backend.addConversation({ title: 'Crêpes', messages: exchange('Crêpes?', 'Flour.') })
+    await session.start()
+    await session.openConversation(id)
+
+    await startSending('And eggs?')
+
+    expect(backend.sent).toEqual([{ conversationId: id, text: 'And eggs?' }])
+    expect(backend.created).toBe(0)
+    expect(shownTexts()).toEqual(['Crêpes?', 'Flour.', 'And eggs?', ''])
+  })
+
+  it('cannot send until the conversation has been read', async () => {
+    const id = backend.addConversation({ title: 'Crêpes', messages: exchange('Crêpes?', 'Flour.') })
+    await session.start()
+    const read = backend.openConversation.bind(backend)
+    let answer = () => {}
+    backend.openConversation = (conversationId) =>
+      new Promise((resolve) => {
+        answer = () => resolve(read(conversationId))
+      })
+
+    const opening = session.openConversation(id)
+    expect(session.canSend).toBe(false)
+    void session.send('Eggs?')
+
+    answer()
+    await opening
+    expect(backend.sent).toEqual([])
+    expect(shownTexts()).toEqual(['Crêpes?', 'Flour.'])
+    expect(session.canSend).toBe(true)
+  })
+
+  it('reports a conversation that cannot be opened', async () => {
+    await session.start()
+
+    await session.openConversation('gone')
+
+    expect(session.error).toBe('conversation_not_found')
+    expect(session.messages).toEqual([])
+  })
+})
+
+describe('starting a new conversation', () => {
+  beforeEach(loadAModel)
+
+  it('shows an empty conversation, saves nothing and forgets the one open', async () => {
+    const id = backend.addConversation({ title: 'Crêpes', messages: exchange('Crêpes?', 'Flour.') })
+    await session.start()
+    await session.openConversation(id)
+
+    session.newConversation()
+
+    expect(session.openId).toBeNull()
+    expect(session.messages).toEqual([])
+    expect(backend.created).toBe(0)
+    expect(readStored(LAST_CONVERSATION_KEY)).toBeNull()
+  })
+
+  it('gives the first message a conversation of its own, remembered for the next start', async () => {
+    const id = backend.addConversation({ title: 'Crêpes' })
+    await session.start()
+    await session.openConversation(id)
+    session.newConversation()
+
+    await startSending('Hello')
+
+    expect(backend.sent).toEqual([{ conversationId: CONVERSATION_ID, text: 'Hello' }])
+    expect(session.openId).toBe(CONVERSATION_ID)
+    expect(readStored(LAST_CONVERSATION_KEY)).toBe(CONVERSATION_ID)
+  })
+})
+
+describe('restoring at start', () => {
+  it('reopens the conversation open when the app last closed', async () => {
+    const id = backend.addConversation({ title: 'Crêpes', messages: exchange('Crêpes?', 'Flour.') })
+    backend.addConversation({ title: 'Newer' })
+    localStorage.setItem(LAST_CONVERSATION_KEY, id)
+
+    await session.start()
+
+    expect(session.openId).toBe(id)
+    expect(shownTexts()).toEqual(['Crêpes?', 'Flour.'])
+  })
+
+  it('starts on a new conversation when the last one open has been deleted since', async () => {
+    backend.addConversation({ title: 'Crêpes' })
+    localStorage.setItem(LAST_CONVERSATION_KEY, 'deleted-since')
+
+    await session.start()
+
+    expect(session.openId).toBeNull()
+    expect(session.error).toBeNull()
+  })
+
+  it('finds the conversations of the previous run after a restart', async () => {
+    await session.start()
+    await loadAModel()
+    const { sending } = await startSending('Bonjour')
+    backend.emit('Salut !')
+    backend.finishReply()
+    await sending
+    session.dispose()
+
+    const restarted = new ChatSession(backend)
+    await restarted.start()
+
+    expect(restarted.conversations.map(({ id }) => id)).toEqual([CONVERSATION_ID])
+    expect(restarted.openId).toBe(CONVERSATION_ID)
+    expect(restarted.messages.map(({ text }) => text)).toEqual(['Bonjour', 'Salut !'])
+  })
+})
+
+describe('a reply in a conversation not on screen', () => {
+  beforeEach(async () => {
+    await session.start()
+    await loadAModel()
+  })
+
+  it('keeps streaming into its own conversation while another one is shown', async () => {
+    const { sending } = await startSending('Bonjour')
+    backend.emit('Bon')
+
+    session.newConversation()
+    expect(session.messages).toEqual([])
+    expect(session.replying).toBe(false)
+
+    backend.emit('jour !')
+    await session.openConversation(CONVERSATION_ID)
+
+    expect(session.replying).toBe(true)
+    expect(session.messages.at(-1)).toMatchObject({ text: 'Bonjour !', streaming: true })
+
+    backend.emit(' Ça va ?')
+    expect(session.messages.at(-1)?.text).toBe('Bonjour ! Ça va ?')
+
+    backend.finishReply()
+    await sending
+    expect(session.replying).toBe(false)
+    expect(session.messages.at(-1)).toMatchObject({ text: 'Bonjour ! Ça va ?', streaming: false })
+  })
+
+  it('leaves the shown conversation alone when the hidden reply ends', async () => {
+    const other = backend.addConversation({ title: 'Other', messages: exchange('Hi', 'Hello') })
+    const { sending } = await startSending('Bonjour')
+    await session.openConversation(other)
+
+    backend.emit('Salut')
+    backend.finishReply()
+    await sending
+
+    expect(session.openId).toBe(other)
+    expect(shownTexts()).toEqual(['Hi', 'Hello'])
+  })
+
+  it('lets another conversation ask meanwhile; its reply waits its turn', async () => {
+    const first = await startSending('Bonjour')
+    session.newConversation()
+
+    const second = await startSending('Salut')
+    const secondId = 'conversation-2'
+
+    expect(session.openId).toBe(secondId)
+    expect(stateOf(CONVERSATION_ID)).toBe('generating')
+    expect(stateOf(secondId)).toBe('queued')
+    expect(session.waiting).toBe(true)
+    expect(session.replying).toBe(true)
+    expect(session.canSend).toBe(false)
+
+    backend.finishReply()
+    await first.sending
+    expect(stateOf(secondId)).toBe('generating')
+    expect(session.waiting).toBe(false)
+
+    backend.emit('Coucou')
+    backend.finishReply()
+    await second.sending
+    expect(shownTexts()).toEqual(['Salut', 'Coucou'])
+    expect(session.canSend).toBe(true)
+  })
+
+  it('stops the reply of the conversation shown, not another', async () => {
+    await startSending('Bonjour')
+    session.newConversation()
+    await startSending('Salut')
+
+    await session.stop()
+
+    expect(backend.stops).toEqual(['conversation-2'])
+  })
+
+  it('shows a failed reply’s error in its own conversation only', async () => {
+    const { sending } = await startSending('Bonjour')
+    session.newConversation()
+
+    backend.failReply('context_too_long')
+    await sending
+    expect(session.error).toBeNull()
+
+    await session.openConversation(CONVERSATION_ID)
+    expect(session.error).toBe('context_too_long')
+  })
+
+  it('cannot change the model while any conversation waits for or receives a reply', async () => {
+    const { sending } = await startSending('Bonjour')
+    session.newConversation()
+
+    expect(session.canChooseModel).toBe(false)
+
+    backend.finishReply()
+    await sending
+    expect(session.canChooseModel).toBe(true)
+  })
+})
+
+describe('renaming a conversation', () => {
+  let id: string
+
+  beforeEach(async () => {
+    id = backend.addConversation({ title: 'Crêpes' })
+    await session.start()
+  })
+
+  it('gives it the new title', async () => {
+    await session.renameConversation(id, 'Pancakes')
+
+    expect(backend.renames).toEqual([{ conversationId: id, title: 'Pancakes' }])
+    expect(session.conversations[0].title).toBe('Pancakes')
+  })
+
+  it('keeps the old title when the new one is blank', async () => {
+    await session.renameConversation(id, '   ')
+
+    expect(backend.renames).toEqual([])
+    expect(session.conversations[0].title).toBe('Crêpes')
+    expect(session.error).toBeNull()
+  })
+
+  it('does not ask the worker when the title has not changed', async () => {
+    await session.renameConversation(id, ' Crêpes ')
+
+    expect(backend.renames).toEqual([])
+  })
+
+  it('reports a refused title and shows the stored one again', async () => {
+    backend.renameConversation = () => Promise.reject('title_too_long')
+
+    await session.renameConversation(id, 'Far too long')
+
+    expect(session.error).toBe('title_too_long')
+    expect(session.conversations[0].title).toBe('Crêpes')
+  })
+})
+
+describe('deleting a conversation', () => {
+  let crepes: string
+  let trip: string
+
+  beforeEach(async () => {
+    crepes = backend.addConversation({ title: 'Crêpes', messages: exchange('Crêpes?', 'Flour.') })
+    trip = backend.addConversation({ title: 'Trip' })
+    await session.start()
+    await loadAModel()
+  })
+
+  it('takes it off the list', async () => {
+    await session.deleteConversation(crepes)
+
+    expect(backend.deletions).toEqual([crepes])
+    expect(listed()).toEqual([trip])
+  })
+
+  it('shows a new conversation in place of the open one, and forgets it', async () => {
+    await session.openConversation(crepes)
+
+    await session.deleteConversation(crepes)
+
+    expect(session.openId).toBeNull()
+    expect(session.messages).toEqual([])
+    expect(readStored(LAST_CONVERSATION_KEY)).toBeNull()
+  })
+
+  it('keeps the open conversation on screen when another one is deleted', async () => {
+    await session.openConversation(crepes)
+
+    await session.deleteConversation(trip)
+
+    expect(session.openId).toBe(crepes)
+    expect(shownTexts()).toEqual(['Crêpes?', 'Flour.'])
+  })
+
+  it('drops its reply in progress quietly', async () => {
+    await session.openConversation(crepes)
+    const { sending } = await startSending('Eggs?')
+    backend.emit('Two')
+
+    await session.deleteConversation(crepes)
+    await sending
+
+    expect(session.error).toBeNull()
+    expect(session.replying).toBe(false)
+    expect(session.canChooseModel).toBe(true)
+    expect(listed()).toEqual([trip])
+  })
+
+  it('reports a deletion that failed and keeps the conversation', async () => {
+    await session.openConversation(crepes)
+    backend.deleteConversation = () => Promise.reject('storage_failure')
+
+    await session.deleteConversation(crepes)
+
+    expect(session.error).toBe('storage_failure')
+    expect(session.openId).toBe(crepes)
+    expect(listed()).toContain(crepes)
   })
 })

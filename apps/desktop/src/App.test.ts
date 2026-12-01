@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/svelte'
+import { render, screen, waitFor, within } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it } from 'vitest'
 
@@ -6,7 +6,9 @@ import App from './App.svelte'
 import { i18n, type Locale } from './lib/i18n'
 import { en } from './lib/i18n/en'
 import { fr } from './lib/i18n/fr'
+import { LAST_CONVERSATION_KEY } from './lib/chat/session.svelte'
 import { CONVERSATION_ID, FakeBackend } from './lib/testing/fake-backend'
+import { setNarrowWindow } from './lib/testing/media'
 
 const MODEL_FILE = 'qwen2.5-0.5b-instruct-q4_k_m.gguf'
 
@@ -79,7 +81,7 @@ describe('chatting', () => {
     backend.emit('Bon')
     backend.emit('jour !')
 
-    const items = await screen.findAllByRole('listitem')
+    const items = within(await screen.findByRole('log')).getAllByRole('listitem')
     expect(items).toHaveLength(2)
     expect(items[0].textContent).toContain('Bonjour')
     expect(await within(items[1]).findByText('Bonjour !')).toBeDefined()
@@ -158,5 +160,268 @@ describe('languages', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Français' }))
 
     expect(screen.getByRole('alert').textContent).toContain(fr.errors.unsupported_format)
+  })
+})
+
+/** The list of conversations, in the sidebar. */
+function sidebar(): HTMLElement {
+  return screen.getByRole('navigation', { name: en.conversations.list })
+}
+
+/** The row of the conversation titled `title` in the sidebar. */
+async function row(title: string): Promise<HTMLElement> {
+  const item = await waitFor(() => {
+    const found = within(sidebar())
+      .getAllByRole('listitem')
+      .find((candidate) => candidate.querySelector('.title')?.textContent === title)
+    if (found === undefined) {
+      throw new Error(`no conversation titled ${title}`)
+    }
+    return found
+  })
+  return item
+}
+
+/** The button that opens the conversation of `item`. */
+function opener(item: HTMLElement): HTMLElement {
+  return item.querySelector<HTMLElement>('button.open') as HTMLElement
+}
+
+/**
+ * Whether `element` is inert. Svelte sets the `inert` property, which a
+ * browser reflects as the attribute; jsdom only keeps the property.
+ */
+function isInert(element: Element | null): boolean {
+  return (element as HTMLElement | null)?.inert === true
+}
+
+/** The texts of the conversation shown, once no reply is being written. */
+function shownTexts(): string[] {
+  return messages().map((item) => item.querySelector('.body')?.textContent?.trim() ?? '')
+}
+
+async function send(text: string) {
+  await userEvent.type(screen.getByRole('textbox', { name: en.chat.message }), `${text}{Enter}`)
+}
+
+const exchange = (question: string, answer: string) => [
+  { role: 'user' as const, text: question, interrupted: false },
+  { role: 'assistant' as const, text: answer, interrupted: false },
+]
+
+describe('the list of conversations', () => {
+  it('lists the conversations of earlier runs under the day they last changed', async () => {
+    backend.addConversation({ title: 'Gifts', updatedAt: new Date(2020, 0, 1).getTime() })
+    backend.addConversation({ title: 'Crêpes' })
+
+    renderApp()
+
+    await row('Crêpes')
+    expect(within(sidebar()).getAllByRole('heading').map((h) => h.textContent)).toEqual([
+      en.conversations.today,
+      en.conversations.earlier,
+    ])
+    expect(
+      within(within(sidebar()).getByRole('list', { name: en.conversations.earlier })).getByText(
+        'Gifts',
+      ),
+    ).toBeDefined()
+  })
+
+  it('shows a conversation as soon as it starts, with its reply being written', async () => {
+    renderApp()
+    await loadModel()
+
+    await send('How do I make crêpes?')
+
+    const item = await row('How do I make crêpes?')
+    expect(within(item).getByText(en.conversations.generating)).toBeDefined()
+    expect(opener(item).getAttribute('aria-current')).toBe('page')
+
+    backend.finishReply()
+    await waitFor(() => expect(within(item).queryByText(en.conversations.generating)).toBeNull())
+  })
+
+  it('starts a new conversation with the button, or with Ctrl+N', async () => {
+    renderApp()
+    await loadModel()
+    await send('Bonjour')
+    backend.finishReply()
+    await row('Bonjour')
+
+    await userEvent.click(within(sidebar()).getByRole('button', { name: en.conversations.new }))
+    expect(await screen.findByText(en.model.ready)).toBeDefined()
+    expect(screen.queryByRole('log')).toBeNull()
+
+    await userEvent.click(opener(await row('Bonjour')))
+    expect(await screen.findByRole('log')).toBeDefined()
+
+    await userEvent.keyboard('{Control>}n{/Control}')
+    expect(await screen.findByText(en.model.ready)).toBeDefined()
+    expect(document.activeElement).toBe(screen.getByRole('textbox', { name: en.chat.message }))
+    expect(backend.created).toBe(1)
+  })
+
+  it('keeps a reply streaming while another conversation is shown, and shows the queue', async () => {
+    renderApp()
+    await loadModel()
+    await send('Bonjour')
+    backend.emit('Bon')
+
+    await userEvent.keyboard('{Control>}n{/Control}')
+    await send('Salut')
+
+    const waiting = await row('Salut')
+    expect(within(waiting).getByText(en.conversations.queued)).toBeDefined()
+    expect(screen.getByRole('status').textContent).toContain(en.chat.waiting)
+    expect(within(await row('Bonjour')).getByText(en.conversations.generating)).toBeDefined()
+
+    backend.emit('jour !')
+    await userEvent.click(opener(await row('Bonjour')))
+
+    await waitFor(() => expect(messages()).toHaveLength(2))
+    expect(messages()[1].textContent).toContain('Bonjour !')
+    expect(screen.getByRole('button', { name: en.chat.stop })).toBeDefined()
+    backend.finishReply()
+    await waitFor(() => expect(within(waiting).getByText(en.conversations.generating)).toBeDefined())
+  })
+
+  it('renames a conversation in place', async () => {
+    backend.addConversation({ title: 'Crêpes' })
+    renderApp()
+
+    await userEvent.click(
+      within(await row('Crêpes')).getByRole('button', { name: en.conversations.rename('Crêpes') }),
+    )
+    const field = screen.getByRole('textbox', { name: en.conversations.titleField })
+    await userEvent.clear(field)
+    await userEvent.type(field, 'Pancakes{Enter}')
+
+    expect(await row('Pancakes')).toBeDefined()
+    expect(backend.conversations[0].title).toBe('Pancakes')
+  })
+
+  it('deletes a conversation only once the user confirms', async () => {
+    const id = backend.addConversation({ title: 'Crêpes', messages: exchange('Crêpes?', 'Flour.') })
+    localStorage.setItem(LAST_CONVERSATION_KEY, id)
+    renderApp()
+    const deleteButton = within(await row('Crêpes')).getByRole('button', {
+      name: en.conversations.delete('Crêpes'),
+    })
+
+    await userEvent.click(deleteButton)
+    const dialog = screen.getByRole('alertdialog', { name: en.conversations.deleteQuestion })
+    expect(dialog.textContent).toContain(en.conversations.deleteForGood('Crêpes'))
+    expect(dialog.textContent).not.toContain(en.conversations.deleteStopsReply)
+    expect(isInert(screen.getByRole('banner').closest('.app'))).toBe(true)
+
+    await userEvent.click(within(dialog).getByRole('button', { name: en.conversations.cancel }))
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(backend.deletions).toEqual([])
+    expect(isInert(screen.getByRole('banner').closest('.app'))).toBe(false)
+
+    await userEvent.click(deleteButton)
+    await userEvent.click(screen.getByRole('button', { name: en.conversations.confirmDelete }))
+
+    expect(backend.deletions).toEqual([id])
+    await waitFor(() => expect(within(sidebar()).queryByText('Crêpes')).toBeNull())
+    expect(screen.queryByRole('log')).toBeNull()
+  })
+
+  it('warns that deleting a conversation stops its reply in progress', async () => {
+    renderApp()
+    await loadModel()
+    await send('Bonjour')
+
+    await userEvent.click(
+      within(await row('Bonjour')).getByRole('button', { name: en.conversations.delete('Bonjour') }),
+    )
+
+    expect(screen.getByRole('alertdialog').textContent).toContain(
+      en.conversations.deleteStopsReply,
+    )
+  })
+})
+
+describe('restarting', () => {
+  it('reopens the conversation open when the app last closed', async () => {
+    const id = backend.addConversation({ title: 'Crêpes', messages: exchange('Crêpes?', 'Flour.') })
+    backend.addConversation({ title: 'Newer' })
+    localStorage.setItem(LAST_CONVERSATION_KEY, id)
+
+    renderApp()
+
+    await waitFor(() => expect(shownTexts()).toEqual(['Crêpes?', 'Flour.']))
+    expect(opener(await row('Crêpes')).getAttribute('aria-current')).toBe('page')
+    // No model is loaded at start: the conversation can be read, not continued.
+    expect(screen.getByRole('textbox', { name: en.chat.message })).toHaveProperty('disabled', true)
+  })
+
+  it('finds the conversations again, and the one that was open', async () => {
+    const first = renderApp()
+    await loadModel()
+    await send('Bonjour')
+    backend.emit('Salut !')
+    backend.finishReply()
+    await waitFor(() => expect(shownTexts()).toEqual(['Bonjour', 'Salut !']))
+    first.unmount()
+
+    renderApp()
+
+    expect(await row('Bonjour')).toBeDefined()
+    await waitFor(() => expect(shownTexts()).toEqual(['Bonjour', 'Salut !']))
+  })
+})
+
+describe('the sidebar', () => {
+  it('folds away and back with the button of the top bar', async () => {
+    renderApp()
+    const toggle = screen.getByRole('button', { name: en.conversations.list })
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+
+    await userEvent.click(toggle)
+    expect(screen.queryByRole('navigation')).toBeNull()
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+
+    await userEvent.click(toggle)
+    expect(sidebar()).toBeDefined()
+  })
+
+  describe('on a narrow window', () => {
+    beforeEach(() => {
+      setNarrowWindow(true)
+    })
+
+    it('is hidden at first, and opens over the conversation with the focus in it', async () => {
+      renderApp()
+      expect(screen.queryByRole('navigation')).toBeNull()
+
+      await userEvent.click(screen.getByRole('button', { name: en.conversations.list }))
+
+      expect(document.activeElement).toBe(
+        within(sidebar()).getByRole('button', { name: en.conversations.new }),
+      )
+      expect(isInert(screen.getByRole('main').closest('.chat'))).toBe(true)
+    })
+
+    it('closes once a conversation is chosen', async () => {
+      backend.addConversation({ title: 'Crêpes', messages: exchange('Crêpes?', 'Flour.') })
+      renderApp()
+      await userEvent.click(screen.getByRole('button', { name: en.conversations.list }))
+
+      await userEvent.click(opener(await row('Crêpes')))
+
+      expect(screen.queryByRole('navigation')).toBeNull()
+      await waitFor(() => expect(shownTexts()).toEqual(['Crêpes?', 'Flour.']))
+    })
+
+    it('closes with Escape', async () => {
+      renderApp()
+      await userEvent.click(screen.getByRole('button', { name: en.conversations.list }))
+
+      await userEvent.keyboard('{Escape}')
+
+      expect(screen.queryByRole('navigation')).toBeNull()
+    })
   })
 })

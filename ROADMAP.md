@@ -73,21 +73,11 @@ The limitations of the current release are listed in the README's
 
 ## Conversations
 
-- **A "new conversation" action.** Once a conversation fills the
-  context window, every message is refused as `context_too_long` and
-  only a restart helps. The `create_conversation` command exists; a
-  button remains.
 - **Tell a reply cut by a limit from a finished one.** When generation
   stops at `max_tokens` or because the context window is full, the port
   returns `Ok` and the reply is recorded as complete. Have
   `InferenceEngine::generate` return why it stopped, and record such a
   reply as interrupted.
-- **Hold several conversations on screen.** The commands (list, create,
-  open, rename, delete), the generation queue and the `generation-state`
-  event are there, but the screen shows only the conversation started
-  since it opened; earlier ones stay in `libria.db`, out of reach. The
-  project plan has a list of conversations on screen, each showing
-  whether its reply waits or is being written.
 - **Editable generation settings.** Temperature, top_p and `max_tokens`
   always use their defaults.
 

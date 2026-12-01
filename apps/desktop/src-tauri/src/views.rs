@@ -321,6 +321,18 @@ mod tests {
     }
 
     #[test]
+    fn the_frontend_limits_a_title_to_the_domain_s_length() {
+        // Read at compile time, so this test is rebuilt when api.ts changes.
+        let api = include_str!("../../src/lib/api.ts");
+        let declaration = format!("TITLE_MAX_CHARS = {}", Title::MAX_CHARS);
+
+        assert!(
+            api.contains(&declaration),
+            "src/lib/api.ts must declare `{declaration}`"
+        );
+    }
+
+    #[test]
     fn the_frontend_listens_to_the_event_under_the_same_name() {
         // Read at compile time, so this test is rebuilt when api.ts changes.
         let api = include_str!("../../src/lib/api.ts");

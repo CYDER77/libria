@@ -4,9 +4,11 @@ LibrIA is an open-source desktop app to chat with large language models
 running locally. You pick a model file (GGUF first), open one or more
 conversations, and everything runs on your machine.
 
-**Status:** version 0.1.0, the first release. You can load a GGUF chat
-model and hold one conversation with it, in English or French, on the
-CPU. Read the [known limitations](#known-limitations) before you start.
+**Status:** version 0.1.0, the first release, loads a GGUF chat model
+and holds one conversation with it, in English or French, on the CPU.
+The code here, not released yet, keeps several conversations, listed in
+a sidebar (see the [changelog](CHANGELOG.md)). Read the [known
+limitations](#known-limitations) before you start.
 
 ## Quick start
 
@@ -85,15 +87,13 @@ are a good balance between size and quality.
 
 Version 0.1.0 is deliberately small. In particular:
 
-- **One conversation per session on screen.** Conversations are saved on
-  disk (see the [desktop README](apps/desktop/README.md#where-conversations-are-kept)),
-  but the screen shows only the one started since the app opened.
-  Earlier ones are kept, out of reach until the list of conversations
-  arrives, and there is no "new conversation" action yet.
-- **A full context window is a dead end.** The model reads at most 4096
-  tokens (the whole conversation plus its reply). Once the conversation
-  reaches that size, every new message is refused with "The conversation
-  is too long for this model". Restart the app to start over.
+- **A full context window ends a conversation.** The model reads at
+  most 4096 tokens (the whole conversation plus its reply). Once the
+  conversation reaches that size, every new message is refused with "The
+  conversation is too long for this model". Start a new conversation to
+  go on.
+- **The model is not reloaded at start.** The conversation open last is
+  shown again, but a model must be chosen before writing.
 - **A reply cut short by a limit looks complete.** A reply stops at 2048
   tokens, or earlier when the context window is full; it is then shown
   as finished, not as "Stopped before the end".
@@ -141,7 +141,8 @@ The code follows a hexagonal (ports and adapters) architecture:
 - `apps/desktop`: the Tauri desktop app. One thread owns the conversations
   (stored by `libria-store`) and the generation queue and always
   answers; another owns the engine. Thin Tauri commands pass them
-  requests, and a Svelte chat screen drives them. See its [README](apps/desktop/README.md).
+  requests, and a Svelte chat screen, with its list of conversations,
+  drives them. See its [README](apps/desktop/README.md).
 
 Another adapter crate (model hub) will be added later.
 

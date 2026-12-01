@@ -49,6 +49,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each conversation's state to the page. New error codes `model_in_use`,
   `conversation_not_found`, `storage_failure`, `empty_title` and
   `title_too_long`.
+- The desktop screen holds several conversations, listed in a sidebar
+  under today, yesterday and earlier, the most recently updated first.
+  New conversation button and shortcut (Ctrl+N, ⌘N on macOS); nothing is
+  saved until the first message. Rename in place (button, double click
+  or F2; Escape keeps the old title, a blank one is ignored); delete
+  after a confirmation that says when a reply in progress will be
+  stopped. A reply keeps streaming into its conversation while another
+  is shown, and each row shows whether its reply waits or is being
+  written. The conversation open last is reopened at start. The sidebar
+  folds away, and on a narrow window (below 760 px) opens over the
+  conversation; the window is at least 400 px wide. All new texts are in
+  English and French.
 
 ### Changed
 

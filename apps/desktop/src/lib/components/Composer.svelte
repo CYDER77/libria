@@ -52,6 +52,11 @@
     }
   }
 
+  /** Puts the focus in the field, for example after a new conversation is started. */
+  export function focus(): void {
+    field?.focus()
+  }
+
   // The field grows with its text, up to a limit.
   $effect(() => {
     void text

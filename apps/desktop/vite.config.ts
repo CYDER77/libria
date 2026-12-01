@@ -33,5 +33,6 @@ export default defineConfig({
     // its authors warn against the faster happy-dom.
     environment: 'jsdom',
     include: ['src/**/*.test.ts'],
+    setupFiles: ['src/lib/testing/setup.ts'],
   },
 })

@@ -4,9 +4,10 @@ The Tauri v2 shell that puts the use cases in a window. The frontend is
 Svelte 5 + TypeScript built by Vite (no SvelteKit); the Rust side lives in
 `src-tauri/` (crate `libria-desktop`, executable `libria`).
 
-The window holds one chat screen: choose a GGUF model, chat with it,
-stop a reply. Replies are rendered as Markdown; the UI speaks English and
-French and follows the system's light or dark theme.
+The window holds one chat screen: choose a GGUF model, then hold several
+conversations with it, listed in a sidebar; stop a reply, rename or
+delete a conversation. Replies are rendered as Markdown; the UI speaks
+English and French and follows the system's light or dark theme.
 
 ## Running it
 
@@ -157,32 +158,61 @@ architecture"…). Only warnings and errors are kept by default;
 
 ```
 src/
-  App.svelte               the screen: top bar, conversation, field
+  App.svelte               the screen: top bar, sidebar, conversation, field
   main.ts                  mounts App with the real backend
   styles/theme.css         colours (light and dark), fonts, focus ring
   lib/
     api.ts                 typed commands, error codes, tauriBackend
     backend.ts             Backend: what the screen asks of the system
     chat/session.svelte.ts ChatSession: the screen's state and actions
+    chat/grouping.ts       the list cut into today, yesterday, earlier
+    layout.svelte.ts       whether the sidebar shows, on any width
+    shortcuts.ts           the keyboard shortcuts
+    storage.ts             what the page remembers between two runs
     markdown.ts            Markdown to safe HTML
     autoscroll.ts          the auto-scroll rule
     i18n/                  texts in English and French
-    components/            TopBar, LanguageSwitch, ModelEmptyState,
-                           MessageList, MessageItem, Markdown,
-                           ErrorBanner, Composer
-    testing/               FakeBackend, for tests
+    components/            TopBar, LanguageSwitch, Sidebar,
+                           ConversationItem, ConfirmDialog,
+                           ModelEmptyState, MessageList, MessageItem,
+                           Markdown, ErrorBanner, Composer
+    testing/               FakeBackend, a fake matchMedia, test setup
 ```
 
 - **Components hold no rule.** `ChatSession` decides what happens (load,
-  send, stream, stop, errors); it reaches Tauri only through the
-  `Backend` interface, so it is tested with `FakeBackend`, without a
-  window. `tauriBackend` (in `api.ts`) only forwards to Tauri and is not
+  list, open, send, stream, stop, rename, delete, errors); it reaches
+  Tauri only through the `Backend` interface, so it is tested with
+  `FakeBackend`, which plays the worker and its queue, without a window.
+  `tauriBackend` (in `api.ts`) only forwards to Tauri and is not
   unit-tested.
-- **The worker's conversation is the reference.** The screen shows one
-  conversation, started by the first message. Chunks are shown as they
-  arrive; once a reply ends, the screen reloads the conversation from the
-  worker. The other commands and the `generation-state` event are wrapped
-  in `api.ts`, ready for a list of conversations on screen.
+- **The worker is the reference.** The list is read from it at start,
+  after each action and on each `generation-state` event, in its order
+  (the most recently updated first); the page only cuts it into today,
+  yesterday and earlier, by the local calendar. A conversation is read
+  from the worker each time it is opened, and again once its reply ends.
+  The page adds only what the worker cannot give back: the reply being
+  streamed, and why the last reply failed.
+- **Replies go on in the background.** Each conversation shown keeps its
+  own messages on the page, so a reply streams into its conversation
+  while another is on screen, and is there when the user comes back.
+  Each row shows whether its reply waits (`queued`) or is being written
+  (`generating`); a waiting reply says so in place of "LibrIA is
+  writing…".
+- **New conversation** (button, or Ctrl+N, ⌘N on macOS) shows an empty
+  conversation; nothing is saved until its first message.
+- **Rename in place**: the rename button, a double click or F2 turn the
+  title into a field. Enter or leaving the field saves, Escape keeps the
+  old title, and a blank title is ignored.
+- **Delete** asks first, in a dialog whose focus starts on Cancel, and
+  says when the reply in progress will be stopped.
+- **Remembered between runs**, in the webview's local storage (not in
+  `libria.db`): the conversation open last (`libria.lastConversation`),
+  reopened at start if it still exists, and whether the sidebar is folded
+  (`libria.sidebarCollapsed`). Clearing them loses nothing but these
+  choices.
+- **Narrow windows.** Below 760 px the sidebar is hidden and opens over
+  the conversation; choosing a conversation, Escape or a click beside it
+  closes it. The window cannot be narrower than 400 px.
 - **Auto-scroll.** The list follows new text while the user is within
   48 px of its bottom; once they scroll up, it stays still until they
   come back down or send a message.

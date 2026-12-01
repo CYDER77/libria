@@ -34,6 +34,14 @@ export const ERROR_CODES = [
 /** One of the stable codes a command rejects with. */
 export type ErrorCode = (typeof ERROR_CODES)[number]
 
+/**
+ * The most characters a conversation title may have. Mirrors
+ * `Title::MAX_CHARS` in libria-domain (a test in src-tauri/src/views.rs
+ * compares the two). The worker checks titles anyway: this only lets the
+ * title field stop the user before a refusal.
+ */
+export const TITLE_MAX_CHARS = 80
+
 /** Who wrote a message. Mirrors `RoleView`. */
 export type Role = 'system' | 'user' | 'assistant'
 
@@ -173,9 +181,13 @@ export const tauriBackend: Backend = {
   chooseModelFile,
   loadModel,
   createConversation,
+  listConversations,
+  renameConversation,
+  deleteConversation,
   sendMessage,
   stopGeneration,
   openConversation,
+  onGenerationStateChange,
   // The opener plugin only lets http and https through
   // (src-tauri/capabilities/default.json).
   openLink: (url) => openUrl(url),

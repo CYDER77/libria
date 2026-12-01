@@ -54,6 +54,38 @@ describe('the message list', () => {
     expect(list.scrollTop).toBe(list.scrollHeight - list.clientHeight)
   })
 
+  it('shows the bottom of the conversation the user switches to, even after scrolling up', async () => {
+    const first = [message('user', 'one'), message('assistant', 'two')]
+    const { rerender } = render(MessageList, {
+      props: { conversation: 'a', messages: first, ...callbacks },
+    })
+    const list = screen.getByRole('log')
+    playLayout(list)
+    list.scrollTop = 0
+    list.dispatchEvent(new Event('scroll'))
+
+    await rerender({
+      conversation: 'b',
+      messages: [message('user', 'three'), message('assistant', 'four'), message('assistant', 'five')],
+    })
+    await flush()
+
+    expect(list.scrollTop).toBe(list.scrollHeight - list.clientHeight)
+  })
+
+  it('says when the reply waits for the model to be free', () => {
+    render(MessageList, {
+      props: {
+        messages: [message('user', 'one'), message('assistant', '', true)],
+        waiting: true,
+        ...callbacks,
+      },
+    })
+
+    expect(screen.getByRole('status').textContent).toContain(i18n.m.chat.waiting)
+    expect(screen.getByRole('status').textContent).not.toContain(i18n.m.chat.writing)
+  })
+
   it('tells assistive technologies to wait while a reply is being written', () => {
     render(MessageList, {
       props: { messages: [message('user', 'one'), message('assistant', '', true)], ...callbacks },

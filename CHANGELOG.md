@@ -1,0 +1,128 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-11-29
+
+The first release: chat with a local GGUF model in a desktop window.
+
+### Added
+
+#### Desktop app
+
+- Tauri 2.12 desktop app in `apps/desktop` (executable `libria`) with a
+  Svelte 5 chat screen:
+  - an empty state inviting to choose a `.gguf` file (native dialog,
+    filtered), a loading indicator, then the model's file name in the
+    top bar with a button to change it;
+  - the conversation with names in the left margin and streamed replies;
+    it follows new text unless the user has scrolled up, and comes back
+    down when the user sends a message;
+  - a field where Enter sends and Shift+Enter starts a new line (not
+    while an input method composes); Stop (or Escape) replaces Send
+    while a reply is written and keeps the text so far, marked as
+    stopped before the end;
+  - replies rendered as Markdown (markdown-it, raw HTML off, images off)
+    and sanitized with DOMPurify; code blocks with their language and a
+    copy button; web links open in the default browser;
+  - English and French texts switchable at run time, the system
+    language by default, the choice remembered; failures shown as
+    translated messages;
+  - light and dark themes following the system, visible keyboard focus
+    everywhere, reduced motion respected.
+- `ChatWorker`: one thread owns the engine and the conversation and runs
+  one long job (loading a model or writing a reply) at a time; a second
+  one is refused as busy, and a stop flag interrupts a reply between two
+  chunks.
+- Tauri commands `load_model`, `send_message` (streams the reply through
+  a Tauri channel), `stop_generation` and `get_conversation`; none blocks
+  the UI thread.
+- `ErrorCode`: failures cross to the frontend as stable snake_case codes,
+  mirrored in `src/lib/api.ts` and translated by the UI; a test fails
+  when the two lists differ.
+- A log on the standard error output, through `tracing`
+  (`tracing-subscriber`), that also carries llama.cpp's messages, such as
+  the reason a model failed to load. Warnings and errors by default;
+  `RUST_LOG` asks for more.
+- A strict Content Security Policy for the window: resources from the
+  app's own files only, connections to the IPC channel only, no plugins,
+  frames, form submissions or `<base>`. It is applied by the built app.
+- Minimal capabilities: the file picker (`dialog:allow-open`) and the
+  opening of `http` and `https` links (`opener:allow-open-url`, scoped).
+
+#### Inference
+
+- `libria-llama` crate: `LlamaEngine`, the llama.cpp implementation of
+  `InferenceEngine` (through `llama-cpp-2`), and `LlamaSettings` (GPU
+  layers, context window of 4096 tokens by default). It starts the
+  backend once per process, builds the prompt from the GGUF chat
+  template, streams valid UTF-8 even when a character spans two tokens,
+  stops on end of generation, `max_tokens`, full context or
+  cancellation, refuses a conversation longer than the context window,
+  and checks the model file before loading it.
+- Cargo features `cuda` and `vulkan` on `libria-llama`; CPU by default.
+
+#### Domain and use cases
+
+- `libria-domain`, validated at construction: `Conversation`
+  (turn-taking: no user message while a reply is in progress; replies end
+  complete or interrupted), `Message` and `Role`, `GenerationParams`
+  (temperature, top_p, max_tokens, seed, with documented ranges and
+  defaults), `ModelDescriptor` and `ModelFormat` (GGUF), and the
+  `DomainError` enum.
+- `libria-application`: the `InferenceEngine` port (synchronous model
+  loading and streamed generation, cancelled between chunks by the
+  caller's sink) with the `InferenceError` enum, including
+  `MissingChatTemplate` and `UnsupportedChatTemplate`.
+- Use cases `load_model` and `send_message`: the reply is streamed to the
+  caller, kept as interrupted when cancelled or when the engine fails,
+  and the conversation always ends ready for the next message;
+  `ApplicationError`, including `EmptyReply` for a reply with no text.
+- `FakeEngine` (scripted chunks, optional failures, recorded calls, can
+  require a loaded model) behind the `test-support` feature.
+
+#### Project and tooling
+
+- Cargo workspace with shared package metadata and lints (no
+  `unwrap`/`expect`/`panic` outside tests, documented public items),
+  pinned stable toolchain, dual MIT / Apache-2.0 licence.
+- `just ci`: rustfmt, clippy with warnings as errors, Rust tests, the
+  frontend's type check, Vitest tests and build, and cargo-deny. It
+  builds the CPU version only.
+- `just dev` starts the app, `just build` makes the release executable
+  (`target/release/libria`, no installer yet), and `just test-model`
+  runs the ignored tests that need a real model (`LIBRIA_TEST_MODEL`;
+  Qwen2.5-0.5B-Instruct suggested).
+- Frontend tests with Vitest, Testing Library and jsdom; the screen's
+  state (`ChatSession`) reaches Tauri only through the `Backend`
+  interface, faked in tests by `FakeBackend`.
+- Licences allowed by cargo-deny, each with its reason in `deny.toml`:
+  `Unicode-3.0`, `BSD-3-Clause`, `ISC`, `Zlib`,
+  `Apache-2.0 WITH LLVM-exception`, and `MPL-2.0` for five named crates
+  only (Servo's CSS crates and option-ext).
+
+### Known limitations
+
+- One conversation, kept in memory only, and no "new conversation"
+  action: once the conversation fills the context window, every message
+  is refused as too long until the app restarts.
+- A reply cut short by `max_tokens` or by a full context window is
+  recorded as complete, not as interrupted.
+- Models of an architecture unknown to the bundled llama.cpp (from
+  `llama-cpp-2` 0.1.161), such as LFM3, fail to load as an engine
+  failure; the log names the architecture.
+- Models whose chat format llama.cpp's built-in template engine does not
+  recognise, such as Gemma 4, are refused with
+  `unsupported_chat_template`: the Jinja template stored in the file is
+  not run.
+- The desktop app runs the model on the CPU only.
+- Generation settings use their defaults and cannot be changed.
+- No installer; tested on Arch Linux only.
+
+[Unreleased]: https://github.com/CYDER77/libria/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/CYDER77/libria/releases/tag/v0.1.0

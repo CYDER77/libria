@@ -1,0 +1,172 @@
+# LibrIA
+
+LibrIA is an open-source desktop app to chat with large language models
+running locally. You pick a model file (GGUF first), open one or more
+conversations, and everything runs on your machine.
+
+**Status:** version 0.1.0, the first release. You can load a GGUF chat
+model and hold one conversation with it, in English or French, on the
+CPU. Read the [known limitations](#known-limitations) before you start.
+
+## Quick start
+
+These steps are written for Arch Linux, where LibrIA is developed. Other
+Linux distributions need the same tools under their own package names;
+macOS and Windows are untested.
+
+### 1. Prerequisites
+
+```sh
+sudo pacman -S --needed rustup just nodejs npm base-devel cmake clang \
+  webkit2gtk-4.1 curl wget file openssl appmenu-gtk-module \
+  libappindicator-gtk3 librsvg xdotool
+rustup default stable
+```
+
+- `rustup` installs Rust; `rust-toolchain.toml` then picks the exact
+  version and components the project needs.
+- `just` runs the project's recipes; Node.js and npm build the frontend.
+- `base-devel`, `cmake` and `clang` compile llama.cpp, which LibrIA
+  builds from source.
+- `webkit2gtk-4.1` and the libraries after it are what Tauri needs to
+  open a window (see the [desktop README](apps/desktop/README.md)).
+
+### 2. Build
+
+```sh
+git clone https://github.com/CYDER77/libria.git
+cd libria
+just build
+```
+
+The first build compiles llama.cpp and takes several minutes; later builds
+are faster. The app is written to `target/release/libria`. No installer
+is made yet: run it from there, or copy it wherever you like.
+
+### 3. Run
+
+```sh
+./target/release/libria
+```
+
+The window opens on an invitation to choose a model. The app's log goes
+to the terminal it was started from: warnings and errors only, which is
+where the reason for an `engine failure` is written. For llama.cpp's
+detailed messages, start it with `RUST_LOG=info ./target/release/libria`.
+
+### 4. Choose a model
+
+LibrIA needs a **chat** (instruct) model in **GGUF** format. Base models,
+which have no chat template, are refused with a message saying so.
+
+For a first try, this small model is enough on any machine:
+
+- [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF),
+  file `qwen2.5-0.5b-instruct-q4_k_m.gguf` (491 MB, Apache-2.0 licence).
+
+```sh
+mkdir -p ~/models
+curl -L -o ~/models/qwen2.5-0.5b-instruct-q4_k_m.gguf \
+  https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
+# expected SHA-256: 74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db
+sha256sum ~/models/qwen2.5-0.5b-instruct-q4_k_m.gguf
+```
+
+In the app, click **Choose a .gguf file…**, pick the file, and wait for
+its name to appear in the top bar. Then write a message: Enter sends,
+Shift+Enter starts a new line, and Stop (or Escape) ends a reply early.
+
+Larger models answer better but need more memory and are slower on the
+CPU. As a rule of thumb, a model needs about as much free RAM as its file
+size, plus a little for the conversation. Quantised files named `Q4_K_M`
+are a good balance between size and quality.
+
+## Known limitations
+
+Version 0.1.0 is deliberately small. In particular:
+
+- **One conversation, kept in memory.** Closing the app loses it, and
+  there is no "new conversation" action yet.
+- **A full context window is a dead end.** The model reads at most 4096
+  tokens (the whole conversation plus its reply). Once the conversation
+  reaches that size, every new message is refused with "The conversation
+  is too long for this model". Restart the app to start over.
+- **A reply cut short by a limit looks complete.** A reply stops at 2048
+  tokens, or earlier when the context window is full; it is then shown
+  as finished, not as "Stopped before the end".
+- **Some recent model families are refused.** LibrIA runs the llama.cpp
+  bundled with `llama-cpp-2` 0.1.161, which does not know every model
+  architecture. A model of a newer family, such as LFM3, fails to load
+  with "The inference engine failed", and the log says
+  `unknown model architecture: 'lfm3'`.
+- **Some chat templates are not recognised.** The conversation is laid
+  out with llama.cpp's built-in template engine. It does not run the
+  Jinja template stored in the model file: it recognises 54 known formats
+  (ChatML as used by Qwen, Llama 3, Mistral, Gemma 1 to 3, Phi, DeepSeek…)
+  by their markers. A model with a newer format, such as Gemma 4, is
+  refused when it loads with "The chat template of this model is not
+  supported".
+- **CPU only.** The inference adapter can use a GPU (`cuda` and `vulkan`
+  features of `libria-llama`), but the desktop app does not enable them
+  yet.
+- **Fixed settings.** Temperature, top_p and the reply length use their
+  defaults (0.8, 0.95 and 2048 tokens); they cannot be changed yet.
+
+What is planned to lift these limits is listed in [ROADMAP.md](ROADMAP.md).
+
+## Layout
+
+The code follows a hexagonal (ports and adapters) architecture:
+
+- `crates/libria-domain`: entities and business rules, no I/O:
+  conversations and their turn-taking rules, messages, generation
+  settings and model descriptors.
+- `crates/libria-application`: use cases (load a model, send a message
+  and stream the reply) and ports (traits, such as the inference engine),
+  depends on the domain only. In-memory fakes of the ports, for tests,
+  sit behind the `test-support` feature.
+- `crates/libria-llama`: inference adapter that runs GGUF models with
+  llama.cpp, on the CPU or, with the `cuda` or `vulkan` feature, on the
+  GPU. See its [README](crates/libria-llama/README.md).
+- `apps/desktop`: the Tauri desktop app. A worker thread owns the engine
+  and the conversation; thin Tauri commands pass it requests, and a
+  Svelte chat screen drives them. See its [README](apps/desktop/README.md).
+
+Other adapter crates (storage, model hub) will be added later.
+
+## Development
+
+In addition to the quick start prerequisites, `just ci` needs
+[cargo-deny](https://github.com/EmbarkStudios/cargo-deny)
+(`cargo install --locked cargo-deny`). GPU builds of the inference
+adapter need more packages: see the
+[libria-llama README](crates/libria-llama/README.md).
+
+```sh
+just              # list the recipes
+just dev          # start the desktop app, reloading on save
+just build        # build the release app into target/release/libria
+just ci           # format, clippy, tests, frontend checks and cargo-deny
+just test-model   # tests with a real model, read from LIBRIA_TEST_MODEL
+```
+
+`just dev` loads the frontend from Vite's development server, so the
+window's Content Security Policy applies only to `just build`. Check a
+change that touches the page's resources in the built app.
+
+`just deny` downloads the RustSec advisory database, so it needs network
+access.
+
+## Licence
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT licence ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in the work by you, as defined in the Apache-2.0
+licence, shall be dual licensed as above, without any additional terms or
+conditions.

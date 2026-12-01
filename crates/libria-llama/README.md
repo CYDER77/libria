@@ -1,0 +1,143 @@
+# libria-llama
+
+The LibrIA inference adapter for GGUF models. It implements the
+`InferenceEngine` port of `libria-application` with
+[llama.cpp](https://github.com/ggml-org/llama.cpp), through the
+[`llama-cpp-2`](https://crates.io/crates/llama-cpp-2) crate. No llama type
+appears in its public API: callers only see `LlamaEngine`, `LlamaSettings`
+and the port's own types.
+
+## What it does
+
+- Starts the llama.cpp backend once per process, on first use.
+- Lays out the conversation with the chat template embedded in the GGUF
+  file. A file without a template is refused with
+  `InferenceError::MissingChatTemplate`, and a template that llama.cpp's
+  built-in template engine does not recognise is refused with
+  `InferenceError::UnsupportedChatTemplate`, both when the model loads.
+- Streams the reply as valid UTF-8 text: a character split between two
+  tokens (accents, emoji) is held back until it is complete.
+- Stops on the model's end-of-generation token, at `max_tokens`, when the
+  context window is full, or when the caller cancels. A conversation that
+  does not fit in the context window is refused with
+  `InferenceError::ContextTooLong`.
+- Translates every llama-cpp-2 error into an `InferenceError`.
+
+Each reply re-reads the whole conversation in a fresh context. This is
+simple and always correct, but slower on long conversations than reusing
+the previous reply's work, which is a later optimisation.
+
+## Which models load
+
+Two things decide whether a GGUF chat model works, and both depend on the
+llama.cpp that `llama-cpp-2` bundles (0.1.161 today):
+
+- **Its architecture** (`general.architecture` in the file) must be one
+  llama.cpp knows. If not, loading fails as an `EngineFailure` and
+  llama.cpp's log says `unknown model architecture: '<name>'`. Example:
+  `lfm3`, known to llama.cpp since its v0.9.0, which no published
+  `llama-cpp-2` bundles yet.
+- **Its chat template** must be one that llama.cpp's built-in template
+  engine (`llama_chat_apply_template`) recognises. That engine does not
+  run the template's Jinja code: it looks for the markers of 54 known
+  formats (`<|im_start|>` for ChatML, `<start_of_turn>` for Gemma 1 to
+  3…) and writes the matching layout itself. An unrecognised template is
+  refused with `UnsupportedChatTemplate` when the model loads. Example:
+  Gemma 4, whose turns are marked `<|turn>` and `<turn|>`.
+
+llama.cpp's own Jinja engine lives in its `common` helper library, which
+this crate leaves out to keep the build short, and `llama-cpp-2` does not
+expose it to Rust anyway. [ROADMAP.md](../../ROADMAP.md) has the plan for
+both cases.
+
+## Settings
+
+`LlamaSettings` is given to `LlamaEngine::new` and applies to every model the
+engine loads:
+
+| Setting        | Default                    | Meaning                                                                                       |
+|----------------|----------------------------|-----------------------------------------------------------------------------------------------|
+| `gpu_layers`   | all (`ALL_GPU_LAYERS`)     | Layers that run on the GPU; 0 keeps the model on the CPU. Ignored by a CPU-only build.        |
+| `context_size` | 4096                       | Most tokens for one reply, conversation included; capped at the model's training length.     |
+
+## Cargo features
+
+The crate builds for the CPU by default. Each GPU feature compiles
+llama.cpp with that GPU backend:
+
+| Feature  | GPUs                                 |
+|----------|--------------------------------------|
+| `cuda`   | NVIDIA                               |
+| `vulkan` | AMD, Intel and NVIDIA, through Vulkan |
+
+```sh
+cargo build -p libria-llama --features vulkan
+```
+
+`just ci` builds the CPU version only, so it runs on any machine.
+
+## Build prerequisites on Arch Linux
+
+llama.cpp is compiled from source on the first build (about a minute on a
+recent CPU), and its Rust bindings are generated with bindgen, which needs
+libclang.
+
+CPU build (the default):
+
+```sh
+sudo pacman -S --needed base-devel cmake clang
+```
+
+`base-devel` brings the C/C++ compiler, `cmake` drives the llama.cpp build
+and `clang` provides libclang. OpenMP, which spreads the work over all CPU
+cores, comes with GCC.
+
+Vulkan build (`--features vulkan`), in addition:
+
+```sh
+sudo pacman -S --needed vulkan-headers spirv-headers shaderc vulkan-icd-loader
+# plus the Vulkan driver of your GPU, one of:
+sudo pacman -S --needed vulkan-radeon   # AMD
+sudo pacman -S --needed vulkan-intel    # Intel
+# NVIDIA: the driver's nvidia-utils package provides Vulkan
+```
+
+`vulkaninfo --summary` (package `vulkan-tools`) should list your GPU.
+
+CUDA build (`--features cuda`), in addition: the NVIDIA driver and
+
+```sh
+sudo pacman -S --needed cuda
+```
+
+The toolkit installs into `/opt/cuda`. Open a new login shell, or add
+`/opt/cuda/bin` to `PATH`, so that CMake finds `nvcc`.
+
+## Tests
+
+`cargo test -p libria-llama` (or `just test`) needs no model: it covers
+the UTF-8 buffering, the context limits, the error translation, the file
+checks and the backend start.
+
+The tests in `tests/real_model.rs` load a real model and are ignored by
+default. They need a small GGUF chat model; this one is suggested:
+
+- [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF),
+  file `qwen2.5-0.5b-instruct-q4_k_m.gguf` (491 MB, Apache-2.0 licence).
+  It is small enough for any machine and replies well in French, so the
+  tests also check a real stream with accents.
+
+```sh
+mkdir -p ~/models
+curl -L -o ~/models/qwen2.5-0.5b-instruct-q4_k_m.gguf \
+  https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
+# expected SHA-256: 74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db
+sha256sum ~/models/qwen2.5-0.5b-instruct-q4_k_m.gguf
+
+LIBRIA_TEST_MODEL=~/models/qwen2.5-0.5b-instruct-q4_k_m.gguf just test-model
+# on the GPU:
+LIBRIA_TEST_MODEL=~/models/qwen2.5-0.5b-instruct-q4_k_m.gguf just test-model --features vulkan
+```
+
+llama.cpp's logs are sent to the `tracing` crate; they stay silent unless
+the app installs a `tracing` subscriber.

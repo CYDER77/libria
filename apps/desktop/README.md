@@ -1,0 +1,182 @@
+# LibrIA desktop app
+
+The Tauri v2 shell that puts the use cases in a window. The frontend is
+Svelte 5 + TypeScript built by Vite (no SvelteKit); the Rust side lives in
+`src-tauri/` (crate `libria-desktop`, executable `libria`).
+
+The window holds one chat screen: choose a GGUF model, chat with it,
+stop a reply. Replies are rendered as Markdown; the UI speaks English and
+French and follows the system's light or dark theme.
+
+## Running it
+
+```sh
+just dev   # from the repository root
+```
+
+It installs the npm packages if needed (`npm ci`), starts Vite on port
+1420, builds the Rust side and opens the window. The model runs on the
+CPU; GPU builds of the desktop app are not wired yet.
+
+```sh
+just build   # release build: target/release/libria, no installer yet
+```
+
+The release build embeds the frontend and applies the window's Content
+Security Policy, which `just dev` does not (see [Untrusted
+replies](#untrusted-replies)).
+
+Prerequisites, in addition to those of the repository README: Node.js
+with npm, and the system libraries of Tauri. On Arch Linux:
+
+```sh
+sudo pacman -S --needed nodejs npm webkit2gtk-4.1 base-devel curl wget file \
+  openssl appmenu-gtk-module libappindicator-gtk3 librsvg xdotool
+```
+
+## How it works
+
+```
+Svelte page ──invoke──▶ Tauri command ──request──▶ worker thread
+     ▲                   (commands.rs)   (channel)   (worker.rs: engine
+     │                                               + conversation)
+     └───────── Channel<String>: reply chunks, in order ◀──┘
+```
+
+- **One worker thread** (`ChatWorker`) owns the inference engine and the
+  conversation. Commands post requests to it over a channel and wait for
+  its answer on Tauri's thread pool for blocking work, so the window never
+  freezes.
+- **One long job at a time.** Loading a model or writing a reply makes the
+  worker busy: a second load or send is refused at once with the `busy`
+  code. `get_conversation` waits for the job to end; `stop_generation`
+  sets a shared flag that the worker reads between two chunks.
+- **The logic is tested without a window**: `worker.rs`, `error_code.rs`,
+  `views.rs` and `logging.rs` are plain Rust, tested with `FakeEngine`
+  (and, for the log, with a damaged GGUF file read by the real engine).
+  `tests/real_model.rs` runs the worker with the real engine
+  (`just test-model`).
+
+### Commands
+
+| Command            | Arguments                           | Resolves with          |
+|--------------------|-------------------------------------|------------------------|
+| `load_model`       | `path`: string                      | nothing, once loaded   |
+| `send_message`     | `text`: string, `onChunk`: Channel  | nothing, once replied  |
+| `stop_generation`  | none                                | nothing, at once       |
+| `get_conversation` | none                                | `{ messages: [...] }`  |
+
+`src/lib/api.ts` wraps them with types.
+
+### Errors
+
+A failed command rejects with a stable code, never a text: `empty_message`,
+`invalid_model_path`, `model_not_found`, `unsupported_format`,
+`no_model_loaded`, `context_too_long`, `missing_chat_template`,
+`unsupported_chat_template`, `empty_reply`, `busy`, `engine_failure`,
+`engine_stopped`, `internal`. The UI translates each one. The list lives
+in `src-tauri/src/error_code.rs` and is mirrored by hand in
+`src/lib/api.ts`; a test in `error_code.rs` fails when the two lists
+differ. Details of an `engine_failure` are written to the log.
+
+### Log
+
+`src-tauri/src/logging.rs` sends the log to the standard error output
+through `tracing`. llama.cpp's own messages arrive there too, since
+`libria-llama` forwards them; that is where the real reason a model
+failed to load is found ("bad GGUF version", "unknown model
+architecture"…). Only warnings and errors are kept by default;
+`RUST_LOG` asks for more, for example `RUST_LOG=info just dev`.
+
+### The frontend
+
+```
+src/
+  App.svelte               the screen: top bar, conversation, field
+  main.ts                  mounts App with the real backend
+  styles/theme.css         colours (light and dark), fonts, focus ring
+  lib/
+    api.ts                 typed commands, error codes, tauriBackend
+    backend.ts             Backend: what the screen asks of the system
+    chat/session.svelte.ts ChatSession: the screen's state and actions
+    markdown.ts            Markdown to safe HTML
+    autoscroll.ts          the auto-scroll rule
+    i18n/                  texts in English and French
+    components/            TopBar, LanguageSwitch, ModelEmptyState,
+                           MessageList, MessageItem, Markdown,
+                           ErrorBanner, Composer
+    testing/               FakeBackend, for tests
+```
+
+- **Components hold no rule.** `ChatSession` decides what happens (load,
+  send, stream, stop, errors); it reaches Tauri only through the
+  `Backend` interface, so it is tested with `FakeBackend`, without a
+  window. `tauriBackend` (in `api.ts`) only forwards to Tauri and is not
+  unit-tested.
+- **The worker's conversation is the reference.** Chunks are shown as they
+  arrive; once a reply ends, the screen reloads the conversation from the
+  worker.
+- **Auto-scroll.** The list follows new text while the user is within
+  48 px of its bottom; once they scroll up, it stays still until they
+  come back down or send a message.
+
+### Untrusted replies
+
+What the model writes is untrusted. `lib/markdown.ts` renders it with
+markdown-it with raw HTML off (an HTML tag in a reply shows as text) and
+then cleans the result with DOMPurify, the reference HTML sanitizer, HTML
+profile only. Images and styles are removed, since they could make the
+app fetch a remote URL; `![alt](url)` stays a plain link. A click on a
+link never navigates the window: `http` and `https` links open in the
+default browser, others do nothing.
+
+Behind those two barriers, the built app sets a strict Content Security
+Policy (`app.security.csp` in `src-tauri/tauri.conf.json`): scripts,
+styles and every other resource may come only from the app's own files,
+the page may connect only to the IPC channel of the Rust commands, and
+plugins, frames, form submissions and `<base>` are refused. Even markup
+that got past the sanitizer could then run no inline script and reach
+nothing outside the app. `src-tauri/tests/window_security.rs` checks the
+policy. Tauri injects it into the embedded page, so it applies to
+`just build` only: `just dev` loads the page from Vite without it.
+
+### Translations
+
+Every visible text comes from `src/lib/i18n`: `en.ts` is the reference
+and `fr.ts` must have the same shape, which the type check enforces.
+`i18n.m` holds the texts of the current language; setting `i18n.locale`
+switches every text at once, updates `<html lang>` and remembers the
+choice in the webview's local storage. Without a stored choice, the
+language comes from the system's preferred languages, English by
+default.
+
+### Theme
+
+`src/styles/theme.css` defines every colour twice, light and dark, and
+picks one with `prefers-color-scheme`. On Linux, Tauri reads the
+desktop's colour-scheme setting (through the XDG portal) and passes it
+on to the webview, so the dark theme follows GNOME's.
+
+### Tests
+
+`npm test` (run by `just web` and `just ci`) runs the frontend tests with
+Vitest, Testing Library and jsdom. They sit next to the code they test
+(`*.test.ts`).
+
+### Permissions
+
+`src-tauri/capabilities/default.json` grants the window two permissions:
+`dialog:allow-open`, to show the file picker, and
+`opener:allow-open-url` restricted to `http://*` and `https://*`, to open
+links in the default browser (no other scheme, no other application).
+LibrIA's own commands need no permission entry.
+
+## Dependency versions
+
+Tauri is held at 2.12 (Rust `tauri ~2.12.7`, npm `@tauri-apps/api` and
+`@tauri-apps/cli` `~2.12`): tauri 2.13 moved to version 0.19 of the GTK
+bindings, while `tauri-plugin-dialog` 2.8.4 still uses 0.18, and two
+versions of a native library cannot be linked into one program. Move all
+of them together once the plugin follows.
+`tauri-plugin-opener` 2.7.3 needs only `tauri ^2.12`, so it does not
+change this.

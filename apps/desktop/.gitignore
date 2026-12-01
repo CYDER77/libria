@@ -1,0 +1,6 @@
+# npm packages, reinstalled from package-lock.json by `npm ci`.
+node_modules
+# Frontend bundle built by Vite, embedded by Tauri in release builds.
+dist
+# Tauri writes the JSON schemas of its permissions here at build time.
+src-tauri/gen

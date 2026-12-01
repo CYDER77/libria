@@ -1,0 +1,66 @@
+use std::ops::ControlFlow;
+
+use libria_domain::{GenerationParams, Message, ModelDescriptor};
+
+/// The port through which the application drives a language model,
+/// whatever library runs it. Every call blocks until it is done.
+///
+/// Methods take `&mut self` because an engine holds the loaded model and
+/// runs one generation at a time. Deciding which thread drives the engine
+/// is the caller's job, not this port's: the desktop app gives it to one
+/// worker thread that owns it.
+pub trait InferenceEngine {
+    /// Loads the model that later replies will use, in place of any model
+    /// loaded before.
+    fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), InferenceError>;
+
+    /// Writes the reply that follows `messages` (system prompt first, if
+    /// any), handing each piece of text to `on_chunk` as soon as it exists.
+    ///
+    /// The engine stops as soon as `on_chunk` returns `Break`, and then
+    /// returns `Ok`: being stopped is a normal end, not an error. This is
+    /// how the user cancels a reply, between two chunks.
+    // `on_chunk` is a trait object rather than a generic parameter: a
+    // generic method would stop the trait from being used as
+    // `dyn InferenceEngine`, and the app picks its engine at run time.
+    fn generate(
+        &mut self,
+        messages: &[Message],
+        params: GenerationParams,
+        on_chunk: &mut dyn FnMut(&str) -> ControlFlow<()>,
+    ) -> Result<(), InferenceError>;
+}
+
+/// Why an inference engine could not do what was asked. Adapters translate
+/// their library's errors into these variants.
+///
+/// The `#[error]` texts are for logs and developers only. User-visible
+/// text goes through the i18n layer, keyed on the variant.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InferenceError {
+    /// The model file does not exist or cannot be read.
+    #[error("model file not found or not readable")]
+    ModelNotFound,
+    /// The model's format is one this engine cannot load.
+    #[error("model format not supported by this engine")]
+    UnsupportedFormat,
+    /// A reply was asked for before any model was loaded.
+    #[error("no model is loaded")]
+    NoModelLoaded,
+    /// The conversation is longer than the model's context window.
+    #[error("conversation is longer than the model's context window")]
+    ContextTooLong,
+    /// The model file carries no chat template, so the engine cannot lay
+    /// out the conversation the way the model was trained to read it. This
+    /// is usually a base model rather than a chat (instruct) model.
+    #[error("the model file has no chat template")]
+    MissingChatTemplate,
+    /// The model file carries a chat template that this engine cannot
+    /// apply.
+    #[error("the model's chat template is not supported by this engine")]
+    UnsupportedChatTemplate,
+    /// Any other failure of the engine. The text comes from the underlying
+    /// library and is meant for logs, never shown as is.
+    #[error("inference engine failure: {0}")]
+    EngineFailure(String),
+}

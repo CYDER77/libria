@@ -1,0 +1,5 @@
+# The workspace lints forbid unwrap/expect/panic in production code.
+# In tests they are the normal way to fail loudly, so allow them there.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

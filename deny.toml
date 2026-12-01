@@ -1,0 +1,84 @@
+# cargo-deny configuration, run by `just deny`.
+# Reference: https://embarkstudios.github.io/cargo-deny/
+# Checks the whole dependency graph for security advisories, licences,
+# banned or duplicated crates, and untrusted sources.
+
+[advisories]
+# The RustSec database is fetched on each run, so this check needs network.
+# Fail on unmaintained or unsound crates we depend on directly (spelled
+# out because the default changed between cargo-deny versions).
+unmaintained = "workspace"
+unsound = "workspace"
+# A yanked version was withdrawn by its author, usually for a bug.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Allow-list of licences, kept to those actually present in the dependency
+# graph. Before adding a dependency with another licence, add that licence
+# here with a one-line reason.
+allow = [
+    # MIT: permissive; requires keeping the copyright and licence notice.
+    "MIT",
+    # Apache-2.0: permissive; adds an explicit patent grant and requires
+    # keeping notices and stating significant changes.
+    "Apache-2.0",
+    # Unicode-3.0: permissive licence of the Unicode data tables embedded in
+    # unicode-ident (pulled in by thiserror's macros); only asks to keep
+    # the notice.
+    "Unicode-3.0",
+    # BSD-3-Clause: permissive; keep the notice and do not use the authors'
+    # names to promote the product. Used by bindgen, which generates the
+    # llama.cpp bindings at build time and does not ship in the app.
+    "BSD-3-Clause",
+    # ISC: permissive, equivalent to MIT. Used by libloading, through
+    # bindgen's clang-sys, at build time only.
+    "ISC",
+    # Zlib: permissive, close to MIT; only asks not to misrepresent the
+    # origin and to mark altered versions. Used by foldhash, a hashing
+    # crate under Tauri's HTML handling (dom_query).
+    "Zlib",
+    # Apache-2.0 with the LLVM exception: Apache-2.0 plus an exception that
+    # waives the notice duty for compiled code. Used by target-lexicon,
+    # which the GTK bindings' build scripts use at build time only.
+    "Apache-2.0 WITH LLVM-exception",
+]
+# Below this confidence, a licence file that cargo-deny cannot match to a
+# known text is reported instead of guessed.
+confidence-threshold = 0.8
+# Fail when an allowed licence is no longer used, so the list stays minimal.
+unused-allowed-license = "deny"
+# Licences accepted for named crates only, so that a new crate under them
+# is reported instead of slipping in.
+exceptions = [
+    # MPL-2.0: weak copyleft at file level. Our own code keeps its licence;
+    # the duty is that these crates' files, if we ever modify them, stay
+    # under MPL-2.0 with their source available. We use them unmodified.
+    # They ship in the app: the Servo CSS crates (cssparser,
+    # cssparser-macros, dtoa-short, selectors) through dom_query, which
+    # Tauri and its webview layer (wry) use to edit HTML, and option-ext
+    # through dirs, which Tauri uses to find the user's folders.
+    { allow = ["MPL-2.0"], crate = "cssparser" },
+    { allow = ["MPL-2.0"], crate = "cssparser-macros" },
+    { allow = ["MPL-2.0"], crate = "dtoa-short" },
+    { allow = ["MPL-2.0"], crate = "selectors" },
+    { allow = ["MPL-2.0"], crate = "option-ext" },
+]
+
+[bans]
+# Two versions of the same crate bloat the build; report it, decide case by case.
+multiple-versions = "warn"
+# A `*` version accepts any future release, breaking changes included.
+wildcards = "deny"
+# Path dependencies between our private crates have no version; that is fine.
+allow-wildcard-paths = true
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+# Only crates.io, no unknown registries or git repositories.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

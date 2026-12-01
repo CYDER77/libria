@@ -50,11 +50,11 @@ The limitations of the current release are listed in the README's
   returns `Ok` and the reply is recorded as complete. Have
   `InferenceEngine::generate` return why it stopped, and record such a
   reply as interrupted.
-- **Keep conversations and hold several.** The domain and the use cases
-  handle several conversations through the `ConversationRepository`
-  port, but the desktop app keeps them in memory (`MemoryRepository`)
-  and shows one. The project plan has SQLite storage (`libria-store`)
-  and a list of conversations on screen.
+- **Hold several conversations on screen.** The domain, the use cases
+  and the SQLite store (`libria-store`) handle several conversations,
+  but the desktop app shows only the one started since it opened;
+  earlier ones stay in `libria.db`, out of reach. The project plan has a
+  list of conversations on screen.
 - **Editable generation settings.** Temperature, top_p and `max_tokens`
   always use their defaults.
 

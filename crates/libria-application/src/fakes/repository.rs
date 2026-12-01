@@ -75,90 +75,32 @@ impl ConversationRepository for FakeConversationRepository {
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::{Timestamp, Title};
+    use libria_domain::Timestamp;
     use uuid::Uuid;
 
     use super::*;
+
+    // The rules every repository follows, the SQLite one included.
+    mod contract {
+        use super::FakeConversationRepository;
+
+        crate::conversation_repository_contract!(FakeConversationRepository::default);
+    }
 
     fn id(number: u128) -> ConversationId {
         ConversationId::from_uuid(Uuid::from_u128(number))
     }
 
-    fn at(millis: i64) -> Timestamp {
-        Timestamp::from_unix_millis(millis)
-    }
-
     /// A conversation whose user wrote once, at `updated_at`.
     fn conversation(number: u128, updated_at: i64) -> Conversation {
-        let mut conversation = Conversation::new(id(number), at(0));
+        let mut conversation = Conversation::new(id(number), Timestamp::from_unix_millis(0));
         conversation
-            .add_user_message(format!("Message {number}"), at(updated_at))
+            .add_user_message(
+                format!("Message {number}"),
+                Timestamp::from_unix_millis(updated_at),
+            )
             .unwrap();
         conversation
-    }
-
-    #[test]
-    fn a_saved_conversation_can_be_loaded_back() {
-        let mut repository = FakeConversationRepository::default();
-
-        repository.save(&conversation(1, 10)).unwrap();
-
-        assert_eq!(repository.load(id(1)), Ok(conversation(1, 10)));
-    }
-
-    #[test]
-    fn saving_again_replaces_the_earlier_version() {
-        let mut repository = FakeConversationRepository::default();
-        let mut renamed = conversation(1, 10);
-        renamed.rename(Title::new("Renamed").unwrap());
-
-        repository.save(&conversation(1, 10)).unwrap();
-        repository.save(&renamed).unwrap();
-
-        assert_eq!(repository.load(id(1)), Ok(renamed));
-        assert_eq!(repository.list_summaries().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn loading_an_unknown_id_is_not_found() {
-        let repository = FakeConversationRepository::default();
-
-        assert_eq!(repository.load(id(1)), Err(RepositoryError::NotFound));
-    }
-
-    #[test]
-    fn a_deleted_conversation_is_gone() {
-        let mut repository = FakeConversationRepository::default();
-        repository.save(&conversation(1, 10)).unwrap();
-
-        repository.delete(id(1)).unwrap();
-
-        assert_eq!(repository.load(id(1)), Err(RepositoryError::NotFound));
-        assert_eq!(repository.list_summaries(), Ok(vec![]));
-    }
-
-    #[test]
-    fn deleting_an_unknown_id_is_not_found() {
-        let mut repository = FakeConversationRepository::default();
-
-        assert_eq!(repository.delete(id(1)), Err(RepositoryError::NotFound));
-    }
-
-    #[test]
-    fn summaries_come_most_recently_updated_first() {
-        let mut repository = FakeConversationRepository::default();
-        for (number, updated_at) in [(1, 20), (2, 30), (3, 10)] {
-            repository.save(&conversation(number, updated_at)).unwrap();
-        }
-
-        let order: Vec<_> = repository
-            .list_summaries()
-            .unwrap()
-            .into_iter()
-            .map(|summary| summary.id)
-            .collect();
-
-        assert_eq!(order, [id(2), id(1), id(3)]);
     }
 
     #[test]

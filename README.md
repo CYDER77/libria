@@ -85,8 +85,11 @@ are a good balance between size and quality.
 
 Version 0.1.0 is deliberately small. In particular:
 
-- **One conversation, kept in memory.** Closing the app loses it, and
-  there is no "new conversation" action yet.
+- **One conversation per session on screen.** Conversations are saved on
+  disk (see the [desktop README](apps/desktop/README.md#where-conversations-are-kept)),
+  but the screen shows only the one started since the app opened.
+  Earlier ones are kept, out of reach until the list of conversations
+  arrives, and there is no "new conversation" action yet.
 - **A full context window is a dead end.** The model reads at most 4096
   tokens (the whole conversation plus its reply). Once the conversation
   reaches that size, every new message is refused with "The conversation
@@ -125,15 +128,19 @@ The code follows a hexagonal (ports and adapters) architecture:
   open, rename and delete a conversation; send a message and stream the
   reply) and ports (traits: inference engine, conversation repository,
   clock, id generator), depends on the domain only. In-memory fakes of
-  the ports, for tests, sit behind the `test-support` feature.
+  the ports, and contract test suites that every implementation of a
+  port runs, sit behind the `test-support` feature.
 - `crates/libria-llama`: inference adapter that runs GGUF models with
   llama.cpp, on the CPU or, with the `cuda` or `vulkan` feature, on the
   GPU. See its [README](crates/libria-llama/README.md).
+- `crates/libria-store`: storage adapter that keeps conversations in a
+  SQLite file, with versioned schema migrations. See its
+  [README](crates/libria-store/README.md).
 - `apps/desktop`: the Tauri desktop app. A worker thread owns the engine
-  and the conversations (in memory for now); thin Tauri commands pass it
+  and the conversations (stored by `libria-store`); thin Tauri commands pass it
   requests, and a Svelte chat screen drives them. See its [README](apps/desktop/README.md).
 
-Other adapter crates (storage, model hub) will be added later.
+Another adapter crate (model hub) will be added later.
 
 ## Development
 

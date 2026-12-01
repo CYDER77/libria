@@ -45,10 +45,11 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ worker th
 
 - **One worker thread** (`ChatWorker`) owns the inference engine and the
   conversations: a repository, a clock and an id generator, through which
-  the use cases create, load and save them. Until conversations are kept
-  on disk, the repository is `MemoryRepository` (`memory_repository.rs`),
-  the clock and ids are real (`system.rs`), and the worker holds one open
-  conversation, started by the first message. Commands post requests to
+  the use cases create, load and save them. The repository is the SQLite
+  store of `libria-store` (see [Where conversations are
+  kept](#where-conversations-are-kept)), the clock and ids are real
+  (`system.rs`), and the worker holds one open conversation, started by
+  the first message. Commands post requests to
   it over a channel and wait for its answer on Tauri's thread pool for
   blocking work, so the window never freezes.
 - **One long job at a time.** Loading a model or writing a reply makes the
@@ -56,7 +57,7 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ worker th
   code. `get_conversation` waits for the job to end; `stop_generation`
   sets a shared flag that the worker reads between two chunks.
 - **The logic is tested without a window**: `worker.rs`, `error_code.rs`,
-  `views.rs`, `logging.rs`, `memory_repository.rs` and `system.rs` are
+  `views.rs`, `logging.rs`, `startup.rs` and `system.rs` are
   plain Rust; the worker is tested with the application's fakes
   (`FakeEngine`, `FakeConversationRepository`, `FakeClock`,
   `FakeIdGenerator`), and the log with a damaged GGUF file read by the
@@ -84,7 +85,26 @@ A failed command rejects with a stable code, never a text: `empty_message`,
 `engine_stopped`, `internal`. The UI translates each one. The list lives
 in `src-tauri/src/error_code.rs` and is mirrored by hand in
 `src/lib/api.ts`; a test in `error_code.rs` fails when the two lists
-differ. Details of an `engine_failure` are written to the log.
+differ. Details of an `engine_failure`, and of a storage failure (sent
+as `internal` for now), are written to the log.
+
+### Where conversations are kept
+
+In `libria.db`, a SQLite file in the user's data folder, which Tauri
+finds from the app's identifier (`org.libria.desktop`):
+
+| System  | File                                                         |
+|---------|--------------------------------------------------------------|
+| Linux   | `~/.local/share/org.libria.desktop/libria.db`                |
+| macOS   | `~/Library/Application Support/org.libria.desktop/libria.db` |
+| Windows | `%APPDATA%\org.libria.desktop\libria.db`                     |
+
+`src-tauri/src/startup.rs` makes the folder and opens the file before
+the window opens. When that fails (a damaged file, one made by a newer
+version of LibrIA), the app does not start and the log says why. The
+file can be inspected with any SQLite tool; deleting it (app closed,
+together with `libria.db-wal` and `libria.db-shm` if present) starts
+over with no conversation.
 
 ### Log
 

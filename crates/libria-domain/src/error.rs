@@ -15,6 +15,14 @@ pub enum DomainError {
     /// A reply was completed or interrupted, but none had been started.
     #[error("no reply is in progress")]
     NoReplyInProgress,
+    /// A message other than an assistant reply was marked as interrupted:
+    /// only the model can be stopped before finishing.
+    #[error("only an assistant reply can be interrupted")]
+    InterruptedNonAssistantMessage,
+    /// A system message was found among the user and assistant messages;
+    /// the system prompt has a place of its own.
+    #[error("a system message is among the conversation's messages")]
+    MisplacedSystemMessage,
     /// A temperature was outside 0.0 to 2.0, or was NaN.
     #[error("temperature must be between 0.0 and 2.0")]
     InvalidTemperature,

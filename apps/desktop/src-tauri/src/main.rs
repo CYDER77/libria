@@ -4,6 +4,12 @@
 // release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-fn main() -> tauri::Result<()> {
-    libria_desktop::run()
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    match libria_desktop::run() {
+        Ok(()) => ExitCode::SUCCESS,
+        // `run` has already written the reason to the log.
+        Err(_) => ExitCode::FAILURE,
+    }
 }

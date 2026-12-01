@@ -1,0 +1,293 @@
+use std::path::Path;
+
+use libria_application::ports::{ConversationRepository, ConversationSummary, RepositoryError};
+use libria_domain::{
+    Conversation, ConversationId, ConversationParts, Message, Role, Timestamp, Title,
+};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use uuid::Uuid;
+
+use crate::error::StoreError;
+use crate::schema;
+
+/// Keeps conversations in a SQLite database file, so they outlive the app.
+///
+/// It holds one connection to the file. The connection may move to
+/// another thread (the desktop app's worker owns it) but is used by one
+/// thread at a time. Every call is a transaction of its own: a save is
+/// stored whole or not at all.
+#[derive(Debug)]
+pub struct SqliteConversationRepository {
+    connection: Connection,
+}
+
+impl SqliteConversationRepository {
+    /// Opens the database file at `path`, creating it when missing, and
+    /// brings its schema up to date. The caller chooses the path (the app
+    /// puts it in the user's data folder), and the folder must exist.
+    ///
+    /// Fails with [`RepositoryError::StorageFailure`] when the file cannot
+    /// be opened, is not a SQLite database, or was written by a newer
+    /// version of the app.
+    pub fn open(path: &Path) -> Result<Self, RepositoryError> {
+        Ok(Self::connect(path)?)
+    }
+
+    fn connect(path: &Path) -> Result<Self, StoreError> {
+        let mut connection = Connection::open(path)?;
+        // SQLite leaves foreign keys off unless each connection turns them
+        // on; without them, deleting a conversation would keep its messages.
+        connection.pragma_update(None, "foreign_keys", true)?;
+        // Write-ahead logging: commits are faster, and readers no longer
+        // wait for a writer. The file keeps the mode once set. Where the
+        // file system cannot do it (some network drives), SQLite stays in
+        // its default mode, which works too, so the outcome is not checked.
+        connection.pragma_update_and_check(None, "journal_mode", "wal", |_| Ok(()))?;
+        schema::migrate(&mut connection, schema::MIGRATIONS)?;
+        Ok(Self { connection })
+    }
+
+    fn write(&mut self, conversation: &Conversation) -> Result<(), StoreError> {
+        let transaction = self.connection.transaction()?;
+        let id = id_text(conversation.id());
+        transaction.execute(
+            "INSERT INTO conversations \
+                 (id, title, created_at, updated_at, last_model_name, system_prompt, replying) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT (id) DO UPDATE SET \
+                 title = excluded.title, \
+                 created_at = excluded.created_at, \
+                 updated_at = excluded.updated_at, \
+                 last_model_name = excluded.last_model_name, \
+                 system_prompt = excluded.system_prompt, \
+                 replying = excluded.replying",
+            params![
+                id,
+                conversation.title().map(Title::as_str),
+                conversation.created_at().as_unix_millis(),
+                conversation.updated_at().as_unix_millis(),
+                conversation.last_model_name(),
+                conversation.system_prompt().map(Message::text),
+                conversation.is_replying(),
+            ],
+        )?;
+        replace_messages(&transaction, &id, conversation.messages())?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn read(&self, id: ConversationId) -> Result<Option<Conversation>, StoreError> {
+        // One read transaction, so that the conversation and its messages
+        // are read at the same moment, even if another copy of the app
+        // writes in between. `unchecked` because it only needs `&self`; no
+        // other transaction can be open, since writing needs `&mut self`.
+        let transaction = self.connection.unchecked_transaction()?;
+        let id_text = id_text(id);
+        let Some(row) = transaction
+            .query_row(
+                "SELECT title, created_at, updated_at, last_model_name, system_prompt, replying \
+                 FROM conversations WHERE id = ?1",
+                [&id_text],
+                ConversationRow::read,
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let messages = read_messages(&transaction, &id_text)?;
+        Ok(Some(row.into_conversation(id, messages)?))
+        // The transaction ends here, dropped; it wrote nothing to keep.
+    }
+
+    fn summaries(&self) -> Result<Vec<ConversationSummary>, StoreError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT id, title, updated_at FROM conversations ORDER BY updated_at DESC")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (id, title, updated_at) = row?;
+            Ok(ConversationSummary {
+                id: parse_id(&id)?,
+                title: title.as_deref().map(Title::new).transpose()?,
+                updated_at: Timestamp::from_unix_millis(updated_at),
+            })
+        })
+        .collect()
+    }
+
+    /// Deletes the conversation, its messages with it, and says whether
+    /// there was one.
+    fn remove(&mut self, id: ConversationId) -> Result<bool, StoreError> {
+        let deleted = self
+            .connection
+            .execute("DELETE FROM conversations WHERE id = ?1", [id_text(id)])?;
+        Ok(deleted > 0)
+    }
+}
+
+impl ConversationRepository for SqliteConversationRepository {
+    fn save(&mut self, conversation: &Conversation) -> Result<(), RepositoryError> {
+        Ok(self.write(conversation)?)
+    }
+
+    fn load(&self, id: ConversationId) -> Result<Conversation, RepositoryError> {
+        self.read(id)?.ok_or(RepositoryError::NotFound)
+    }
+
+    fn list_summaries(&self) -> Result<Vec<ConversationSummary>, RepositoryError> {
+        Ok(self.summaries()?)
+    }
+
+    fn delete(&mut self, id: ConversationId) -> Result<(), RepositoryError> {
+        if self.remove(id)? {
+            Ok(())
+        } else {
+            Err(RepositoryError::NotFound)
+        }
+    }
+}
+
+/// Stores `messages` as the whole list of the conversation `id`, in place
+/// of the earlier one. Rewriting them all is simpler than working out
+/// which changed, and a conversation holds a few hundred at most.
+fn replace_messages(
+    transaction: &Transaction<'_>,
+    id: &str,
+    messages: &[Message],
+) -> Result<(), StoreError> {
+    transaction.execute("DELETE FROM messages WHERE conversation_id = ?1", [id])?;
+    let mut insert = transaction.prepare(
+        "INSERT INTO messages (conversation_id, position, role, text, interrupted) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    // Counted as i64, SQLite's integer type, rather than `enumerate`'s usize.
+    for (position, message) in (0_i64..).zip(messages) {
+        insert.execute(params![
+            id,
+            position,
+            role_name(message.role()),
+            message.text(),
+            message.is_interrupted(),
+        ])?;
+    }
+    Ok(())
+}
+
+/// The messages of the conversation `id`, oldest first.
+fn read_messages(connection: &Connection, id: &str) -> Result<Vec<Message>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT role, text, interrupted FROM messages \
+         WHERE conversation_id = ?1 ORDER BY position",
+    )?;
+    let rows = statement.query_map([id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, bool>(2)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (role, text, interrupted) = row?;
+        Ok(Message::restore(role_from_name(&role)?, text, interrupted)?)
+    })
+    .collect()
+}
+
+/// A row of the `conversations` table, its columns as SQLite gives them.
+struct ConversationRow {
+    title: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+    last_model_name: Option<String>,
+    system_prompt: Option<String>,
+    replying: bool,
+}
+
+impl ConversationRow {
+    /// Reads the columns in the order the `SELECT` of [`SqliteConversationRepository::read`] lists them.
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            title: row.get(0)?,
+            created_at: row.get(1)?,
+            updated_at: row.get(2)?,
+            last_model_name: row.get(3)?,
+            system_prompt: row.get(4)?,
+            replying: row.get(5)?,
+        })
+    }
+
+    /// Rebuilds the conversation `id` from this row and its `messages`,
+    /// checking the domain's rules on the way.
+    fn into_conversation(
+        self,
+        id: ConversationId,
+        messages: Vec<Message>,
+    ) -> Result<Conversation, StoreError> {
+        let parts = ConversationParts {
+            id,
+            title: self.title.as_deref().map(Title::new).transpose()?,
+            created_at: Timestamp::from_unix_millis(self.created_at),
+            updated_at: Timestamp::from_unix_millis(self.updated_at),
+            last_model_name: self.last_model_name,
+            system_prompt: self.system_prompt,
+            messages,
+            replying: self.replying,
+        };
+        Ok(Conversation::restore(parts)?)
+    }
+}
+
+/// How an id is stored: its UUID as hyphenated lowercase text, so the
+/// file stays readable in any SQLite tool.
+fn id_text(id: ConversationId) -> String {
+    id.as_uuid().to_string()
+}
+
+fn parse_id(text: &str) -> Result<ConversationId, StoreError> {
+    Ok(ConversationId::from_uuid(Uuid::parse_str(text)?))
+}
+
+/// How a role is stored. The system prompt is a column of its own, so the
+/// schema accepts only "user" and "assistant" here.
+fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+    }
+}
+
+fn role_from_name(name: &str) -> Result<Role, StoreError> {
+    match name {
+        "system" => Ok(Role::System),
+        "user" => Ok(Role::User),
+        "assistant" => Ok(Role::Assistant),
+        other => Err(StoreError::UnknownRole(other.to_owned())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_role_is_read_back_from_its_stored_name() {
+        for role in [Role::System, Role::User, Role::Assistant] {
+            assert_eq!(role_from_name(role_name(role)).unwrap(), role);
+        }
+    }
+
+    #[test]
+    fn an_unknown_role_name_is_refused() {
+        assert!(matches!(
+            role_from_name("narrator"),
+            Err(StoreError::UnknownRole(name)) if name == "narrator"
+        ));
+    }
+}

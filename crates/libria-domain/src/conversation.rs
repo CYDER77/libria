@@ -40,6 +40,33 @@ pub struct Conversation {
     reply_in_progress: bool,
 }
 
+/// Everything a conversation is made of, part by part, for adapters that
+/// store conversations and must rebuild them with
+/// [`Conversation::restore`]. Each part is what the getter of the same
+/// name returns; the system prompt is kept as its text.
+///
+/// The fields are public because it is plain data: `restore` checks the
+/// rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationParts {
+    /// See [`Conversation::id`].
+    pub id: ConversationId,
+    /// See [`Conversation::title`].
+    pub title: Option<Title>,
+    /// See [`Conversation::created_at`].
+    pub created_at: Timestamp,
+    /// See [`Conversation::updated_at`].
+    pub updated_at: Timestamp,
+    /// See [`Conversation::last_model_name`].
+    pub last_model_name: Option<String>,
+    /// The text of [`Conversation::system_prompt`].
+    pub system_prompt: Option<String>,
+    /// See [`Conversation::messages`].
+    pub messages: Vec<Message>,
+    /// See [`Conversation::is_replying`].
+    pub replying: bool,
+}
+
 impl Conversation {
     /// Starts an empty conversation with no system prompt and no title,
     /// created at `now`.
@@ -67,6 +94,43 @@ impl Conversation {
         Ok(Self {
             system_prompt: Some(prompt),
             ..Self::new(id, now)
+        })
+    }
+
+    /// Rebuilds a conversation from its stored parts, exactly as it was
+    /// saved. Checks the rules a conversation always keeps:
+    /// [`DomainError::EmptyText`] when the system prompt is blank,
+    /// [`DomainError::MisplacedSystemMessage`] when a system message is
+    /// among the messages, and [`DomainError::EmptyModelName`] when the
+    /// model name is blank.
+    pub fn restore(parts: ConversationParts) -> Result<Self, DomainError> {
+        let system_prompt = parts
+            .system_prompt
+            .map(|prompt| Message::new(Role::System, prompt))
+            .transpose()?;
+        if parts
+            .messages
+            .iter()
+            .any(|message| message.role() == Role::System)
+        {
+            return Err(DomainError::MisplacedSystemMessage);
+        }
+        if parts
+            .last_model_name
+            .as_deref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            return Err(DomainError::EmptyModelName);
+        }
+        Ok(Self {
+            id: parts.id,
+            title: parts.title,
+            created_at: parts.created_at,
+            updated_at: parts.updated_at,
+            last_model_name: parts.last_model_name,
+            system_prompt,
+            messages: parts.messages,
+            reply_in_progress: parts.replying,
         })
     }
 
@@ -386,6 +450,89 @@ mod tests {
         conversation.record_model_used(&model);
 
         assert_eq!(conversation.last_model_name(), Some("Mistral 7B"));
+    }
+
+    /// The parts of `conversation`, read through its getters, as a store
+    /// saves them.
+    fn parts_of(conversation: &Conversation) -> ConversationParts {
+        ConversationParts {
+            id: conversation.id(),
+            title: conversation.title().cloned(),
+            created_at: conversation.created_at(),
+            updated_at: conversation.updated_at(),
+            last_model_name: conversation.last_model_name().map(str::to_owned),
+            system_prompt: conversation
+                .system_prompt()
+                .map(|prompt| prompt.text().to_owned()),
+            messages: conversation.messages().to_vec(),
+            replying: conversation.is_replying(),
+        }
+    }
+
+    #[test]
+    fn restoring_the_parts_of_a_conversation_gives_it_back() {
+        let model =
+            ModelDescriptor::new("Mistral 7B", "/models/mistral.gguf", ModelFormat::Gguf).unwrap();
+        let mut conversation =
+            Conversation::with_system_prompt(some_id(), "Be brief.", start()).unwrap();
+        conversation.rename(title("Greetings"));
+        conversation.record_model_used(&model);
+        conversation.add_user_message("Hello", start()).unwrap();
+        conversation.start_reply().unwrap();
+        conversation.interrupt_reply("Hi", later()).unwrap();
+        conversation.add_user_message("Hello?", later()).unwrap();
+        conversation.start_reply().unwrap();
+
+        assert_eq!(
+            Conversation::restore(parts_of(&conversation)),
+            Ok(conversation)
+        );
+    }
+
+    #[test]
+    fn restoring_the_parts_of_a_new_conversation_gives_it_back() {
+        let conversation = new_conversation();
+
+        assert_eq!(
+            Conversation::restore(parts_of(&conversation)),
+            Ok(conversation)
+        );
+    }
+
+    #[test]
+    fn a_blank_system_prompt_is_rejected_on_restore() {
+        let parts = ConversationParts {
+            system_prompt: Some(" ".to_owned()),
+            ..parts_of(&new_conversation())
+        };
+
+        assert_eq!(Conversation::restore(parts), Err(DomainError::EmptyText));
+    }
+
+    #[test]
+    fn a_system_message_among_the_messages_is_rejected_on_restore() {
+        let parts = ConversationParts {
+            messages: vec![Message::new(Role::System, "Be brief.").unwrap()],
+            ..parts_of(&new_conversation())
+        };
+
+        assert_eq!(
+            Conversation::restore(parts),
+            Err(DomainError::MisplacedSystemMessage)
+        );
+    }
+
+    #[test]
+    fn a_blank_model_name_is_rejected_on_restore() {
+        let parts = ConversationParts {
+            last_model_name: Some(" ".to_owned()),
+            ..parts_of(&new_conversation())
+        };
+
+        assert_eq!(
+            Conversation::restore(parts),
+            Err(DomainError::EmptyModelName)
+        );
     }
 
     /// A conversation where the user asked something at [`start`] and the

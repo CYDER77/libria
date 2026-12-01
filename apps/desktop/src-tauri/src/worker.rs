@@ -8,7 +8,7 @@ use std::thread;
 
 use libria_application::ApplicationError;
 use libria_application::ports::{
-    Clock, ConversationRepository, IdGenerator, InferenceEngine, InferenceError,
+    Clock, ConversationRepository, IdGenerator, InferenceEngine, InferenceError, RepositoryError,
 };
 use libria_application::use_cases;
 use libria_domain::{ConversationId, GenerationParams, ModelDescriptor, ModelFormat};
@@ -258,11 +258,18 @@ impl Worker {
     }
 }
 
-/// The code of a failed use case. An engine failure carries details that
-/// the code drops, so they are written to the log first.
+/// The code of a failed use case. A failure of the engine or of the
+/// storage carries details that the code drops, so they are written to the
+/// log first.
 fn error_code(error: ApplicationError) -> ErrorCode {
-    if let ApplicationError::Inference(InferenceError::EngineFailure(details)) = &error {
-        tracing::error!("inference engine failure: {details}");
+    match &error {
+        ApplicationError::Inference(InferenceError::EngineFailure(details)) => {
+            tracing::error!("inference engine failure: {details}");
+        }
+        ApplicationError::Repository(RepositoryError::StorageFailure(details)) => {
+            tracing::error!("conversation storage failure: {details}");
+        }
+        _ => {}
     }
     error.into()
 }
@@ -286,7 +293,6 @@ mod tests {
     use libria_application::fakes::{
         FakeClock, FakeConversationRepository, FakeEngine, FakeIdGenerator,
     };
-    use libria_application::ports::RepositoryError;
 
     use super::*;
     use crate::logging::capture::log_of;
@@ -537,6 +543,17 @@ mod tests {
 
         assert_eq!(code, Some(ErrorCode::EngineFailure));
         assert!(log.contains("out of memory"), "log: {log:?}");
+    }
+
+    #[test]
+    fn the_details_of_a_storage_failure_are_logged_and_the_code_is_returned() {
+        let failure = RepositoryError::StorageFailure("disk full".to_owned());
+        let mut code = None;
+
+        let log = log_of(|| code = Some(error_code(failure.into())));
+
+        assert_eq!(code, Some(ErrorCode::Internal));
+        assert!(log.contains("disk full"), "log: {log:?}");
     }
 
     #[test]

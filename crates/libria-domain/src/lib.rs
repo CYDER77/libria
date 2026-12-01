@@ -15,7 +15,7 @@ mod model;
 mod time;
 mod title;
 
-pub use conversation::{Conversation, ConversationId};
+pub use conversation::{Conversation, ConversationId, ConversationParts};
 pub use error::DomainError;
 pub use generation::{GenerationParams, MaxTokens, Seed, Temperature, TopP};
 pub use message::{Message, Role};

@@ -76,6 +76,11 @@ impl From<DomainError> for ErrorCode {
             // No command renames a conversation yet. They get codes of
             // their own when one does.
             DomainError::EmptyTitle | DomainError::TitleTooLong => Self::Internal,
+            // Only a store rebuilding a conversation meets these, and it
+            // reports them as a storage failure.
+            DomainError::InterruptedNonAssistantMessage | DomainError::MisplacedSystemMessage => {
+                Self::Internal
+            }
         }
     }
 }
@@ -83,10 +88,11 @@ impl From<DomainError> for ErrorCode {
 impl From<RepositoryError> for ErrorCode {
     fn from(error: RepositoryError) -> Self {
         match error {
-            // The worker only reaches the conversation it created, and
-            // keeps conversations in memory, so neither can happen yet.
-            // They get codes of their own once conversations are stored
-            // on disk and the user can pick one.
+            // The worker only reaches the conversation it created, so it
+            // is always there. A storage failure (disk full, damaged file)
+            // has no code of its own yet; the worker logs its details.
+            // Both get codes of their own once the user can pick a
+            // conversation.
             RepositoryError::NotFound | RepositoryError::StorageFailure(_) => Self::Internal,
         }
     }
@@ -129,6 +135,14 @@ mod tests {
             (DomainError::InvalidMaxTokens.into(), ErrorCode::Internal),
             (DomainError::ReservedSeed.into(), ErrorCode::Internal),
             (
+                DomainError::InterruptedNonAssistantMessage.into(),
+                ErrorCode::Internal,
+            ),
+            (
+                DomainError::MisplacedSystemMessage.into(),
+                ErrorCode::Internal,
+            ),
+            (
                 InferenceError::ModelNotFound.into(),
                 ErrorCode::ModelNotFound,
             ),
@@ -158,7 +172,7 @@ mod tests {
             ),
             (ApplicationError::EmptyReply, ErrorCode::EmptyReply),
             // No command renames a conversation or opens one by id yet,
-            // and conversations are only kept in memory.
+            // and storage failures have no code of their own yet.
             (DomainError::EmptyTitle.into(), ErrorCode::Internal),
             (DomainError::TitleTooLong.into(), ErrorCode::Internal),
             (RepositoryError::NotFound.into(), ErrorCode::Internal),

@@ -20,14 +20,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reply.
 - Use cases `create_conversation`, `list_conversations`,
   `open_conversation`, `rename_conversation` and `delete_conversation`.
+- `libria-store`: conversations are kept in a SQLite file (`rusqlite`,
+  SQLite bundled), with foreign keys and write-ahead logging on, and
+  versioned schema migrations applied at start-up in one transaction. A
+  file made by a newer version of the app is refused and left as it is.
+- A contract test suite of `ConversationRepository` in
+  `libria-application` (`test-support` feature), run against both the
+  in-memory fake and the SQLite store.
+- `Conversation::restore` and `Message::restore` rebuild stored
+  conversations and messages, checking the domain's rules (new errors
+  `MisplacedSystemMessage` and `InterruptedNonAssistantMessage`).
 
 ### Changed
 
 - `send_message` takes a conversation id and saves the conversation after
   the user's message and again once the reply ends, so a crash loses at
   most the reply in progress.
-- The desktop worker keeps its conversation in a repository (in memory
-  for now) and starts it with the first message.
+- The desktop worker keeps its conversation in a repository and starts
+  it with the first message. The repository is `libria.db` in the user's
+  data folder, opened before the window opens; when it cannot be opened,
+  the app exits and logs why. Storage failures are logged with their
+  details.
+- `sha2` 0.11.2, yanked, is replaced by 0.11.3 in `Cargo.lock`.
 
 ## [0.1.0] - 2026-11-29
 

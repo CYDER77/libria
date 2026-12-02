@@ -1,0 +1,9 @@
+//! Contract test suites: the rules every adapter of a port must follow,
+//! written once and run against each implementation, fakes included, so
+//! that a fake can never drift away from the real adapter it stands for.
+//!
+//! Each suite comes with a macro that writes one `#[test]` per rule in the
+//! crate that invokes it. Compiled for this crate's own tests, and for
+//! other crates only with the `test-support` feature, like the fakes.
+
+pub mod conversation_repository;

@@ -10,13 +10,15 @@
   interface Props {
     /** The message to show. */
     message: ChatMessage
+    /** Whether this reply, still to be written, waits for the model to be free. */
+    waiting?: boolean
     /** Opens a web link in the user's browser. */
     onOpenLink: (url: string) => Promise<void>
     /** Puts text on the clipboard. */
     onCopy: (text: string) => Promise<void>
   }
 
-  let { message, onOpenLink, onCopy }: Props = $props()
+  let { message, waiting = false, onOpenLink, onCopy }: Props = $props()
 
   const fromUser = $derived(message.role === 'user')
 </script>
@@ -34,7 +36,9 @@
         <p class="writing" role="status">
           <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
           <!-- Spelled out until the first words arrive, then only for screen readers. -->
-          <span class:visually-hidden={message.text !== ''}>{i18n.m.chat.writing}</span>
+          <span class:visually-hidden={message.text !== ''}>
+            {waiting ? i18n.m.chat.waiting : i18n.m.chat.writing}
+          </span>
         </p>
       {/if}
       {#if message.interrupted}
@@ -127,8 +131,8 @@
     font-style: italic;
   }
 
-  /* On a narrow window, the name goes above the text. */
-  @media (max-width: 40rem) {
+  /* In a narrow conversation, the name goes above the text. */
+  @container chat (max-width: 40rem) {
     .turn {
       grid-template-columns: minmax(0, 1fr);
       row-gap: 0.3rem;

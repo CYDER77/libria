@@ -15,6 +15,9 @@ pub use error::ApplicationError;
 // Compiled for this crate's own tests, and for other crates only when they
 // enable the `test-support` feature, so fakes never ship in the app.
 #[cfg(any(test, feature = "test-support"))]
+pub mod contract;
+#[cfg(any(test, feature = "test-support"))]
 pub mod fakes;
 pub mod ports;
+pub mod queue;
 pub mod use_cases;

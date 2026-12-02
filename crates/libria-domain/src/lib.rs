@@ -12,9 +12,13 @@ mod error;
 mod generation;
 mod message;
 mod model;
+mod time;
+mod title;
 
-pub use conversation::{Conversation, ConversationId};
+pub use conversation::{Conversation, ConversationId, ConversationParts};
 pub use error::DomainError;
 pub use generation::{GenerationParams, MaxTokens, Seed, Temperature, TopP};
 pub use message::{Message, Role};
 pub use model::{ModelDescriptor, ModelFormat};
+pub use time::Timestamp;
+pub use title::Title;

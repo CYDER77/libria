@@ -9,10 +9,11 @@ use crate::ports::{InferenceEngine, InferenceError};
 #[derive(Debug, Default)]
 pub struct FakeEngine {
     chunks: Vec<String>,
+    echo: bool,
     generate_failure: Option<InferenceError>,
     load_failure: Option<InferenceError>,
     requires_loaded_model: bool,
-    model_loaded: bool,
+    loaded_model: Option<ModelDescriptor>,
     load_calls: Vec<ModelDescriptor>,
     generate_calls: Vec<GenerateCall>,
 }
@@ -31,6 +32,16 @@ impl FakeEngine {
     pub fn replying(chunks: &[&str]) -> Self {
         Self {
             chunks: chunks.iter().map(|chunk| chunk.to_string()).collect(),
+            ..Self::default()
+        }
+    }
+
+    /// An engine whose every reply repeats the last message it is given,
+    /// one word per chunk (each word keeps the space after it), so that each
+    /// conversation gets a reply of its own.
+    pub fn echoing() -> Self {
+        Self {
+            echo: true,
             ..Self::default()
         }
     }
@@ -73,14 +84,34 @@ impl FakeEngine {
     }
 }
 
+impl FakeEngine {
+    /// The chunks of the reply that follows `messages`.
+    fn reply_to(&self, messages: &[Message]) -> Vec<String> {
+        if !self.echo {
+            return self.chunks.clone();
+        }
+        let last = messages.last().map(Message::text).unwrap_or_default();
+        last.split_inclusive(' ').map(str::to_owned).collect()
+    }
+}
+
 impl InferenceEngine for FakeEngine {
     fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), InferenceError> {
         self.load_calls.push(model.clone());
-        self.model_loaded = self.load_failure.is_none();
         match &self.load_failure {
-            Some(error) => Err(error.clone()),
-            None => Ok(()),
+            Some(error) => {
+                self.loaded_model = None;
+                Err(error.clone())
+            }
+            None => {
+                self.loaded_model = Some(model.clone());
+                Ok(())
+            }
         }
+    }
+
+    fn loaded_model(&self) -> Option<&ModelDescriptor> {
+        self.loaded_model.as_ref()
     }
 
     fn generate(
@@ -93,10 +124,10 @@ impl InferenceEngine for FakeEngine {
             messages: messages.to_vec(),
             params,
         });
-        if self.requires_loaded_model && !self.model_loaded {
+        if self.requires_loaded_model && self.loaded_model.is_none() {
             return Err(InferenceError::NoModelLoaded);
         }
-        for chunk in &self.chunks {
+        for chunk in &self.reply_to(messages) {
             if on_chunk(chunk).is_break() {
                 return Ok(());
             }
@@ -130,6 +161,29 @@ mod tests {
 
         assert_eq!(result, Ok(()));
         assert_eq!(received, ["Hel", "lo", "!"]);
+    }
+
+    #[test]
+    fn when_echoing_it_repeats_the_last_message_one_word_at_a_time() {
+        let mut engine = FakeEngine::echoing();
+        let messages = [
+            Message::new(Role::User, "First").unwrap(),
+            Message::new(Role::Assistant, "Ignored").unwrap(),
+            Message::new(Role::User, "Hello there, model").unwrap(),
+        ];
+        let mut received = Vec::new();
+
+        let result = engine.generate(
+            &messages,
+            GenerationParams::default(),
+            &mut |chunk: &str| {
+                received.push(chunk.to_owned());
+                ControlFlow::Continue(())
+            },
+        );
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(received, ["Hello ", "there, ", "model"]);
     }
 
     #[test]
@@ -204,6 +258,29 @@ mod tests {
         });
 
         assert_eq!(result, Err(InferenceError::NoModelLoaded));
+    }
+
+    #[test]
+    fn it_reports_no_model_before_any_load() {
+        assert_eq!(FakeEngine::default().loaded_model(), None);
+    }
+
+    #[test]
+    fn it_reports_the_model_it_loaded() {
+        let mut engine = FakeEngine::default();
+
+        engine.load_model(&some_model()).unwrap();
+
+        assert_eq!(engine.loaded_model(), Some(&some_model()));
+    }
+
+    #[test]
+    fn it_reports_no_model_after_a_failed_load() {
+        let mut engine = FakeEngine::failing_to_load(InferenceError::ModelNotFound);
+
+        let _ = engine.load_model(&some_model());
+
+        assert_eq!(engine.loaded_model(), None);
     }
 
     #[test]

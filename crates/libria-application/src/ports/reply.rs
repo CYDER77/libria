@@ -1,0 +1,19 @@
+use crate::ApplicationError;
+
+/// The port through which a reply reaches whoever asked for it: it hears
+/// each piece of the reply as soon as the model writes it, then how the
+/// request ended. The desktop app forwards both to the window that sent
+/// the message.
+///
+/// A listener is given with one message and only ever hears about the
+/// reply to that message. It hears the end exactly once: `on_end` takes the
+/// listener by value, so nothing can reach it afterwards.
+pub trait ReplyListener {
+    /// The next piece of the reply.
+    fn on_chunk(&mut self, chunk: &str);
+
+    /// How the request ended. `Ok` when the reply was recorded, finished or
+    /// stopped, and when the request was cancelled before the model
+    /// started; otherwise the reason it failed.
+    fn on_end(self, outcome: Result<(), ApplicationError>);
+}

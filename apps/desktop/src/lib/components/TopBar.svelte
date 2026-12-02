@@ -1,6 +1,7 @@
 <!--
-  The thin bar at the top: the app's name, the model in use with a button
-  to change it, and the language switch.
+  The thin bar at the top: the button that shows or hides the list of
+  conversations, the app's name, the model in use with a button to change
+  it, and the language switch.
 -->
 <script lang="ts">
   import type { ModelState } from '../chat/session.svelte'
@@ -8,6 +9,10 @@
   import LanguageSwitch from './LanguageSwitch.svelte'
 
   interface Props {
+    /** Whether the list of conversations shows. */
+    sidebarOpen: boolean
+    /** Shows the list of conversations if hidden, hides it if shown. */
+    onToggleSidebar: () => void
     /** Where the model stands, shown next to the app's name. */
     model: ModelState
     /** Whether to show the model: not while the empty state shows it. */
@@ -18,10 +23,25 @@
     onChooseModel: () => void
   }
 
-  let { model, showModel, canChooseModel, onChooseModel }: Props = $props()
+  let { sidebarOpen, onToggleSidebar, model, showModel, canChooseModel, onChooseModel }: Props =
+    $props()
 </script>
 
 <header class="top">
+  <button
+    type="button"
+    class="toggle"
+    aria-label={i18n.m.conversations.list}
+    title={i18n.m.conversations.list}
+    aria-expanded={sidebarOpen}
+    aria-controls="sidebar"
+    onclick={onToggleSidebar}
+  >
+    <svg viewBox="0 0 18 18" width="18" height="18" aria-hidden="true">
+      <rect x="2" y="3" width="14" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.4" />
+      <path d="M7 3v12" stroke="currentColor" stroke-width="1.4" />
+    </svg>
+  </button>
   <span class="brand">{i18n.m.app.name}</span>
 
   <div class="model">
@@ -50,8 +70,27 @@
     align-items: center;
     gap: 1.25rem;
     min-height: 3.25rem;
-    padding: 0.5rem 1.25rem;
+    padding: 0.5rem 1.25rem 0.5rem 0.75rem;
     border-bottom: 1px solid var(--border);
+  }
+
+  .toggle {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 2rem;
+    height: 2rem;
+    margin-right: -0.75rem;
+    border: none;
+    border-radius: var(--radius-small);
+    background: none;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+
+  .toggle:hover {
+    background: var(--surface-sunken);
+    color: var(--text);
   }
 
   .brand {
@@ -65,6 +104,7 @@
     align-items: center;
     gap: 0.6rem;
     min-width: 0;
+    overflow: hidden;
     color: var(--text-muted);
     font-size: 0.875rem;
   }

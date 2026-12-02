@@ -7,12 +7,17 @@ use libria_domain::{GenerationParams, Message, ModelDescriptor};
 ///
 /// Methods take `&mut self` because an engine holds the loaded model and
 /// runs one generation at a time. Deciding which thread drives the engine
-/// is the caller's job, not this port's: the desktop app gives it to one
-/// worker thread that owns it.
+/// is the caller's job, not this port's: the desktop app gives it to a
+/// thread of its own, which only loads models and writes replies.
 pub trait InferenceEngine {
     /// Loads the model that later replies will use, in place of any model
     /// loaded before.
     fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), InferenceError>;
+
+    /// The model that replies would use now, or `None` when no model is
+    /// loaded. After a failed load this says which model, if any, is still
+    /// in memory.
+    fn loaded_model(&self) -> Option<&ModelDescriptor>;
 
     /// Writes the reply that follows `messages` (system prompt first, if
     /// any), handing each piece of text to `on_chunk` as soon as it exists.

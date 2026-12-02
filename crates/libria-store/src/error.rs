@@ -1,0 +1,54 @@
+use libria_application::ports::RepositoryError;
+use libria_domain::DomainError;
+
+/// What can go wrong inside the store. It never leaves the crate: the
+/// store reports it through the port as a [`RepositoryError`], so no
+/// rusqlite type reaches the application.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum StoreError {
+    /// SQLite could not open the file, or failed or refused a statement.
+    #[error("database error: {0}")]
+    Database(#[from] rusqlite::Error),
+    /// The file was written by a newer version of the app, whose schema
+    /// this one does not know; changing it could lose that version's data.
+    #[error("the database schema is at version {found}, newer than this app's {latest}")]
+    NewerSchema {
+        /// The schema version found in the file.
+        found: i64,
+        /// The latest version this app knows.
+        latest: i64,
+    },
+    /// A stored conversation breaks a domain rule: the file was damaged or
+    /// edited by another program.
+    #[error("a stored conversation breaks a rule: {0}")]
+    BrokenRule(#[from] DomainError),
+    /// A stored conversation id is not a UUID.
+    #[error("a stored conversation id is not a UUID: {0}")]
+    InvalidId(#[from] uuid::Error),
+    /// A stored message has a role this app does not know.
+    #[error("a stored message has an unknown role: {0:?}")]
+    UnknownRole(String),
+}
+
+impl From<StoreError> for RepositoryError {
+    fn from(error: StoreError) -> Self {
+        Self::StorageFailure(error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_store_error_reaches_the_port_as_a_storage_failure_with_its_details() {
+        let error = StoreError::UnknownRole("narrator".to_owned());
+
+        assert_eq!(
+            RepositoryError::from(error),
+            RepositoryError::StorageFailure(
+                "a stored message has an unknown role: \"narrator\"".to_owned()
+            )
+        );
+    }
+}

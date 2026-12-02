@@ -18,7 +18,12 @@ The limitations of the current release are listed in the README's
   (`.get()`, `tojson`, `dictsort`), the variables they expect
   (`messages`, `add_generation_prompt`, `bos_token`…), and tests on
   several real templates. A new dependency, so its licence and
-  `cargo deny` come first.
+  `cargo deny` come first. Also decide what to send when two user
+  messages follow each other, which many Jinja templates (Gemma,
+  Mistral) refuse with `raise_exception`: a conversation ends with the
+  user's message after a crash, an engine error or a stop before the
+  first word, so the next message makes two in a row. llama.cpp's
+  built-in engine accepts them.
 - **Support newer architectures by updating `llama-cpp-2`.** The
   llama.cpp bundled by `llama-cpp-2` 0.1.161 does not know `lfm3`
   (LFM3 models fail with `unknown model architecture`). llama.cpp knows
@@ -39,20 +44,45 @@ The limitations of the current release are listed in the README's
   on the CPU. Forward them as features of the desktop crate (Vulkan is
   the path for the maintainer's AMD integrated GPU).
 
+## Performance
+
+- **Keep one llama.cpp context per conversation.** Each reply opens a
+  fresh context and has the model re-read the whole conversation before
+  its first word, so the wait grows with the conversation. Measured on
+  2026-12-01: Qwen2.5-0.5B-Instruct Q4_K_M, release build, CPU only (AMD
+  Ryzen AI 9 HX 370), time from the request to the first chunk, median
+  of three:
+
+  | Conversation | 4 threads (llama.cpp's default, used today) | 12 threads |
+  |--------------|---------------------------------------------|------------|
+  | 370 tokens   | 0.9 s                                       | 0.4 s      |
+  | 530 tokens   | 1.2 s                                       | 0.6 s      |
+  | 1,150 tokens | 2.8 s                                       | 1.5 s      |
+  | 2,080 tokens | 5.4 s                                       | 2.9 s      |
+  | 3,000 tokens | 8.2 s                                       | 4.4 s      |
+  | 3,940 tokens | 11.4 s                                      | 6.5 s      |
+
+  That is about 2.9 ms per token for the smallest model LibrIA targets;
+  a 7B model (not measured here) reads several times slower. Keeping a
+  conversation's context (its key-value cache) would make the next reply
+  read only the new message. The cost is memory: about 12 KiB per token
+  for this model (48 MiB for a full 4096-token window) and about 128 KiB
+  per token for a 7B model with grouped-query attention (512 MiB), for each
+  context kept. Since the queue lets conversations take turns, keeping
+  only the last conversation's context helps only when the same one
+  asks twice in a row; a small cache of contexts, or saving a context
+  to disk between turns, are the options to weigh. The 12-thread column
+  shows a cheaper first gain, not taken yet: llama.cpp uses 4 threads
+  unless told otherwise. Measured with a throwaway test that times
+  `generate` with `max_tokens` set to 1; it was not kept.
+
 ## Conversations
 
-- **A "new conversation" action.** Once a conversation fills the
-  context window, every message is refused as `context_too_long` and
-  only a restart helps. A use case, a command and a button would reset
-  it.
 - **Tell a reply cut by a limit from a finished one.** When generation
   stops at `max_tokens` or because the context window is full, the port
   returns `Ok` and the reply is recorded as complete. Have
   `InferenceEngine::generate` return why it stopped, and record such a
   reply as interrupted.
-- **Keep conversations and hold several.** Conversations live in memory
-  only, one at a time; the project plan has SQLite storage
-  (`libria-store`) and several conversations.
 - **Editable generation settings.** Temperature, top_p and `max_tokens`
   always use their defaults.
 
@@ -86,9 +116,3 @@ The limitations of the current release are listed in the README's
 - **Duplicate crates.** `cargo deny` warns about some twenty crates
   present in two versions, all in Tauri's dependency tree; revisit after
   the Tauri update.
-
-## Release process
-
-- **Write down the release checklist.** Keep the ten-step manual test
-  script of 0.1.0 in `docs/RELEASING.md`, so every release runs it on
-  the built app (where the Content Security Policy applies).

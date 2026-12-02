@@ -10,40 +10,58 @@
 use std::path::PathBuf;
 use std::sync::mpsc;
 
+use libria_application::fakes::{FakeClock, FakeConversationRepository, FakeIdGenerator};
 use libria_desktop::{ChatWorker, MessageView, RoleView};
 use libria_domain::ConversationId;
 use libria_llama::{LlamaEngine, LlamaSettings};
 use uuid::Uuid;
 
-fn loaded_worker() -> ChatWorker {
+/// A worker with the real engine and the model loaded, and a new
+/// conversation in it.
+fn loaded_worker() -> (ChatWorker, ConversationId) {
     let path = std::env::var_os("LIBRIA_TEST_MODEL")
         .map(PathBuf::from)
         .expect("LIBRIA_TEST_MODEL must hold the path of a GGUF chat model");
     let engine = LlamaEngine::new(LlamaSettings::default());
-    let worker = ChatWorker::spawn(engine, ConversationId::from_uuid(Uuid::from_u128(1))).unwrap();
+    let worker = ChatWorker::spawn(
+        engine,
+        FakeConversationRepository::default(),
+        FakeClock::default(),
+        FakeIdGenerator::default(),
+        |_| {},
+    )
+    .unwrap();
     worker.load_model(path).unwrap();
-    worker
+    let created = worker.create_conversation().unwrap();
+    let id = ConversationId::from_uuid(Uuid::parse_str(&created.id).unwrap());
+    (worker, id)
 }
 
-fn last_message(worker: &ChatWorker) -> MessageView {
-    worker.conversation().unwrap().messages.pop().unwrap()
+fn last_message(worker: &ChatWorker, id: ConversationId) -> MessageView {
+    worker
+        .open_conversation(id)
+        .unwrap()
+        .messages
+        .pop()
+        .unwrap()
 }
 
 #[test]
 #[ignore = "needs a real model: set LIBRIA_TEST_MODEL and run `just test-model`"]
 fn a_reply_from_a_real_model_is_streamed_and_kept() {
-    let worker = loaded_worker();
+    let (worker, id) = loaded_worker();
     let (sender, chunks) = mpsc::channel();
 
     worker
         .send_message(
+            id,
             "What is the capital of France? Answer in one short sentence.".to_owned(),
             move |chunk: &str| sender.send(chunk.to_owned()).unwrap(),
         )
         .unwrap();
 
     let streamed: String = chunks.try_iter().collect();
-    let reply = last_message(&worker);
+    let reply = last_message(&worker, id);
     assert!(streamed.contains("Paris"), "unexpected reply: {streamed:?}");
     assert_eq!(reply.role, RoleView::Assistant);
     assert_eq!(reply.text, streamed);
@@ -53,22 +71,23 @@ fn a_reply_from_a_real_model_is_streamed_and_kept() {
 #[test]
 #[ignore = "needs a real model: set LIBRIA_TEST_MODEL and run `just test-model`"]
 fn a_real_reply_stops_when_asked() {
-    let worker = loaded_worker();
+    let (worker, id) = loaded_worker();
     let stopper = worker.clone();
     let (sender, chunks) = mpsc::channel();
 
     worker
         .send_message(
+            id,
             "Write a long story about a lighthouse keeper.".to_owned(),
             move |chunk: &str| {
                 sender.send(chunk.to_owned()).unwrap();
-                stopper.stop_generation();
+                stopper.stop_generation(id).unwrap();
             },
         )
         .unwrap();
 
     let streamed: Vec<String> = chunks.try_iter().collect();
-    let reply = last_message(&worker);
+    let reply = last_message(&worker, id);
     assert_eq!(streamed.len(), 1, "chunks after the stop: {streamed:?}");
     assert_eq!(reply.text, streamed.concat());
     assert!(reply.interrupted);

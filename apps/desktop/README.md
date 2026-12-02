@@ -4,9 +4,10 @@ The Tauri v2 shell that puts the use cases in a window. The frontend is
 Svelte 5 + TypeScript built by Vite (no SvelteKit); the Rust side lives in
 `src-tauri/` (crate `libria-desktop`, executable `libria`).
 
-The window holds one chat screen: choose a GGUF model, chat with it,
-stop a reply. Replies are rendered as Markdown; the UI speaks English and
-French and follows the system's light or dark theme.
+The window holds one chat screen: choose a GGUF model, then hold several
+conversations with it, listed in a sidebar; stop a reply, rename or
+delete a conversation. Replies are rendered as Markdown; the UI speaks
+English and French and follows the system's light or dark theme.
 
 ## Running it
 
@@ -37,47 +38,144 @@ sudo pacman -S --needed nodejs npm webkit2gtk-4.1 base-devel curl wget file \
 ## How it works
 
 ```
-Svelte page ──invoke──▶ Tauri command ──request──▶ worker thread
-     ▲                   (commands.rs)   (channel)   (worker.rs: engine
-     │                                               + conversation)
-     └───────── Channel<String>: reply chunks, in order ◀──┘
+Svelte page ──invoke──▶ Tauri command ──request──▶ coordinator thread ──job──▶ engine thread
+     ▲                  (commands.rs)   (channel)  (conversations,     (channel) (inference
+     │                                              generation queue)            engine)
+     ├──── Channel<String>: the reply's chunks, in order, to the message that asked ◀──┘
+     └──── "generation-state" events: each conversation's state ◀── coordinator
 ```
 
-- **One worker thread** (`ChatWorker`) owns the inference engine and the
-  conversation. Commands post requests to it over a channel and wait for
-  its answer on Tauri's thread pool for blocking work, so the window never
-  freezes.
-- **One long job at a time.** Loading a model or writing a reply makes the
-  worker busy: a second load or send is refused at once with the `busy`
-  code. `get_conversation` waits for the job to end; `stop_generation`
-  sets a shared flag that the worker reads between two chunks.
+- **Two threads** (`ChatWorker`, in `worker.rs`). The *coordinator*
+  thread owns the conversations (a repository, a clock and an id
+  generator, through which the use cases create, load and save them) and
+  the generation queue of `libria-application`. The *engine* thread owns
+  the inference engine and only loads models and writes replies. The
+  repository is the SQLite store of `libria-store` (see [Where
+  conversations are kept](#where-conversations-are-kept)), the clock and
+  ids are real (`system.rs`). Commands post requests to the coordinator
+  over a channel and wait for its answer on Tauri's thread pool for
+  blocking work, so the window never freezes.
+- **The coordinator always answers.** Listing, opening, renaming,
+  deleting, sending and stopping are answered at once, even while the
+  engine reads a long conversation or loads a model.
+- **One reply at a time, first asked first written.** A message sent
+  while another conversation's reply is written waits in the queue; its
+  conversation is `queued`, then `generating`, then `idle` again, and
+  every change is pushed to the page as a `generation-state` event. The
+  user's message is saved as soon as it is sent, before its reply waits.
+  A second message in a conversation that already waits for a reply is
+  refused as `busy`.
+- **Stopping.** `stop_generation` withdraws a reply that still waits (the
+  message stays, with no reply), or asks the one being written to stop:
+  the engine checks between two chunks, and the text so far is kept as
+  an interrupted reply. Neither touches the other conversations.
+- **Changing model.** `load_model` is refused as `model_in_use` while a
+  reply is queued or being written, and as `busy` while another model
+  loads. A message sent during a load waits for it.
+- **Renaming and deleting** work at any time. A reply being written is
+  added to the conversation as it is stored when the reply ends, so a
+  new title is kept; deleting a conversation withdraws its reply, or
+  stops it and drops it.
+- **A panic in the engine** stops the engine thread; every request then
+  fails with `engine_stopped` until the app restarts.
+- **Closing the app.** Once the window is closed, Tauri ends the process
+  at once (`App::run` never returns), without dropping what the threads
+  own. So `lib.rs` waits for `RunEvent::Exit` and calls
+  `ChatWorker::shut_down`: the coordinator withdraws the replies that
+  wait, stops the one being written and records it as interrupted, then
+  closes the database, which writes `libria.db-wal` back into `libria.db`
+  and deletes it. It waits at most 2 seconds: before the first word of a
+  long conversation the engine is still reading it and cannot be
+  stopped, and that reply is then lost (its message is kept).
+- **A crash or a kill loses only the reply being written.** The user's
+  message is saved when it is sent, and a reply in one transaction when
+  it ends; nothing is written in between. A conversation saved in the
+  middle of a reply would load back without it, ready for the next
+  message. `tests/crash.rs` kills the app in the middle of a reply and
+  starts it again on the same file.
 - **The logic is tested without a window**: `worker.rs`, `error_code.rs`,
-  `views.rs` and `logging.rs` are plain Rust, tested with `FakeEngine`
-  (and, for the log, with a damaged GGUF file read by the real engine).
+  `views.rs`, `logging.rs`, `startup.rs` and `system.rs` are
+  plain Rust; the worker is tested with the application's fakes
+  (`FakeEngine`, `FakeConversationRepository`, `FakeClock`,
+  `FakeIdGenerator`), and the log with a damaged GGUF file read by the
+  real engine.
   `tests/real_model.rs` runs the worker with the real engine
-  (`just test-model`).
+  (`just test-model`); `tests/crash.rs` kills a copy of the test
+  executable playing the app; `tests/window_security.rs` and
+  `tests/version.rs` check `tauri.conf.json` and the version.
 
 ### Commands
 
-| Command            | Arguments                           | Resolves with          |
-|--------------------|-------------------------------------|------------------------|
-| `load_model`       | `path`: string                      | nothing, once loaded   |
-| `send_message`     | `text`: string, `onChunk`: Channel  | nothing, once replied  |
-| `stop_generation`  | none                                | nothing, at once       |
-| `get_conversation` | none                                | `{ messages: [...] }`  |
+A conversation is named by its id, a UUID in text form (`conversationId`).
 
-`src/lib/api.ts` wraps them with types.
+| Command               | Arguments                                             | Resolves with                   |
+|-----------------------|-------------------------------------------------------|---------------------------------|
+| `startup_problem`     | none                                                  | `null`, or why the app opened without its conversations |
+| `load_model`          | `path`: string                                        | nothing, once loaded            |
+| `create_conversation` | none                                                  | a conversation                  |
+| `list_conversations`  | none                                                  | summaries, most recent first    |
+| `open_conversation`   | `conversationId`                                      | a conversation                  |
+| `rename_conversation` | `conversationId`, `title`: string                     | nothing                         |
+| `delete_conversation` | `conversationId`                                      | nothing                         |
+| `send_message`        | `conversationId`, `text`: string, `onChunk`: Channel  | nothing, once the reply ends    |
+| `stop_generation`     | `conversationId`                                      | nothing, at once                |
+
+A conversation is `{ id, title, state, messages: [{ role, text,
+interrupted }] }` and a summary `{ id, title, updatedAt, state }`, where
+`title` is null until there is one, `updatedAt` counts milliseconds since
+the Unix epoch, and `state` is `idle`, `queued` or `generating`.
+A start-up problem is `{ problem, path }`, where `problem` is
+`data_folder` or `database` and `path` the folder or file concerned; no
+other command works then. `src/lib/api.ts` wraps the commands with
+types.
+
+### Events
+
+`generation-state`, with the payload `{ conversationId, state }`, is sent
+each time a conversation's state changes. `onGenerationStateChange` in
+`src/lib/api.ts` listens to it.
 
 ### Errors
 
 A failed command rejects with a stable code, never a text: `empty_message`,
 `invalid_model_path`, `model_not_found`, `unsupported_format`,
 `no_model_loaded`, `context_too_long`, `missing_chat_template`,
-`unsupported_chat_template`, `empty_reply`, `busy`, `engine_failure`,
-`engine_stopped`, `internal`. The UI translates each one. The list lives
-in `src-tauri/src/error_code.rs` and is mirrored by hand in
-`src/lib/api.ts`; a test in `error_code.rs` fails when the two lists
-differ. Details of an `engine_failure` are written to the log.
+`unsupported_chat_template`, `empty_reply`, `busy`, `model_in_use`,
+`conversation_not_found`, `storage_failure`, `empty_title`,
+`title_too_long`, `engine_failure`, `engine_stopped`, `internal`. The UI
+translates each one. The list lives in `src-tauri/src/error_code.rs` and
+is mirrored by hand in `src/lib/api.ts`; a test in `error_code.rs` fails
+when the two lists differ. Details of an `engine_failure` and of a
+`storage_failure` are written to the log.
+
+### Where conversations are kept
+
+In `libria.db`, a SQLite file in the user's data folder, which Tauri
+finds from the app's identifier (`org.libria.desktop`):
+
+| System  | File                                                         |
+|---------|--------------------------------------------------------------|
+| Linux   | `~/.local/share/org.libria.desktop/libria.db`                |
+| macOS   | `~/Library/Application Support/org.libria.desktop/libria.db` |
+| Windows | `%APPDATA%\org.libria.desktop\libria.db`                     |
+
+Development (debug) builds, as `just dev` makes, use `libria-dev.db` in
+the same folder instead, so that trying a newer schema never makes the
+built app refuse its own conversations.
+
+`src-tauri/src/startup.rs` makes the folder and opens the file before
+the window opens. When that fails (a damaged file, one made by a newer
+version of LibrIA, a folder that cannot be made), the window opens all
+the same and says what could not be opened, where, and what to do; the
+log says why. Only a failure of Tauri itself leaves no window, and then
+only the log.
+
+While the app runs, recent changes sit in `libria.db-wal` beside the
+file (SQLite's write-ahead log); closing the app writes them back. To
+copy the conversations, copy the file with the app closed, or the three
+files together. The file can be inspected with any SQLite tool; deleting
+it (app closed, together with `libria.db-wal` and `libria.db-shm` if
+present) starts over with no conversation.
 
 ### Log
 
@@ -92,30 +190,66 @@ architecture"…). Only warnings and errors are kept by default;
 
 ```
 src/
-  App.svelte               the screen: top bar, conversation, field
+  App.svelte               the screen: top bar, sidebar, conversation, field
   main.ts                  mounts App with the real backend
   styles/theme.css         colours (light and dark), fonts, focus ring
   lib/
     api.ts                 typed commands, error codes, tauriBackend
     backend.ts             Backend: what the screen asks of the system
     chat/session.svelte.ts ChatSession: the screen's state and actions
+    chat/grouping.ts       the list cut into today, yesterday, earlier
+    layout.svelte.ts       whether the sidebar shows, on any width
+    shortcuts.ts           the keyboard shortcuts
+    storage.ts             what the page remembers between two runs
     markdown.ts            Markdown to safe HTML
     autoscroll.ts          the auto-scroll rule
     i18n/                  texts in English and French
-    components/            TopBar, LanguageSwitch, ModelEmptyState,
-                           MessageList, MessageItem, Markdown,
-                           ErrorBanner, Composer
-    testing/               FakeBackend, for tests
+    components/            TopBar, LanguageSwitch, Sidebar,
+                           ConversationItem, ConfirmDialog,
+                           ModelEmptyState, MessageList, MessageItem,
+                           Markdown, ErrorBanner, Composer,
+                           StartupProblem
+    testing/               FakeBackend, a fake matchMedia, test setup
 ```
 
+- **Without its conversations.** `ChatSession` first asks the worker
+  whether the app opened without them (`startup_problem`); if so, the
+  window shows only why, where and what to do (`StartupProblem`), with
+  the language switch, and nothing else is asked of the worker.
 - **Components hold no rule.** `ChatSession` decides what happens (load,
-  send, stream, stop, errors); it reaches Tauri only through the
-  `Backend` interface, so it is tested with `FakeBackend`, without a
-  window. `tauriBackend` (in `api.ts`) only forwards to Tauri and is not
+  list, open, send, stream, stop, rename, delete, errors); it reaches
+  Tauri only through the `Backend` interface, so it is tested with
+  `FakeBackend`, which plays the worker and its queue, without a window.
+  `tauriBackend` (in `api.ts`) only forwards to Tauri and is not
   unit-tested.
-- **The worker's conversation is the reference.** Chunks are shown as they
-  arrive; once a reply ends, the screen reloads the conversation from the
-  worker.
+- **The worker is the reference.** The list is read from it at start,
+  after each action and on each `generation-state` event, in its order
+  (the most recently updated first); the page only cuts it into today,
+  yesterday and earlier, by the local calendar. A conversation is read
+  from the worker each time it is opened, and again once its reply ends.
+  The page adds only what the worker cannot give back: the reply being
+  streamed, and why the last reply failed.
+- **Replies go on in the background.** Each conversation shown keeps its
+  own messages on the page, so a reply streams into its conversation
+  while another is on screen, and is there when the user comes back.
+  Each row shows whether its reply waits (`queued`) or is being written
+  (`generating`); a waiting reply says so in place of "LibrIA is
+  writing…".
+- **New conversation** (button, or Ctrl+N, ⌘N on macOS) shows an empty
+  conversation; nothing is saved until its first message.
+- **Rename in place**: the rename button, a double click or F2 turn the
+  title into a field. Enter or leaving the field saves, Escape keeps the
+  old title, and a blank title is ignored.
+- **Delete** asks first, in a dialog whose focus starts on Cancel, and
+  says when the reply in progress will be stopped.
+- **Remembered between runs**, in the webview's local storage (not in
+  `libria.db`): the conversation open last (`libria.lastConversation`),
+  reopened at start if it still exists, and whether the sidebar is folded
+  (`libria.sidebarCollapsed`). Clearing them loses nothing but these
+  choices.
+- **Narrow windows.** Below 760 px the sidebar is hidden and opens over
+  the conversation; choosing a conversation, Escape or a click beside it
+  closes it. The window cannot be narrower than 400 px.
 - **Auto-scroll.** The list follows new text while the user is within
   48 px of its bottom; once they scroll up, it stays still until they
   come back down or send a message.
@@ -165,11 +299,13 @@ Vitest, Testing Library and jsdom. They sit next to the code they test
 
 ### Permissions
 
-`src-tauri/capabilities/default.json` grants the window two permissions:
-`dialog:allow-open`, to show the file picker, and
+`src-tauri/capabilities/default.json` grants the window these
+permissions: `dialog:allow-open`, to show the file picker;
 `opener:allow-open-url` restricted to `http://*` and `https://*`, to open
-links in the default browser (no other scheme, no other application).
-LibrIA's own commands need no permission entry.
+links in the default browser (no other scheme, no other application);
+`core:event:allow-listen` and `core:event:allow-unlisten`, to hear the
+`generation-state` event (the page may not send events). LibrIA's own
+commands need no permission entry.
 
 ## Dependency versions
 

@@ -51,6 +51,26 @@ impl Message {
         })
     }
 
+    /// Rebuilds a message as it was stored, for adapters that keep
+    /// conversations. Checks the same rules as the other constructors:
+    /// [`DomainError::EmptyText`] when the text is blank, and
+    /// [`DomainError::InterruptedNonAssistantMessage`] when a message other
+    /// than an assistant reply is marked as interrupted.
+    pub fn restore(
+        role: Role,
+        text: impl Into<String>,
+        interrupted: bool,
+    ) -> Result<Self, DomainError> {
+        if interrupted && role != Role::Assistant {
+            return Err(DomainError::InterruptedNonAssistantMessage);
+        }
+        let message = Self::new(role, text)?;
+        Ok(Self {
+            interrupted,
+            ..message
+        })
+    }
+
     /// Who wrote the message.
     pub fn role(&self) -> Role {
         self.role
@@ -103,6 +123,36 @@ mod tests {
     #[test]
     fn a_blank_interrupted_reply_is_rejected() {
         assert_eq!(Message::interrupted_reply(" "), Err(DomainError::EmptyText));
+    }
+
+    #[test]
+    fn a_restored_message_keeps_its_role_text_and_interruption() {
+        let complete = Message::restore(Role::User, "Hello", false).unwrap();
+        let interrupted = Message::restore(Role::Assistant, "Once upon a", true).unwrap();
+
+        assert_eq!(complete, Message::new(Role::User, "Hello").unwrap());
+        assert_eq!(
+            interrupted,
+            Message::interrupted_reply("Once upon a").unwrap()
+        );
+    }
+
+    #[test]
+    fn a_blank_restored_message_is_rejected() {
+        assert_eq!(
+            Message::restore(Role::Assistant, " ", true),
+            Err(DomainError::EmptyText)
+        );
+    }
+
+    #[test]
+    fn only_an_assistant_reply_can_be_restored_as_interrupted() {
+        for role in [Role::System, Role::User] {
+            assert_eq!(
+                Message::restore(role, "Hello", true),
+                Err(DomainError::InterruptedNonAssistantMessage)
+            );
+        }
     }
 
     #[test]

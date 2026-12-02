@@ -1,0 +1,27 @@
+[package]
+name = "libria-store"
+description = "LibrIA conversation storage on SQLite: the ConversationRepository adapter."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libria-application.workspace = true
+libria-domain.workspace = true
+# SQLite from Rust, with blocking calls like the port's. `bundled` compiles
+# SQLite into the app, so no system library is needed on Windows or macOS
+# and every user gets the same SQLite version.
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+thiserror.workspace = true
+# Conversation ids are stored as their UUID text and read back from it.
+uuid.workspace = true
+
+[dev-dependencies]
+# The contract suite of `ConversationRepository`.
+libria-application = { workspace = true, features = ["test-support"] }
+# A fresh folder per test for the database file, removed afterwards.
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

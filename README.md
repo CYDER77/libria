@@ -4,9 +4,10 @@ LibrIA is an open-source desktop app to chat with large language models
 running locally. You pick a model file (GGUF first), open one or more
 conversations, and everything runs on your machine.
 
-**Status:** version 0.1.0, the first release. You can load a GGUF chat
-model and hold one conversation with it, in English or French, on the
-CPU. Read the [known limitations](#known-limitations) before you start.
+**Status:** version 0.2.0 loads a GGUF chat model and holds several
+conversations with it, kept on your disk and listed in a sidebar, in
+English or French, on the CPU (see the [changelog](CHANGELOG.md)). Read
+the [known limitations](#known-limitations) before you start.
 
 ## Quick start
 
@@ -76,6 +77,12 @@ In the app, click **Choose a .gguf file…**, pick the file, and wait for
 its name to appear in the top bar. Then write a message: Enter sends,
 Shift+Enter starts a new line, and Stop (or Escape) ends a reply early.
 
+Your conversations are saved as you go, in
+`~/.local/share/org.libria.desktop/libria.db` on Linux (the [desktop
+README](apps/desktop/README.md#where-conversations-are-kept) gives the
+other systems, and how to copy the file). Closing the window while the
+model writes keeps the reply so far, marked as stopped before the end.
+
 Larger models answer better but need more memory and are slower on the
 CPU. As a rule of thumb, a model needs about as much free RAM as its file
 size, plus a little for the conversation. Quantised files named `Q4_K_M`
@@ -83,14 +90,20 @@ are a good balance between size and quality.
 
 ## Known limitations
 
-Version 0.1.0 is deliberately small. In particular:
+Version 0.2.0 is deliberately small. In particular:
 
-- **One conversation, kept in memory.** Closing the app loses it, and
-  there is no "new conversation" action yet.
-- **A full context window is a dead end.** The model reads at most 4096
-  tokens (the whole conversation plus its reply). Once the conversation
-  reaches that size, every new message is refused with "The conversation
-  is too long for this model". Restart the app to start over.
+- **A full context window ends a conversation.** The model reads at
+  most 4096 tokens (the whole conversation plus its reply). Once the
+  conversation reaches that size, every new message is refused with "The
+  conversation is too long for this model". Start a new conversation to
+  go on.
+- **The model is not reloaded at start.** The conversation open last is
+  shown again, but a model must be chosen before writing.
+- **A crash loses the reply being written.** If LibrIA is killed or
+  crashes while the model writes, your message is kept but not the
+  reply, and nothing says so; the same happens when the window is closed
+  while the model still reads a long conversation, before its first
+  word. There is no "ask again" button: send a message again.
 - **A reply cut short by a limit looks complete.** A reply stops at 2048
   tokens, or earlier when the context window is full; it is then shown
   as finished, not as "Stopped before the end".
@@ -119,20 +132,29 @@ What is planned to lift these limits is listed in [ROADMAP.md](ROADMAP.md).
 The code follows a hexagonal (ports and adapters) architecture:
 
 - `crates/libria-domain`: entities and business rules, no I/O:
-  conversations and their turn-taking rules, messages, generation
-  settings and model descriptors.
-- `crates/libria-application`: use cases (load a model, send a message
-  and stream the reply) and ports (traits, such as the inference engine),
-  depends on the domain only. In-memory fakes of the ports, for tests,
-  sit behind the `test-support` feature.
+  conversations (turn-taking rules, title, creation and update times,
+  last model used), messages, generation settings and model descriptors.
+- `crates/libria-application`: use cases (load a model; create, list,
+  open, rename and delete a conversation; send a message and stream the
+  reply), the generation queue that lets several conversations share
+  one model (one reply at a time, first asked first written), and ports
+  (traits: inference engine, conversation repository, clock, id
+  generator, reply listener), depends on the domain only. In-memory
+  fakes of the ports, and contract test suites that every implementation
+  of a port runs, sit behind the `test-support` feature.
 - `crates/libria-llama`: inference adapter that runs GGUF models with
   llama.cpp, on the CPU or, with the `cuda` or `vulkan` feature, on the
   GPU. See its [README](crates/libria-llama/README.md).
-- `apps/desktop`: the Tauri desktop app. A worker thread owns the engine
-  and the conversation; thin Tauri commands pass it requests, and a
-  Svelte chat screen drives them. See its [README](apps/desktop/README.md).
+- `crates/libria-store`: storage adapter that keeps conversations in a
+  SQLite file, with versioned schema migrations. See its
+  [README](crates/libria-store/README.md).
+- `apps/desktop`: the Tauri desktop app. One thread owns the conversations
+  (stored by `libria-store`) and the generation queue and always
+  answers; another owns the engine. Thin Tauri commands pass them
+  requests, and a Svelte chat screen, with its list of conversations,
+  drives them. See its [README](apps/desktop/README.md).
 
-Other adapter crates (storage, model hub) will be added later.
+Another adapter crate (model hub) will be added later.
 
 ## Development
 
@@ -156,6 +178,9 @@ change that touches the page's resources in the built app.
 
 `just deny` downloads the RustSec advisory database, so it needs network
 access.
+
+Releases follow [docs/RELEASING.md](docs/RELEASING.md): a checklist, and
+the manual test script to run on the built app.
 
 ## Licence
 

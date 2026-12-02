@@ -11,7 +11,7 @@ resolver = "3"
 members = ["crates/*", "apps/desktop/src-tauri"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 # These crates make up one application and are not meant for crates.io.
@@ -23,6 +23,7 @@ publish = false
 libria-domain = { path = "crates/libria-domain" }
 libria-application = { path = "crates/libria-application" }
 libria-llama = { path = "crates/libria-llama" }
+libria-store = { path = "crates/libria-store" }
 
 # External crates shared by several members, pinned here once.
 # Derives std::error::Error for the typed error enum of each crate.

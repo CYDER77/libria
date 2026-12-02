@@ -75,7 +75,14 @@ pub(crate) mod capture {
         let writer = memory.clone();
         let (filter, _) = super::filter(None);
         let subscriber = super::subscriber(filter, move || writer.clone(), false);
-        tracing::subscriber::with_default(subscriber, action);
+        tracing::subscriber::with_default(subscriber, || {
+            // `tracing` remembers, for each log line, whether any subscriber
+            // wants it. A line first met by another test's thread before
+            // this subscriber existed may be marked as wanted by none, and
+            // then skipped here: asking again makes this subscriber count.
+            tracing::callsite::rebuild_interest_cache();
+            action();
+        });
         memory.text()
     }
 

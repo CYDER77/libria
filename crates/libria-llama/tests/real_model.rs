@@ -142,3 +142,18 @@ fn a_prompt_longer_than_the_context_window_is_refused() {
     assert_eq!(outcome, Err(InferenceError::ContextTooLong));
     assert!(chunks.is_empty());
 }
+
+#[test]
+#[ignore = "needs a real model: set LIBRIA_TEST_MODEL, then run `just test-model`"]
+fn the_loaded_model_is_reported_and_kept_when_a_missing_file_is_refused() {
+    let mut engine = loaded_engine(512);
+    let missing =
+        ModelDescriptor::new("Missing", "/no/such/model.gguf", ModelFormat::Gguf).unwrap();
+
+    let loaded = engine.loaded_model().cloned();
+    let refused = engine.load_model(&missing);
+
+    assert_eq!(loaded, Some(model_from_env()));
+    assert_eq!(refused, Err(InferenceError::ModelNotFound));
+    assert_eq!(engine.loaded_model(), Some(&model_from_env()));
+}

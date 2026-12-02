@@ -133,13 +133,19 @@ The code follows a hexagonal (ports and adapters) architecture:
 
 - `crates/libria-domain`: entities and business rules, no I/O:
   conversations (turn-taking rules, title, creation and update times,
-  last model used), messages, generation settings and model descriptors.
+  last model used), messages, generation settings, model descriptors,
+  the model catalogue's repositories and files (quantization read from
+  the file name, SHA-256), the models on disk, and an estimate of
+  whether a model fits in memory.
 - `crates/libria-application`: use cases (load a model; create, list,
   open, rename and delete a conversation; send a message and stream the
-  reply), the generation queue that lets several conversations share
-  one model (one reply at a time, first asked first written), and ports
-  (traits: inference engine, conversation repository, clock, id
-  generator, reply listener), depends on the domain only. In-memory
+  reply; search the model catalogue, list a repository's files, download
+  a model file, import and remove a model on disk), the generation queue
+  that lets several conversations share one model (one reply at a time,
+  first asked first written), and ports (traits: inference engine,
+  conversation repository, clock, id generator, reply listener, model
+  catalogue, model downloader, model library), depends on the domain
+  only. In-memory
   fakes of the ports, and contract test suites that every implementation
   of a port runs, sit behind the `test-support` feature.
 - `crates/libria-llama`: inference adapter that runs GGUF models with

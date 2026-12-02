@@ -68,6 +68,14 @@ impl From<ApplicationError> for ErrorCode {
             ApplicationError::EmptyReply => Self::EmptyReply,
             ApplicationError::ReplyPending | ApplicationError::ModelLoading => Self::Busy,
             ApplicationError::ModelInUse => Self::ModelInUse,
+            // No command runs the model catalogue's use cases yet, so these
+            // cannot reach the window. They get codes of their own, and
+            // translations, along with the commands that can meet them.
+            ApplicationError::Catalog(_)
+            | ApplicationError::Download(_)
+            | ApplicationError::Library(_)
+            | ApplicationError::NotEnoughDiskSpace { .. }
+            | ApplicationError::ChecksumMismatch => Self::Internal,
         }
     }
 }
@@ -96,6 +104,12 @@ impl From<DomainError> for ErrorCode {
             DomainError::InterruptedNonAssistantMessage | DomainError::MisplacedSystemMessage => {
                 Self::Internal
             }
+            // Only the model catalogue meets these, and no command runs it
+            // yet (see `ApplicationError::Catalog` above).
+            DomainError::InvalidRepositoryId
+            | DomainError::EmptyFileName
+            | DomainError::InvalidChecksum
+            | DomainError::ProgressBeyondTotal => Self::Internal,
         }
     }
 }
@@ -126,6 +140,8 @@ impl From<InferenceError> for ErrorCode {
 
 #[cfg(test)]
 mod tests {
+    use libria_application::ports::{CatalogError, DownloadError, LibraryError};
+
     use super::*;
 
     #[test]
@@ -196,6 +212,21 @@ mod tests {
                 RepositoryError::StorageFailure("disk full".to_owned()).into(),
                 ErrorCode::StorageFailure,
             ),
+            (DomainError::InvalidRepositoryId.into(), ErrorCode::Internal),
+            (DomainError::EmptyFileName.into(), ErrorCode::Internal),
+            (DomainError::InvalidChecksum.into(), ErrorCode::Internal),
+            (DomainError::ProgressBeyondTotal.into(), ErrorCode::Internal),
+            (CatalogError::RepositoryNotFound.into(), ErrorCode::Internal),
+            (DownloadError::AccessDenied.into(), ErrorCode::Internal),
+            (LibraryError::NotInLibrary.into(), ErrorCode::Internal),
+            (
+                ApplicationError::NotEnoughDiskSpace {
+                    needed_bytes: 2,
+                    available_bytes: 1,
+                },
+                ErrorCode::Internal,
+            ),
+            (ApplicationError::ChecksumMismatch, ErrorCode::Internal),
         ];
 
         for (error, code) in cases {

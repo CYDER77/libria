@@ -1,0 +1,227 @@
+use std::ops::ControlFlow;
+use std::path::PathBuf;
+
+use libria_domain::{DownloadProgress, RemoteFile, Sha256};
+
+use crate::ports::{DownloadError, DownloadOutcome, DownloadedFile, ModelDownloader};
+
+/// A downloader that pretends to fetch files, in steps of a set number of
+/// bytes, and keeps count of the bytes each file has on disk, so use cases
+/// can be tested without a network or a disk. It can be told how much
+/// space is free, that a file is already partly there, that the content
+/// served is damaged, or that the connection drops.
+///
+/// Files are written in `/downloads/<repository>/<file name>`.
+#[derive(Debug)]
+pub struct FakeModelDownloader {
+    available_space: u64,
+    step_bytes: u64,
+    on_disk: Vec<(RemoteFile, u64)>,
+    served_checksums: Vec<(RemoteFile, Sha256)>,
+    connection_drop: Option<(u64, DownloadError)>,
+    download_calls: Vec<DownloadCall>,
+}
+
+/// What the downloader was asked in one call to `download`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadCall {
+    /// The file to download.
+    pub file: RemoteFile,
+    /// The byte it started from: the size of the partial file it found.
+    pub from_byte: u64,
+}
+
+impl Default for FakeModelDownloader {
+    /// A downloader with all the space it needs, that fetches 1 MiB at a
+    /// time and finds nothing on disk.
+    fn default() -> Self {
+        Self {
+            available_space: u64::MAX,
+            step_bytes: 1024 * 1024,
+            on_disk: Vec::new(),
+            served_checksums: Vec::new(),
+            connection_drop: None,
+            download_calls: Vec::new(),
+        }
+    }
+}
+
+impl FakeModelDownloader {
+    /// The same downloader, with `bytes` free on its disk.
+    pub fn with_available_space(self, bytes: u64) -> Self {
+        Self {
+            available_space: bytes,
+            ..self
+        }
+    }
+
+    /// The same downloader, fetching `bytes` at a time and reporting the
+    /// progress after each step. A step of 0 bytes counts as 1.
+    pub fn in_steps_of(self, bytes: u64) -> Self {
+        Self {
+            step_bytes: bytes.max(1),
+            ..self
+        }
+    }
+
+    /// The same downloader, where an earlier download left the first
+    /// `bytes` of `file` on disk.
+    pub fn with_partial_file(mut self, file: &RemoteFile, bytes: u64) -> Self {
+        self.set_on_disk(file, bytes);
+        self
+    }
+
+    /// The same downloader, but the content it serves for `file` has this
+    /// SHA-256 rather than the catalogue's, as a damaged file would.
+    pub fn serving_content_with(mut self, file: &RemoteFile, sha256: Sha256) -> Self {
+        self.served_checksums.push((file.clone(), sha256));
+        self
+    }
+
+    /// The same downloader, but the connection of the next download drops
+    /// with `error` once its file has `at_byte` bytes on disk. Only once:
+    /// the downloads after it go through.
+    pub fn dropping_connection_at(self, at_byte: u64, error: DownloadError) -> Self {
+        Self {
+            connection_drop: Some((at_byte, error)),
+            ..self
+        }
+    }
+
+    /// How many bytes of `file` are on disk: 0 when none, its size once
+    /// complete.
+    pub fn bytes_on_disk(&self, file: &RemoteFile) -> u64 {
+        self.on_disk
+            .iter()
+            .find(|(on_disk, _)| on_disk == file)
+            .map_or(0, |(_, bytes)| *bytes)
+    }
+
+    /// Every download it was asked for, oldest first.
+    pub fn download_calls(&self) -> &[DownloadCall] {
+        &self.download_calls
+    }
+
+    /// Where `file` is written.
+    pub fn path_of(file: &RemoteFile) -> PathBuf {
+        PathBuf::from("/downloads")
+            .join(file.repository.as_str())
+            .join(file.file.name())
+    }
+
+    fn set_on_disk(&mut self, file: &RemoteFile, bytes: u64) {
+        self.on_disk.retain(|(on_disk, _)| on_disk != file);
+        self.on_disk.push((file.clone(), bytes));
+    }
+
+    /// The SHA-256 of the content it serves for `file`.
+    fn served_checksum(&self, file: &RemoteFile) -> Sha256 {
+        self.served_checksums
+            .iter()
+            .find(|(served, _)| served == file)
+            .map_or_else(|| file.file.sha256().clone(), |(_, sha256)| sha256.clone())
+    }
+}
+
+impl ModelDownloader for FakeModelDownloader {
+    fn available_space(&self) -> Result<u64, DownloadError> {
+        Ok(self.available_space)
+    }
+
+    fn partial_size(&self, file: &RemoteFile) -> Result<u64, DownloadError> {
+        let bytes = self.bytes_on_disk(file);
+        // A complete file is not a partial one.
+        Ok(if bytes < file.file.size_bytes() {
+            bytes
+        } else {
+            0
+        })
+    }
+
+    fn download(
+        &mut self,
+        file: &RemoteFile,
+        on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
+    ) -> Result<DownloadOutcome, DownloadError> {
+        let total = file.file.size_bytes();
+        let mut written = self.partial_size(file)?;
+        self.download_calls.push(DownloadCall {
+            file: file.clone(),
+            from_byte: written,
+        });
+        let connection_drop = self.connection_drop.take();
+        let stop_at = connection_drop
+            .as_ref()
+            .map_or(total, |(at_byte, _)| (*at_byte).min(total));
+        while written < stop_at {
+            written += self.step_bytes.min(stop_at - written);
+            self.set_on_disk(file, written);
+            let progress = DownloadProgress::new(written, total)
+                .map_err(|error| DownloadError::Storage(error.to_string()))?;
+            if on_progress(progress).is_break() {
+                return Ok(DownloadOutcome::Cancelled);
+            }
+        }
+        if let Some((_, error)) = connection_drop.filter(|_| written < total) {
+            return Err(error);
+        }
+        Ok(DownloadOutcome::Complete(DownloadedFile {
+            path: Self::path_of(file),
+            sha256: self.served_checksum(file),
+        }))
+    }
+
+    fn discard(&mut self, file: &RemoteFile) -> Result<(), DownloadError> {
+        self.on_disk.retain(|(on_disk, _)| on_disk != file);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use libria_domain::{ModelFile, RepositoryId};
+
+    use super::*;
+
+    fn remote_file() -> RemoteFile {
+        RemoteFile {
+            repository: RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct-GGUF").unwrap(),
+            file: ModelFile::new(
+                "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+                4_000,
+                Sha256::from_hex(&"ab".repeat(32)).unwrap(),
+            )
+            .unwrap(),
+        }
+    }
+
+    fn download(downloader: &mut FakeModelDownloader) -> Vec<u64> {
+        let mut reported = Vec::new();
+        downloader
+            .download(&remote_file(), &mut |progress| {
+                reported.push(progress.downloaded_bytes());
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        reported
+    }
+
+    #[test]
+    fn a_complete_file_is_not_a_partial_one() {
+        let mut downloader = FakeModelDownloader::default();
+
+        download(&mut downloader);
+
+        assert_eq!(downloader.bytes_on_disk(&remote_file()), 4_000);
+        assert_eq!(downloader.partial_size(&remote_file()), Ok(0));
+    }
+
+    #[test]
+    fn a_step_of_zero_bytes_counts_as_one() {
+        let mut downloader = FakeModelDownloader::default()
+            .with_partial_file(&remote_file(), 3_998)
+            .in_steps_of(0);
+
+        assert_eq!(download(&mut downloader), [3_999, 4_000]);
+    }
+}

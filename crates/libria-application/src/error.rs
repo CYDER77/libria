@@ -1,6 +1,6 @@
 use libria_domain::DomainError;
 
-use crate::ports::{InferenceError, RepositoryError};
+use crate::ports::{CatalogError, DownloadError, InferenceError, LibraryError, RepositoryError};
 
 /// Why a use case failed: a domain rule was broken, a port failed, or the
 /// use case itself could not finish.
@@ -34,4 +34,28 @@ pub enum ApplicationError {
     /// Another model is still loading.
     #[error("a model is already loading")]
     ModelLoading,
+    /// The model catalogue failed, or has no repository with the requested
+    /// id.
+    #[error(transparent)]
+    Catalog(#[from] CatalogError),
+    /// A model file could not be downloaded.
+    #[error(transparent)]
+    Download(#[from] DownloadError),
+    /// The library of model files failed, or has no model with the
+    /// requested path.
+    #[error(transparent)]
+    Library(#[from] LibraryError),
+    /// The disk has too little free space for the rest of the file, so
+    /// the download was not started.
+    #[error("{needed_bytes} bytes are needed on disk but only {available_bytes} are free")]
+    NotEnoughDiskSpace {
+        /// The bytes still to download.
+        needed_bytes: u64,
+        /// The bytes free on the disk.
+        available_bytes: u64,
+    },
+    /// The downloaded file's SHA-256 is not the one the catalogue gave: the
+    /// file was damaged or changed on the way, so it was deleted.
+    #[error("the downloaded file's checksum does not match the catalogue's")]
+    ChecksumMismatch,
 }

@@ -88,6 +88,13 @@ The limitations of the current release are listed in the README's
 
 ## Desktop app
 
+- **Error codes for the model catalogue.** The catalogue's errors
+  (`Catalog`, `Download`, `Library`, `NotEnoughDiskSpace`,
+  `ChecksumMismatch`, and the domain's `InvalidRepositoryId`,
+  `EmptyFileName`, `InvalidChecksum`, `ProgressBeyondTotal`) map to
+  `internal` in `error_code.rs`, since no command runs those use cases
+  yet. Give them codes of their own, in `api.ts` and translated, along
+  with the commands that can meet them.
 - **A failed load can hide a model that is still loaded.** When the
   engine's pre-check refuses a file (`ModelNotFound`,
   `UnsupportedFormat`), the previous model stays loaded, yet the screen

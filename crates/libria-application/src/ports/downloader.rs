@@ -1,0 +1,88 @@
+use std::ops::ControlFlow;
+use std::path::PathBuf;
+
+use libria_domain::{DownloadProgress, RemoteFile, Sha256};
+
+/// The port through which the application downloads model files from the
+/// catalogue onto the user's disk, one file per call. Every call blocks
+/// until it is done.
+///
+/// A download that does not finish leaves a partial file behind, which
+/// the next download of the same file continues: models weigh gigabytes,
+/// and a dropped connection must not cost the whole file again.
+pub trait ModelDownloader {
+    /// How many bytes are free on the disk where downloads are written.
+    fn available_space(&self) -> Result<u64, DownloadError>;
+
+    /// How many bytes of `file` an earlier download left on disk without
+    /// finishing; 0 when there are none.
+    fn partial_size(&self, file: &RemoteFile) -> Result<u64, DownloadError>;
+
+    /// Downloads `file`, continuing after its partial bytes if any, and
+    /// hands the progress to `on_progress` as the bytes arrive (a resumed
+    /// download counts the bytes kept from before).
+    ///
+    /// Stops as soon as `on_progress` returns `Break`, and then returns
+    /// [`DownloadOutcome::Cancelled`]: being stopped is a normal end, not
+    /// an error. Whether stopped or failed, what was written stays on disk
+    /// as a partial file, for the next download to continue or for
+    /// [`Self::discard`] to delete.
+    ///
+    /// Once complete, gives the file's path and the SHA-256 of its content
+    /// as written on disk, partial bytes included. It does not compare it
+    /// with the one the catalogue gave: the caller does.
+    // `on_progress` is a trait object for the same reason as in
+    // `InferenceEngine::generate`: so the trait can be used as `dyn`.
+    fn download(
+        &mut self,
+        file: &RemoteFile,
+        on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
+    ) -> Result<DownloadOutcome, DownloadError>;
+
+    /// Deletes whatever was downloaded of `file`, partial or complete.
+    /// Nothing to delete is not an error.
+    fn discard(&mut self, file: &RemoteFile) -> Result<(), DownloadError>;
+}
+
+/// How a download that did not fail ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadOutcome {
+    /// Every byte is on disk.
+    Complete(DownloadedFile),
+    /// The caller stopped it; the bytes so far are kept as a partial file.
+    Cancelled,
+}
+
+/// A complete download: where the file is, and the SHA-256 of what was
+/// written.
+///
+/// The fields are public because it is plain data: no rule links them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadedFile {
+    /// Where the file was written.
+    pub path: PathBuf,
+    /// The SHA-256 of the file's content on disk.
+    pub sha256: Sha256,
+}
+
+/// Why a download could not go on. Adapters translate their library's
+/// errors into these variants.
+///
+/// The `#[error]` texts are for logs and developers only. User-visible
+/// text goes through the i18n layer, keyed on the variant.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DownloadError {
+    /// The catalogue refused the file: the repository is gated and the
+    /// user has not been granted access.
+    #[error("access to the file was refused")]
+    AccessDenied,
+    /// The connection failed or dropped. The text comes from the
+    /// underlying library and is meant for logs, never shown as is.
+    #[error("network failure: {0}")]
+    Network(String),
+    /// The file could not be written, read back or deleted on disk. The
+    /// text comes from the underlying library and is meant for logs, never
+    /// shown as is.
+    #[error("storage failure: {0}")]
+    Storage(String),
+}

@@ -16,20 +16,30 @@
 
 mod create_conversation;
 mod delete_conversation;
+mod download_model;
 #[cfg(test)]
 mod generation_scenarios;
+mod import_local_file;
 mod list_conversations;
+mod list_model_files;
 mod load_model;
 mod open_conversation;
+mod remove_local_model;
 mod rename_conversation;
 mod reply;
+mod search_models;
 mod submit_message;
 
 pub use create_conversation::create_conversation;
 pub use delete_conversation::delete_conversation;
+pub use download_model::{DownloadModelOutcome, download_model};
+pub use import_local_file::import_local_file;
 pub use list_conversations::list_conversations;
+pub use list_model_files::list_model_files;
 pub use load_model::load_model;
 pub use open_conversation::open_conversation;
+pub use remove_local_model::remove_local_model;
 pub use rename_conversation::rename_conversation;
 pub use reply::{ReplyJob, WrittenReply, finish_reply, start_next_reply, write_reply};
+pub use search_models::search_models;
 pub use submit_message::submit_message;

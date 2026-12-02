@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The model catalogue in the domain: `RepositoryId` ("owner/name", whose
+  owner is the author), `RemoteModel` (licence, downloads, gated),
+  `ModelFile` (name, size, SHA-256), `RemoteFile`, `LocalModel` (a file
+  on disk, downloaded from a `RemoteFile` or imported), and
+  `DownloadProgress`. `Quantization` reads the quantization from a file
+  name ("Q4_K_M", "IQ3_XXS", "Q8_0", "BF16"...), folders and split-file
+  part numbers included. New errors `InvalidRepositoryId`,
+  `EmptyFileName`, `InvalidChecksum` and `ProgressBeyondTotal`.
+- `estimate_memory_fit` tells whether a model file fits in an amount of
+  memory (fits, tight or too large), counting a fifth more than the file
+  for the context's cache and the computation; its documentation says
+  what this estimate does not know.
+- Ports `ModelCatalog` (search paged by an opaque cursor, list a
+  repository's files), `ModelDownloader` (one file, progress and
+  cancellation, resumed from its partial file, giving the SHA-256 of
+  what it wrote) and `ModelLibrary` (list, add, remove, import a file
+  where it is), with in-memory fakes.
+- Use cases `search_models`, `list_model_files`, `download_model`,
+  `remove_local_model` and `import_local_file`. A download is refused
+  when the disk cannot hold the bytes still missing, deleted when
+  cancelled or when its SHA-256 is not the catalogue's, kept when cut by
+  a failure so the next download continues it, and enters the library
+  only once complete. Removing a downloaded model deletes its file;
+  removing an imported one never does.
+- New application errors `Catalog`, `Download`, `Library`,
+  `NotEnoughDiskSpace` and `ChecksumMismatch`. The desktop app maps them
+  to `internal` until a command can meet them.
+
 ## [0.2.0] - 2026-12-02
 
 Several conversations with one model, kept on disk and listed in a

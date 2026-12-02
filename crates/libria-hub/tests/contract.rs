@@ -10,13 +10,16 @@
 mod support;
 
 use std::ops::ControlFlow;
+use std::path::PathBuf;
 
 use libria_application::contract::model_catalog::CatalogContent;
 use libria_application::contract::model_downloader::ServedFile;
 use libria_application::ports::{
     CatalogError, DownloadError, DownloadOutcome, ModelCatalog, ModelDownloader, Page, PageRequest,
 };
-use libria_domain::{DownloadProgress, ModelFile, RemoteFile, RemoteModel, RepositoryId};
+use libria_domain::{
+    DownloadProgress, ModelFile, RemoteFile, RemoteModel, RepositoryId, Timestamp,
+};
 use libria_hub::{HubCatalog, HubClient, HubDownloader};
 use support::FakeHub;
 use tempfile::TempDir;
@@ -85,6 +88,13 @@ impl ModelDownloader for ServedDownloader {
 
     fn discard(&mut self, file: &RemoteFile) -> Result<(), DownloadError> {
         self.downloader.discard(file)
+    }
+
+    fn discard_partials_written_before(
+        &mut self,
+        cutoff: Timestamp,
+    ) -> Result<Vec<PathBuf>, DownloadError> {
+        self.downloader.discard_partials_written_before(cutoff)
     }
 }
 

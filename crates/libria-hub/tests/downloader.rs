@@ -7,13 +7,13 @@
 
 mod support;
 
-use std::fs;
+use std::fs::{self, File};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use libria_application::ports::{DownloadError, DownloadOutcome, DownloadedFile, ModelDownloader};
-use libria_domain::{ModelFile, RemoteFile, RepositoryId, Sha256};
+use libria_domain::{ModelFile, RemoteFile, RepositoryId, Sha256, Timestamp};
 use libria_hub::{HubClient, HubDownloader, HubOptions};
 use support::FakeHub;
 use tempfile::TempDir;
@@ -311,4 +311,90 @@ fn a_file_name_that_would_leave_the_models_folder_is_refused_before_asking_the_h
     }
     assert_eq!(hub.requests(), []);
     assert!(!Path::new(&setup.folder.path().join("escape.gguf")).exists());
+}
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Writes a file of a few bytes at `path`, its folders made as needed, last
+/// written `age` ago.
+fn write_aged(path: &Path, age: Duration) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, b"some bytes").unwrap();
+    File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - age)
+        .unwrap();
+}
+
+/// The moment `age` ago.
+fn ago(age: Duration) -> Timestamp {
+    let since_epoch = (SystemTime::now() - age)
+        .duration_since(UNIX_EPOCH)
+        .unwrap();
+    Timestamp::from_unix_millis(i64::try_from(since_epoch.as_millis()).unwrap())
+}
+
+#[test]
+fn partial_files_last_written_before_the_cutoff_are_deleted_at_any_depth() {
+    let mut setup = Setup::new(&HubOptions::default());
+    let models = setup.models();
+    let old = models.join("owner/name/old.gguf.part");
+    let deep = models.join("owner/name/Q4_K_M/deep.gguf.part");
+    let recent = models.join("owner/name/recent.gguf.part");
+    write_aged(&old, 4 * DAY);
+    write_aged(&deep, 4 * DAY);
+    write_aged(&recent, DAY);
+
+    let mut discarded = setup
+        .downloader
+        .discard_partials_written_before(ago(3 * DAY))
+        .unwrap();
+
+    discarded.sort();
+    assert_eq!(discarded, [deep.clone(), old.clone()]);
+    assert!(!old.exists());
+    assert!(!deep.exists());
+    assert!(recent.exists());
+}
+
+#[test]
+fn complete_files_and_other_files_are_never_deleted_however_old() {
+    let mut setup = Setup::new(&HubOptions::default());
+    let models = setup.models();
+    let complete = models.join("owner/name/model.gguf");
+    let notes = models.join("owner/name/notes.txt");
+    let folder = models.join("owner/name/folder.part");
+    write_aged(&complete, 30 * DAY);
+    write_aged(&notes, 30 * DAY);
+    fs::create_dir_all(&folder).unwrap();
+
+    let discarded = setup
+        .downloader
+        .discard_partials_written_before(ago(Duration::ZERO));
+
+    assert_eq!(discarded, Ok(vec![]));
+    assert!(complete.exists());
+    assert!(notes.exists());
+    assert!(folder.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn links_are_not_followed_out_of_the_models_folder() {
+    let mut setup = Setup::new(&HubOptions::default());
+    let outside = setup.folder.path().join("outside");
+    let target = outside.join("theirs.gguf.part");
+    write_aged(&target, 30 * DAY);
+    fs::create_dir_all(setup.models()).unwrap();
+    std::os::unix::fs::symlink(&outside, setup.models().join("link")).unwrap();
+    std::os::unix::fs::symlink(&target, setup.models().join("link.gguf.part")).unwrap();
+
+    let discarded = setup
+        .downloader
+        .discard_partials_written_before(ago(Duration::ZERO));
+
+    assert_eq!(discarded, Ok(vec![]));
+    assert!(target.exists());
 }

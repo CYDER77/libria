@@ -15,6 +15,7 @@ import {
   type ErrorCode,
   type GenerationState,
   type GenerationStateChange,
+  type LocalModelView,
   type MessageView,
   type StartupProblem,
 } from '../api'
@@ -34,10 +35,6 @@ export type ModelState =
 export interface ChatMessage extends MessageView {
   /** Whether the model is still writing this reply. */
   streaming: boolean
-}
-
-function fileName(path: string): string {
-  return path.split(/[\\/]/).pop() ?? path
 }
 
 function shown(message: MessageView): ChatMessage {
@@ -239,13 +236,21 @@ export class ChatSession {
     }
   }
 
+  /** Adds the file at `path` to the library, then loads it from there. */
   async #load(path: string): Promise<void> {
-    const file = fileName(path)
     this.#error = null
-    this.#model = { status: 'loading', file }
+    let model: LocalModelView
     try {
-      await this.#backend.loadModel(path)
-      this.#model = { status: 'ready', file }
+      model = await this.#backend.importModel(path)
+    } catch (rejection) {
+      // Nothing was loaded: the model in use, if any, stays.
+      this.#error = errorCode(rejection)
+      return
+    }
+    this.#model = { status: 'loading', file: model.name }
+    try {
+      await this.#backend.loadModel(model.path)
+      this.#model = { status: 'ready', file: model.name }
     } catch (rejection) {
       // A failed load may have freed the previous model: claim none.
       this.#model = { status: 'none' }

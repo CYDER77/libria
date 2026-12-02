@@ -89,7 +89,7 @@ The limitations of the current release are listed in the README's
 ## Desktop app
 
 - **Error codes for the model catalogue.** The catalogue's errors
-  (`Catalog`, `Download`, `Library`, `NotEnoughDiskSpace`,
+  (`Catalog`, `Download`, `NotEnoughDiskSpace`,
   `ChecksumMismatch`, and the domain's `InvalidRepositoryId`,
   `EmptyFileName`, `InvalidChecksum`, `ProgressBeyondTotal`) map to
   `internal` in `error_code.rs`, since no command runs those use cases
@@ -112,19 +112,12 @@ The limitations of the current release are listed in the README's
 
 ## Code health
 
-- **Decide a model's format and name outside the shell.**
-  `model_at` in `src-tauri/src/worker.rs` assumes every file is GGUF and
-  names the model after its file, and `fileName` in
-  `src/lib/chat/session.svelte.ts` derives the name again from the
-  path. Move both into the application layer when Safetensors arrives,
-  and send the name to the screen.
 - **Log a panicked command.** `in_blocking_pool` in
   `src-tauri/src/commands.rs` turns a panic into `internal` without
   logging it; the default panic hook prints it, but not through the log.
 - **Small clean-ups.** The field's 220 px limit is written twice in
-  `Composer.svelte` (script and CSS); `?? path` in `fileName` can never
-  apply, since `split` always returns at least one piece; the comment
-  above the field's auto-grow effect only restates the code.
+  `Composer.svelte` (script and CSS); the comment above the field's
+  auto-grow effect only restates the code.
 - **Duplicate crates.** `cargo deny` warns about some twenty crates
   present in two versions, all in Tauri's dependency tree; revisit after
   the Tauri update. `hf-hub` (in `libria-hub`) adds seven more, mostly

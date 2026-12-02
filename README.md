@@ -79,7 +79,7 @@ Shift+Enter starts a new line, and Stop (or Escape) ends a reply early.
 
 Your conversations are saved as you go, in
 `~/.local/share/org.libria.desktop/libria.db` on Linux (the [desktop
-README](apps/desktop/README.md#where-conversations-are-kept) gives the
+README](apps/desktop/README.md#where-conversations-and-models-are-kept) gives the
 other systems, and how to copy the file). Closing the window while the
 model writes keeps the reply so far, marked as stopped before the end.
 
@@ -98,7 +98,9 @@ Version 0.2.0 is deliberately small. In particular:
   conversation is too long for this model". Start a new conversation to
   go on.
 - **The model is not reloaded at start.** The conversation open last is
-  shown again, but a model must be chosen before writing.
+  shown again, but a model must be chosen before writing. The model
+  files you choose are remembered in a library, but no screen shows it
+  yet: choose the file again.
 - **A crash loses the reply being written.** If LibrIA is killed or
   crashes while the model writes, your message is kept but not the
   reply, and nothing says so; the same happens when the window is closed
@@ -140,7 +142,8 @@ The code follows a hexagonal (ports and adapters) architecture:
 - `crates/libria-application`: use cases (load a model; create, list,
   open, rename and delete a conversation; send a message and stream the
   reply; search the model catalogue, list a repository's files, download
-  a model file, import and remove a model on disk), the generation queue
+  a model file, import and remove a model on disk, reconcile the library
+  with the disk, delete abandoned downloads), the generation queue
   that lets several conversations share one model (one reply at a time,
   first asked first written), and ports (traits: inference engine,
   conversation repository, clock, id generator, reply listener, model
@@ -151,17 +154,18 @@ The code follows a hexagonal (ports and adapters) architecture:
 - `crates/libria-llama`: inference adapter that runs GGUF models with
   llama.cpp, on the CPU or, with the `cuda` or `vulkan` feature, on the
   GPU. See its [README](crates/libria-llama/README.md).
-- `crates/libria-store`: storage adapter that keeps conversations in a
-  SQLite file, with versioned schema migrations. See its
-  [README](crates/libria-store/README.md).
+- `crates/libria-store`: storage adapter that keeps conversations and
+  the library of model files in a SQLite file, with versioned schema
+  migrations. See its [README](crates/libria-store/README.md).
 - `crates/libria-hub`: model catalogue adapter that searches the Hugging
   Face hub for GGUF models and downloads their files into a models
-  folder, resuming an interrupted download and checking its SHA-256. Not
-  used by the desktop app yet. See its
+  folder, resuming an interrupted download and checking its SHA-256. The
+  desktop app only uses it at start-up so far, to delete downloads
+  abandoned for three days. See its
   [README](crates/libria-hub/README.md).
 - `apps/desktop`: the Tauri desktop app. One thread owns the conversations
-  (stored by `libria-store`) and the generation queue and always
-  answers; another owns the engine. Thin Tauri commands pass them
+  and the library of models (stored by `libria-store`) and the
+  generation queue and always answers; another owns the engine. Thin Tauri commands pass them
   requests, and a Svelte chat screen, with its list of conversations,
   drives them. See its [README](apps/desktop/README.md).
 

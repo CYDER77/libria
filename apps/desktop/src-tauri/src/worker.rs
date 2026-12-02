@@ -1,30 +1,31 @@
 //! The [`ChatWorker`]: the two threads behind the commands.
 //!
 //! The *coordinator* thread owns the conversations (repository, clock, id
-//! generator) and the [`GenerationQueue`], and answers every request at
-//! once. The *engine* thread owns the inference engine and only does the
-//! slow work: loading a model, writing a reply. While the engine reads a
-//! long conversation or loads a model, the coordinator keeps listing,
-//! opening, renaming and queueing. The two talk over channels, and each
+//! generator), the library of model files and the [`GenerationQueue`],
+//! and answers every request at once. The *engine* thread owns the
+//! inference engine and only does the slow work: loading a model, writing
+//! a reply. While the engine reads a long conversation or loads a model,
+//! the coordinator keeps listing, opening, renaming, importing and
+//! queueing. The two talk over channels, and each
 //! thread is the only one to touch what it owns, so nothing needs a lock.
 
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
 
 use libria_application::ApplicationError;
 use libria_application::ports::{
-    Clock, ConversationRepository, IdGenerator, InferenceEngine, InferenceError, ReplyListener,
-    RepositoryError,
+    Clock, ConversationRepository, IdGenerator, InferenceEngine, InferenceError, LibraryError,
+    ModelLibrary, ReplyListener, RepositoryError,
 };
 use libria_application::queue::{GenerationQueue, StateChange};
 use libria_application::use_cases::{self, ReplyJob, WrittenReply};
-use libria_domain::{ConversationId, GenerationParams, ModelDescriptor, ModelFormat};
+use libria_domain::{ConversationId, GenerationParams, LocalModel};
 
-use crate::{ConversationSummaryView, ConversationView, ErrorCode};
+use crate::{ConversationSummaryView, ConversationView, ErrorCode, LocalModelView};
 
 /// A handle to the threads that own the inference engine and the
 /// conversations, so that no slow work runs on the thread that draws the
@@ -62,8 +63,12 @@ pub enum Shutdown {
 /// sender on which to post its answer, or by the engine thread, which
 /// reports the end of its work.
 enum Request {
+    ImportModel {
+        path: PathBuf,
+        answer: Answer<LocalModelView>,
+    },
     LoadModel {
-        model: ModelDescriptor,
+        path: PathBuf,
         answer: Answer<()>,
     },
     CreateConversation {
@@ -112,7 +117,7 @@ enum Request {
 /// What the engine thread is asked to do.
 enum EngineJob {
     Load {
-        model: ModelDescriptor,
+        model: LocalModel,
         answer: Answer<()>,
     },
     Write(ReplyJob<Waiter>),
@@ -138,13 +143,15 @@ impl ReplyListener for Waiter {
 
 impl ChatWorker {
     /// Starts the coordinator thread, which takes the repository, clock
-    /// and id generator that keep the conversations, and the engine
-    /// thread, which takes the engine. `on_state` hears every change of a
-    /// conversation's generation state, on the coordinator thread. Fails
-    /// only when the operating system cannot start a thread.
+    /// and id generator that keep the conversations, and the library of
+    /// model files, and the engine thread, which takes the engine.
+    /// `on_state` hears every change of a conversation's generation state,
+    /// on the coordinator thread. Fails only when the operating system
+    /// cannot start a thread.
     pub fn spawn(
         engine: impl InferenceEngine + Send + 'static,
         repository: impl ConversationRepository + Send + 'static,
+        library: impl ModelLibrary + Send + 'static,
         clock: impl Clock + Send + 'static,
         ids: impl IdGenerator + Send + 'static,
         on_state: impl FnMut(StateChange) + Send + 'static,
@@ -157,6 +164,7 @@ impl ChatWorker {
             .spawn(move || run_engine(Box::new(engine), engine_inbox, reports))?;
         let coordinator = Coordinator {
             repository: Box::new(repository),
+            library: Box::new(library),
             clock: Box::new(clock),
             ids: Box::new(ids),
             queue: GenerationQueue::new(),
@@ -170,12 +178,20 @@ impl ChatWorker {
         Ok(Self { requests })
     }
 
-    /// Loads the model file at `path` in place of the current model, and
-    /// returns once it is loaded. Refused with [`ErrorCode::ModelInUse`]
-    /// while a reply is queued or being written.
+    /// Adds the model file at `path`, on the user's disk, to the library
+    /// where it is, once checked to be a GGUF file, and returns its entry.
+    /// A file already in the library is given as it is.
+    pub fn import_model(&self, path: PathBuf) -> Result<LocalModelView, ErrorCode> {
+        self.ask(|answer| Request::ImportModel { path, answer })
+    }
+
+    /// Loads the model of the library whose file is at `path` in place of
+    /// the current model, and returns once it is loaded. Refused with
+    /// [`ErrorCode::ModelNotInLibrary`] when no model of the library has
+    /// this path, and with [`ErrorCode::ModelInUse`] while a reply is
+    /// queued or being written.
     pub fn load_model(&self, path: PathBuf) -> Result<(), ErrorCode> {
-        let model = model_at(path)?;
-        self.ask(|answer| Request::LoadModel { model, answer })
+        self.ask(|answer| Request::LoadModel { path, answer })
     }
 
     /// Starts a new, empty conversation and returns it.
@@ -272,6 +288,7 @@ impl ChatWorker {
 /// stays readable with all of them.
 struct Coordinator {
     repository: Box<dyn ConversationRepository + Send>,
+    library: Box<dyn ModelLibrary + Send>,
     clock: Box<dyn Clock + Send>,
     ids: Box<dyn IdGenerator + Send>,
     queue: GenerationQueue<Waiter>,
@@ -319,7 +336,10 @@ impl Coordinator {
         // Posting an answer fails only when the handle no longer waits for
         // it; there is then no one to tell, so the failure is ignored.
         match request {
-            Request::LoadModel { model, answer } => self.load_model(model, answer),
+            Request::ImportModel { path, answer } => {
+                let _ = answer.send(self.import_model(&path));
+            }
+            Request::LoadModel { path, answer } => self.load_model(&path, answer),
             Request::ModelLoaded { outcome, answer } => {
                 self.queue.end_model_load();
                 let _ = answer.send(outcome.map_err(error_code));
@@ -369,13 +389,30 @@ impl Coordinator {
         }
     }
 
-    fn load_model(&mut self, model: ModelDescriptor, answer: Answer<()>) {
-        match self.queue.begin_model_load() {
-            Ok(()) => self.to_engine(EngineJob::Load { model, answer }),
+    fn import_model(&mut self, path: &Path) -> Result<LocalModelView, ErrorCode> {
+        let model = use_cases::import_local_file(self.library.as_mut(), self.clock.as_ref(), path)
+            .map_err(error_code)?;
+        Ok(LocalModelView::from(&model))
+    }
+
+    /// Hands the model of the library at `path` to the engine, unless there
+    /// is none or the queue refuses a load now.
+    fn load_model(&mut self, path: &Path, answer: Answer<()>) {
+        match self.model_to_load(path) {
+            Ok(model) => self.to_engine(EngineJob::Load { model, answer }),
             Err(refused) => {
                 let _ = answer.send(Err(error_code(refused)));
             }
         }
+    }
+
+    /// The model of the library at `path`, once the queue has let a load
+    /// begin. The model is looked up first, so that a path not in the
+    /// library leaves the queue as it was.
+    fn model_to_load(&mut self, path: &Path) -> Result<LocalModel, ApplicationError> {
+        let model = use_cases::find_local_model(self.library.as_ref(), path)?;
+        self.queue.begin_model_load()?;
+        Ok(model)
     }
 
     /// Hands the next reply to the engine, when it is free and one waits.
@@ -472,36 +509,28 @@ fn error_code(error: ApplicationError) -> ErrorCode {
         ApplicationError::Repository(RepositoryError::StorageFailure(details)) => {
             tracing::error!("conversation storage failure: {details}");
         }
+        ApplicationError::Library(LibraryError::Storage(details)) => {
+            tracing::error!("model library failure: {details}");
+        }
         _ => {}
     }
     error.into()
 }
 
-/// Describes the model file at `path`, named after the file. Every file is
-/// described as GGUF, the only format so far: the engine checks the file
-/// and refuses any other format.
-fn model_at(path: PathBuf) -> Result<ModelDescriptor, ErrorCode> {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    ModelDescriptor::new(name, path, ModelFormat::Gguf).map_err(ErrorCode::from)
-}
-
 #[cfg(test)]
 mod tests {
     use std::ops::ControlFlow;
-    use std::path::Path;
     use std::sync::mpsc::{Receiver, RecvTimeoutError};
     use std::thread;
     use std::time::Duration;
 
     use libria_application::fakes::{
-        FakeClock, FakeConversationRepository, FakeEngine, FakeIdGenerator,
+        FakeClock, FakeConversationRepository, FakeEngine, FakeIdGenerator, FakeModelLibrary,
     };
+    use libria_application::ports::ModelLibrary;
     use libria_application::queue::GenerationState;
-    use libria_domain::{GenerationParams, Message};
-    use libria_store::SqliteConversationRepository;
+    use libria_domain::{GenerationParams, Message, ModelDescriptor, Timestamp};
+    use libria_store::{SqliteConversationRepository, SqliteModelLibrary};
     use tempfile::TempDir;
     use uuid::Uuid;
 
@@ -517,6 +546,28 @@ mod tests {
         PathBuf::from("/models/tiny.gguf")
     }
 
+    /// A GGUF file on the fake disk, not imported yet.
+    fn file_to_import() -> PathBuf {
+        PathBuf::from("/home/me/Downloads/llama.gguf")
+    }
+
+    /// A file on the fake disk that is no model.
+    fn not_a_model() -> PathBuf {
+        PathBuf::from("/home/me/Downloads/notes.txt")
+    }
+
+    /// A library holding the model at [`some_model_path`], with
+    /// [`file_to_import`] and [`not_a_model`] on its disk.
+    fn library() -> FakeModelLibrary {
+        let mut library = FakeModelLibrary::default()
+            .with_gguf_file(file_to_import(), 64)
+            .with_file(not_a_model(), b"Remember the milk.");
+        let model =
+            LocalModel::imported(some_model_path(), 64, Timestamp::from_unix_millis(0)).unwrap();
+        library.add(&model).unwrap();
+        library
+    }
+
     /// A worker driving `engine` and `repository`, with fake time and ids,
     /// and the end where the test reads the state changes it pushes.
     fn spawn_with(
@@ -527,6 +578,7 @@ mod tests {
         let worker = ChatWorker::spawn(
             engine,
             repository,
+            library(),
             FakeClock::default(),
             FakeIdGenerator::default(),
             move |change| {
@@ -1043,13 +1095,72 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_model_path_is_refused_as_invalid() {
+    fn a_model_that_is_not_in_the_library_is_refused_before_the_engine() {
         let worker = worker_replying(&["Hi"]);
 
         assert_eq!(
-            worker.load_model(PathBuf::new()),
-            Err(ErrorCode::InvalidModelPath)
+            worker.load_model(file_to_import()),
+            Err(ErrorCode::ModelNotInLibrary)
         );
+        // Not left loading: the model of the library still loads.
+        assert_eq!(worker.load_model(some_model_path()), Ok(()));
+    }
+
+    #[test]
+    fn an_imported_file_is_given_with_its_path_and_name_and_can_then_be_loaded() {
+        let worker = worker_replying(&["Hel", "lo"]);
+        let conversation = new_conversation(&worker);
+
+        let imported = worker.import_model(file_to_import()).unwrap();
+
+        assert_eq!(
+            imported,
+            LocalModelView {
+                path: "/home/me/Downloads/llama.gguf".to_owned(),
+                name: "llama.gguf".to_owned(),
+            }
+        );
+        assert_eq!(worker.load_model(file_to_import()), Ok(()));
+        assert_eq!(
+            worker.send_message(conversation, "Hi".to_owned(), ignore_chunks),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn importing_a_file_that_is_not_gguf_is_refused_as_unsupported() {
+        let worker = worker_replying(&["Hi"]);
+
+        assert_eq!(
+            worker.import_model(not_a_model()),
+            Err(ErrorCode::UnsupportedFormat)
+        );
+        assert_eq!(
+            worker.load_model(not_a_model()),
+            Err(ErrorCode::ModelNotInLibrary)
+        );
+    }
+
+    #[test]
+    fn importing_a_file_that_does_not_exist_is_not_found() {
+        let worker = worker_replying(&["Hi"]);
+
+        assert_eq!(
+            worker.import_model(PathBuf::from("/home/me/gone.gguf")),
+            Err(ErrorCode::ModelNotFound)
+        );
+    }
+
+    #[test]
+    fn the_worker_imports_while_a_reply_is_written() {
+        let worker = loaded_worker_replying(&["Hel", "lo", "!"]);
+        let conversation = new_conversation(&worker);
+
+        let imported = during_a_reply(&worker, conversation, |second| {
+            second.import_model(file_to_import())
+        });
+
+        assert!(matches!(imported, Ok(Ok(_))), "{imported:?}");
     }
 
     #[test]
@@ -1075,11 +1186,14 @@ mod tests {
     }
 
     #[test]
-    fn a_model_is_named_after_its_file() {
-        let model = model_at(some_model_path()).unwrap();
+    fn the_details_of_a_library_failure_are_logged_and_the_code_is_returned() {
+        let failure = LibraryError::Storage("database is locked".to_owned());
+        let mut code = None;
 
-        assert_eq!(model.display_name(), "tiny.gguf");
-        assert_eq!(model.path(), some_model_path());
+        let log = log_of(|| code = Some(error_code(failure.into())));
+
+        assert_eq!(code, Some(ErrorCode::LibraryFailure));
+        assert!(log.contains("database is locked"), "log: {log:?}");
     }
 
     #[test]
@@ -1091,6 +1205,7 @@ mod tests {
         let stopped = Err(ErrorCode::EngineStopped);
 
         assert_eq!(worker.load_model(some_model_path()), stopped);
+        assert_eq!(worker.import_model(file_to_import()).map(|_| ()), stopped);
         assert_eq!(worker.create_conversation().map(|_| ()), stopped);
         assert_eq!(worker.list_conversations().map(|_| ()), stopped);
         assert_eq!(worker.open_conversation(id).map(|_| ()), stopped);
@@ -1199,12 +1314,13 @@ mod tests {
         }
     }
 
-    /// A worker driving `engine` and keeping its conversations in the
-    /// SQLite file at `path`, as the app does.
+    /// A worker driving `engine` and keeping its conversations and its
+    /// library in the SQLite file at `path`, as the app does.
     fn worker_on_file(engine: impl InferenceEngine + Send + 'static, path: &Path) -> ChatWorker {
         ChatWorker::spawn(
             engine,
             SqliteConversationRepository::open(path).unwrap(),
+            SqliteModelLibrary::open(path).unwrap(),
             FakeClock::default(),
             FakeIdGenerator::default(),
             |_| {},

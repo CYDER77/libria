@@ -1,0 +1,194 @@
+//! What the SQLite model library does beyond the `ModelLibrary` contract:
+//! the list outlives the library, it shares its file with the
+//! conversations, and every failure underneath reaches the caller as a
+//! port error.
+
+// Clippy treats only `#[test]` functions as test code, not the helpers
+// below; but this whole file is tests, where failing loudly is the point.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use libria_application::ports::{ConversationRepository, LibraryError, ModelLibrary};
+use libria_domain::{
+    Conversation, ConversationId, LocalModel, ModelFile, RemoteFile, RepositoryId, Sha256,
+    Timestamp,
+};
+use libria_store::{SqliteConversationRepository, SqliteModelLibrary};
+use rusqlite::Connection;
+use tempfile::TempDir;
+use uuid::Uuid;
+
+fn at(millis: i64) -> Timestamp {
+    Timestamp::from_unix_millis(millis)
+}
+
+/// A temporary folder, removed at the end of the test, and the path of a
+/// database file in it.
+fn database_file() -> (TempDir, PathBuf) {
+    let folder = TempDir::new().unwrap();
+    let path = folder.path().join("libria.db");
+    (folder, path)
+}
+
+fn open(path: &Path) -> SqliteModelLibrary {
+    SqliteModelLibrary::open(path).unwrap()
+}
+
+/// A connection of the test's own to the library's file, to damage it as
+/// another program could.
+fn raw(path: &Path) -> Connection {
+    Connection::open(path).unwrap()
+}
+
+fn is_storage_failure<T>(result: Result<T, LibraryError>) -> bool {
+    matches!(result, Err(LibraryError::Storage(_)))
+}
+
+/// A model downloaded to `path`, with everything a model can carry.
+fn downloaded(path: impl Into<PathBuf>) -> LocalModel {
+    let source = RemoteFile {
+        repository: RepositoryId::new("unsloth/Qwen3-8B-GGUF").unwrap(),
+        file: ModelFile::new(
+            "Q8_0/Qwen3-8B-Q8_0.gguf",
+            8_709_519_872,
+            Sha256::from_hex(&"cd".repeat(32)).unwrap(),
+        )
+        .unwrap(),
+    };
+    LocalModel::downloaded(path, source, Some("apache-2.0".to_owned()), at(1_000)).unwrap()
+}
+
+/// Writes a small GGUF file at `path`, its folders made as needed.
+fn write_gguf(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, b"GGUF\x03\x00\x00\x00 and the rest").unwrap();
+}
+
+#[test]
+fn reopening_the_file_gives_back_the_same_library() {
+    let (folder, path) = database_file();
+    let model_file = folder.path().join("Downloads/llama.gguf");
+    write_gguf(&model_file);
+    let mut library = open(&path);
+    library.add(&downloaded("/models/qwen.gguf")).unwrap();
+    library.import(&model_file, at(2_000)).unwrap();
+    library.reconcile().unwrap();
+    let listed = library.list().unwrap();
+    drop(library);
+
+    let reopened = open(&path);
+
+    assert_eq!(reopened.list(), Ok(listed.clone()));
+    assert!(listed[0].is_missing());
+    assert!(!listed[1].is_missing());
+}
+
+#[test]
+fn the_library_and_the_conversations_share_one_database_file() {
+    let (_folder, path) = database_file();
+    let mut conversations = SqliteConversationRepository::open(&path).unwrap();
+    let mut library = open(&path);
+    let conversation = Conversation::new(ConversationId::from_uuid(Uuid::from_u128(1)), at(0));
+
+    conversations.save(&conversation).unwrap();
+    library.add(&downloaded("/models/qwen.gguf")).unwrap();
+
+    assert_eq!(conversations.load(conversation.id()), Ok(conversation));
+    assert_eq!(library.list(), Ok(vec![downloaded("/models/qwen.gguf")]));
+}
+
+#[test]
+fn importing_a_folder_is_not_found() {
+    let (folder, path) = database_file();
+    let mut library = open(&path);
+
+    assert_eq!(
+        library.import(folder.path(), at(0)),
+        Err(LibraryError::FileNotFound)
+    );
+    assert_eq!(library.list(), Ok(vec![]));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_downloaded_model_whose_file_cannot_be_deleted_stays_in_the_library() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (folder, path) = database_file();
+    let models = folder.path().join("models");
+    let model_file = models.join("qwen.gguf");
+    write_gguf(&model_file);
+    let mut library = open(&path);
+    library.add(&downloaded(&model_file)).unwrap();
+    // A file cannot be deleted from a folder that cannot be written to.
+    fs::set_permissions(&models, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let removed = library.remove(&model_file);
+
+    fs::set_permissions(&models, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(is_storage_failure(removed));
+    assert_eq!(library.list(), Ok(vec![downloaded(&model_file)]));
+    assert!(model_file.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_path_that_is_not_utf8_is_a_storage_failure() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let (_folder, path) = database_file();
+    let mut library = open(&path);
+    let not_utf8 = Path::new(OsStr::from_bytes(b"/models/\xff.gguf"));
+
+    assert!(is_storage_failure(library.add(&downloaded(not_utf8))));
+    assert_eq!(library.list(), Ok(vec![]));
+}
+
+#[test]
+fn a_stored_model_that_breaks_a_domain_rule_is_a_storage_failure() {
+    let (_folder, path) = database_file();
+    let mut library = open(&path);
+    library.add(&downloaded("/models/qwen.gguf")).unwrap();
+
+    raw(&path)
+        .execute("UPDATE models SET sha256 = 'not a checksum'", [])
+        .unwrap();
+
+    assert!(is_storage_failure(library.list()));
+}
+
+#[test]
+fn a_file_that_is_not_a_database_is_a_storage_failure() {
+    let (_folder, path) = database_file();
+    fs::write(
+        &path,
+        "This is not a database, but it is long enough to look like a file header.",
+    )
+    .unwrap();
+
+    assert!(is_storage_failure(SqliteModelLibrary::open(&path)));
+}
+
+#[test]
+fn a_database_failure_in_any_call_is_a_storage_failure() {
+    let (folder, path) = database_file();
+    let model_file = folder.path().join("llama.gguf");
+    write_gguf(&model_file);
+    let mut library = open(&path);
+    library.add(&downloaded("/models/qwen.gguf")).unwrap();
+
+    raw(&path).execute_batch("DROP TABLE models;").unwrap();
+
+    assert!(is_storage_failure(library.list()));
+    assert!(is_storage_failure(
+        library.add(&downloaded("/models/other.gguf"))
+    ));
+    assert!(is_storage_failure(
+        library.remove(Path::new("/models/qwen.gguf"))
+    ));
+    assert!(is_storage_failure(library.import(&model_file, at(0))));
+    assert!(is_storage_failure(library.reconcile()));
+}

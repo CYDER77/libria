@@ -5,7 +5,7 @@
 
 use libria_application::ports::ConversationSummary;
 use libria_application::queue::{GenerationState, StateChange};
-use libria_domain::{Conversation, ConversationId, Message, Role};
+use libria_domain::{Conversation, ConversationId, LocalModel, Message, Role};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -41,6 +41,16 @@ pub struct ConversationSummaryView {
     pub updated_at: i64,
     /// Whether a reply is queued or being written for it.
     pub state: GenerationStateView,
+}
+
+/// A model of the library as the frontend receives it: the path that names
+/// it in later commands, and the name it is shown by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LocalModelView {
+    /// Where its file is; it names the model in `load_model`.
+    pub path: String,
+    /// The name of its file.
+    pub name: String,
 }
 
 /// One message as the frontend receives it.
@@ -125,6 +135,17 @@ impl ConversationView {
     }
 }
 
+impl From<&LocalModel> for LocalModelView {
+    fn from(model: &LocalModel) -> Self {
+        Self {
+            // The paths the app meets come from the window, in UTF-8, so
+            // nothing is lost here.
+            path: model.path().to_string_lossy().into_owned(),
+            name: model.file_name(),
+        }
+    }
+}
+
 impl ConversationSummaryView {
     /// The view of `summary`, whose conversation stands in `state`.
     pub fn new(summary: &ConversationSummary, state: GenerationState) -> Self {
@@ -194,9 +215,29 @@ pub fn parse_id(text: &str) -> Result<ConversationId, ErrorCode> {
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::{Timestamp, Title};
+    use libria_domain::{LocalModel, Timestamp, Title};
 
     use super::*;
+
+    #[test]
+    fn a_model_of_the_library_crosses_with_its_path_and_the_name_of_its_file() {
+        let model = LocalModel::imported(
+            "/home/me/models/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+            64,
+            Timestamp::from_unix_millis(0),
+        )
+        .unwrap();
+
+        let json = serde_json::to_value(LocalModelView::from(&model)).unwrap();
+
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "path": "/home/me/models/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+                "name": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+            })
+        );
+    }
 
     fn some_id() -> ConversationId {
         ConversationId::from_uuid(Uuid::from_u128(0x67e5_5044_10b1_426f_9247_bb68_0e5f_e0c8))

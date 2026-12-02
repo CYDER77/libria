@@ -3,7 +3,7 @@ use std::ops::ControlFlow;
 use libria_domain::{DownloadProgress, LocalModel, RemoteFile};
 
 use crate::ApplicationError;
-use crate::ports::{DownloadOutcome, ModelDownloader, ModelLibrary};
+use crate::ports::{Clock, DownloadOutcome, ModelDownloader, ModelLibrary};
 
 /// How a download the user asked for ended, when it did not fail.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,8 +14,10 @@ pub enum DownloadModelOutcome {
     Cancelled,
 }
 
-/// Use case: the user downloads a model file from the catalogue, and
-/// `on_progress` hears how far it has gone; returning `Break` cancels it.
+/// Use case: the user downloads a model file from the catalogue, from a
+/// repository published under `licence` (as the catalogue's search gave
+/// it), and `on_progress` hears how far it has gone; returning `Break`
+/// cancels it.
 ///
 /// - It is refused with [`ApplicationError::NotEnoughDiskSpace`], before
 ///   anything is downloaded, when the disk cannot hold the bytes still
@@ -26,11 +28,14 @@ pub enum DownloadModelOutcome {
 /// - Complete, its SHA-256 is compared with the catalogue's: when they
 ///   differ the file is deleted ([`ApplicationError::ChecksumMismatch`]).
 ///
-/// The file enters the library only once complete and checked.
+/// The file enters the library only once complete and checked, with its
+/// licence, added at the time the download ended.
 pub fn download_model(
     downloader: &mut dyn ModelDownloader,
     library: &mut dyn ModelLibrary,
+    clock: &dyn Clock,
     file: &RemoteFile,
+    licence: Option<&str>,
     on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
 ) -> Result<DownloadModelOutcome, ApplicationError> {
     check_disk_space(downloader, file)?;
@@ -44,7 +49,12 @@ pub fn download_model(
                 downloader.discard(file)?;
                 return Err(ApplicationError::ChecksumMismatch);
             }
-            let model = LocalModel::downloaded(downloaded.path, file.clone())?;
+            let model = LocalModel::downloaded(
+                downloaded.path,
+                file.clone(),
+                licence.map(str::to_owned),
+                clock.now(),
+            )?;
             library.add(&model)?;
             Ok(DownloadModelOutcome::Added(model))
         }
@@ -71,11 +81,19 @@ fn check_disk_space(
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::{ModelFile, ModelOrigin, RepositoryId, Sha256};
+    use libria_domain::{ModelFile, ModelOrigin, RepositoryId, Sha256, Timestamp};
 
     use super::*;
-    use crate::fakes::{FakeModelDownloader, FakeModelLibrary};
+    use crate::fakes::{FakeClock, FakeModelDownloader, FakeModelLibrary};
     use crate::ports::DownloadError;
+
+    /// The licence of the repository the file comes from.
+    const LICENCE: Option<&str> = Some("apache-2.0");
+
+    /// When the downloads below end.
+    fn clock() -> FakeClock {
+        FakeClock::at(Timestamp::from_unix_millis(5_000))
+    }
 
     /// A 4,000-byte file, which the downloaders below fetch 1,000 bytes at
     /// a time.
@@ -102,10 +120,17 @@ mod tests {
         library: &mut FakeModelLibrary,
     ) -> (Result<DownloadModelOutcome, ApplicationError>, Vec<u64>) {
         let mut reported = Vec::new();
-        let result = download_model(downloader, library, &remote_file(), &mut |progress| {
-            reported.push(progress.downloaded_bytes());
-            ControlFlow::Continue(())
-        });
+        let result = download_model(
+            downloader,
+            library,
+            &clock(),
+            &remote_file(),
+            LICENCE,
+            &mut |progress| {
+                reported.push(progress.downloaded_bytes());
+                ControlFlow::Continue(())
+            },
+        );
         (result, reported)
     }
 
@@ -125,12 +150,22 @@ mod tests {
 
         let (result, _) = download(&mut downloader, &mut library);
 
-        let expected =
-            LocalModel::downloaded(FakeModelDownloader::path_of(&remote_file()), remote_file())
-                .unwrap();
+        let expected = LocalModel::downloaded(
+            FakeModelDownloader::path_of(&remote_file()),
+            remote_file(),
+            LICENCE.map(str::to_owned),
+            Timestamp::from_unix_millis(5_000),
+        )
+        .unwrap();
         assert_eq!(result, Ok(DownloadModelOutcome::Added(expected.clone())));
         assert_eq!(library.list(), Ok(vec![expected.clone()]));
-        assert_eq!(expected.origin(), &ModelOrigin::Downloaded(remote_file()));
+        assert_eq!(
+            expected.origin(),
+            &ModelOrigin::Downloaded {
+                file: remote_file(),
+                licence: Some("apache-2.0".to_owned()),
+            }
+        );
     }
 
     #[test]
@@ -197,14 +232,21 @@ mod tests {
         let mut library = FakeModelLibrary::default();
         let mut steps = 0;
 
-        let result = download_model(&mut downloader, &mut library, &remote_file(), &mut |_| {
-            steps += 1;
-            if steps == 2 {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        });
+        let result = download_model(
+            &mut downloader,
+            &mut library,
+            &clock(),
+            &remote_file(),
+            LICENCE,
+            &mut |_| {
+                steps += 1;
+                if steps == 2 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+        );
 
         assert_eq!(result, Ok(DownloadModelOutcome::Cancelled));
         assert!(library_paths(&library).is_empty());

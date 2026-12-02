@@ -24,6 +24,8 @@ export const ERROR_CODES = [
   'model_in_use',
   'conversation_not_found',
   'storage_failure',
+  'model_not_in_library',
+  'library_failure',
   'empty_title',
   'title_too_long',
   'engine_failure',
@@ -41,6 +43,14 @@ export type ErrorCode = (typeof ERROR_CODES)[number]
  * title field stop the user before a refusal.
  */
 export const TITLE_MAX_CHARS = 80
+
+/** A model file of the library. Mirrors `LocalModelView`. */
+export interface LocalModelView {
+  /** Where its file is; names the model in `loadModel`. */
+  path: string
+  /** The name of its file, to show. */
+  name: string
+}
 
 /** Who wrote a message. Mirrors `RoleView`. */
 export type Role = 'system' | 'user' | 'assistant'
@@ -122,7 +132,15 @@ export function startupProblem(): Promise<StartupProblem | null> {
   return invoke('startup_problem')
 }
 
-/** Loads the GGUF model at `path`; resolves once it is loaded. */
+/**
+ * Adds the GGUF file at `path` to the library where it is, without copying
+ * it; resolves with its entry.
+ */
+export function importModel(path: string): Promise<LocalModelView> {
+  return invoke('import_model', { path })
+}
+
+/** Loads the model of the library at `path`; resolves once it is loaded. */
 export function loadModel(path: string): Promise<void> {
   return invoke('load_model', { path })
 }
@@ -201,6 +219,7 @@ function chooseModelFile(): Promise<string | null> {
 export const tauriBackend: Backend = {
   startupProblem,
   chooseModelFile,
+  importModel,
   loadModel,
   createConversation,
   listConversations,

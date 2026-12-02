@@ -16,6 +16,9 @@ path = "src/main.rs"
 [dependencies]
 libria-application.workspace = true
 libria-domain.workspace = true
+# At start-up, deletes the downloads abandoned in the models folder. It
+# will download models too, once the app has a catalogue screen.
+libria-hub.workspace = true
 libria-llama.workspace = true
 libria-store.workspace = true
 # Derives the serialization of what the commands send to the frontend.

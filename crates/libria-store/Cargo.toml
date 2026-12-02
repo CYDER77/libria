@@ -1,6 +1,6 @@
 [package]
 name = "libria-store"
-description = "LibrIA conversation storage on SQLite: the ConversationRepository adapter."
+description = "LibrIA storage on SQLite: the ConversationRepository and ModelLibrary adapters."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,8 +11,10 @@ libria-application.workspace = true
 libria-domain.workspace = true
 # SQLite from Rust, with blocking calls like the port's. `bundled` compiles
 # SQLite into the app, so no system library is needed on Windows or macOS
-# and every user gets the same SQLite version.
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+# and every user gets the same SQLite version. `fallible_uint` stores and
+# reads a `u64` (a file size) as SQLite's signed integer, failing rather
+# than wrapping around when it does not fit.
+rusqlite = { version = "0.43.0", features = ["bundled", "fallible_uint"] }
 thiserror.workspace = true
 # Conversation ids are stored as their UUID text and read back from it.
 uuid.workspace = true

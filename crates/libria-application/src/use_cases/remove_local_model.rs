@@ -17,11 +17,10 @@ pub fn remove_local_model(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
-    use libria_domain::{LocalModel, ModelFile, RemoteFile, RepositoryId, Sha256};
+    use libria_domain::{LocalModel, ModelFile, RemoteFile, RepositoryId, Sha256, Timestamp};
 
     use super::*;
+    use crate::contract::model_library::LibraryDisk;
     use crate::fakes::FakeModelLibrary;
     use crate::ports::LibraryError;
 
@@ -35,15 +34,29 @@ mod tests {
             )
             .unwrap(),
         };
-        LocalModel::downloaded("/downloads/qwen.gguf", source).unwrap()
+        LocalModel::downloaded(
+            "/downloads/qwen.gguf",
+            source,
+            Some("apache-2.0".to_owned()),
+            Timestamp::from_unix_millis(1_000),
+        )
+        .unwrap()
     }
 
     fn imported() -> LocalModel {
-        LocalModel::imported("/home/me/llama.gguf", 8_000).unwrap()
+        LocalModel::imported(
+            "/home/me/llama.gguf",
+            8_000,
+            Timestamp::from_unix_millis(2_000),
+        )
+        .unwrap()
     }
 
+    /// A library holding both models, with their files on its disk.
     fn library_with_both() -> FakeModelLibrary {
-        let mut library = FakeModelLibrary::default();
+        let mut library = FakeModelLibrary::default()
+            .with_gguf_file(downloaded().path(), 4_000)
+            .with_gguf_file(imported().path(), 8_000);
         library.add(&downloaded()).unwrap();
         library.add(&imported()).unwrap();
         library
@@ -64,10 +77,7 @@ mod tests {
 
         remove_local_model(&mut library, downloaded().path()).unwrap();
 
-        assert_eq!(
-            library.deleted_files(),
-            [PathBuf::from("/downloads/qwen.gguf")]
-        );
+        assert!(!library.file_exists(downloaded().path()));
     }
 
     #[test]
@@ -77,7 +87,7 @@ mod tests {
         remove_local_model(&mut library, imported().path()).unwrap();
 
         assert_eq!(library.list(), Ok(vec![downloaded()]));
-        assert_eq!(library.deleted_files(), [] as [PathBuf; 0]);
+        assert!(library.file_exists(imported().path()));
     }
 
     #[test]

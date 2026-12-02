@@ -1,7 +1,7 @@
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 
-use libria_domain::{DownloadProgress, RemoteFile, Sha256};
+use libria_domain::{DownloadProgress, RemoteFile, Sha256, Timestamp};
 
 use crate::ports::{DownloadError, DownloadOutcome, DownloadedFile, ModelDownloader};
 
@@ -11,15 +11,25 @@ use crate::ports::{DownloadError, DownloadOutcome, DownloadedFile, ModelDownload
 /// space is free, that a file is already partly there, that the content
 /// served is damaged, or that the connection drops.
 ///
-/// Files are written in `/downloads/<repository>/<file name>`.
+/// Files are written in `/downloads/<repository>/<file name>`, with a
+/// `.part` extension while partial. It has no clock: what it writes is
+/// dated at the Unix epoch.
 #[derive(Debug)]
 pub struct FakeModelDownloader {
     available_space: u64,
     step_bytes: u64,
-    on_disk: Vec<(RemoteFile, u64)>,
+    on_disk: Vec<OnDisk>,
     served_checksums: Vec<(RemoteFile, Sha256)>,
     connection_drop: Option<(u64, DownloadError)>,
     download_calls: Vec<DownloadCall>,
+}
+
+/// What the fake's disk holds of one file.
+#[derive(Debug)]
+struct OnDisk {
+    file: RemoteFile,
+    bytes: u64,
+    written_at: Timestamp,
 }
 
 /// What the downloader was asked in one call to `download`.
@@ -66,8 +76,19 @@ impl FakeModelDownloader {
 
     /// The same downloader, where an earlier download left the first
     /// `bytes` of `file` on disk.
-    pub fn with_partial_file(mut self, file: &RemoteFile, bytes: u64) -> Self {
-        self.set_on_disk(file, bytes);
+    pub fn with_partial_file(self, file: &RemoteFile, bytes: u64) -> Self {
+        self.with_partial_file_written_at(file, bytes, Timestamp::from_unix_millis(0))
+    }
+
+    /// The same downloader, where an earlier download left the first
+    /// `bytes` of `file` on disk, last written at `written_at`.
+    pub fn with_partial_file_written_at(
+        mut self,
+        file: &RemoteFile,
+        bytes: u64,
+        written_at: Timestamp,
+    ) -> Self {
+        self.set_on_disk(file, bytes, written_at);
         self
     }
 
@@ -93,8 +114,8 @@ impl FakeModelDownloader {
     pub fn bytes_on_disk(&self, file: &RemoteFile) -> u64 {
         self.on_disk
             .iter()
-            .find(|(on_disk, _)| on_disk == file)
-            .map_or(0, |(_, bytes)| *bytes)
+            .find(|on_disk| on_disk.file == *file)
+            .map_or(0, |on_disk| on_disk.bytes)
     }
 
     /// Every download it was asked for, oldest first.
@@ -109,9 +130,20 @@ impl FakeModelDownloader {
             .join(file.file.name())
     }
 
-    fn set_on_disk(&mut self, file: &RemoteFile, bytes: u64) {
-        self.on_disk.retain(|(on_disk, _)| on_disk != file);
-        self.on_disk.push((file.clone(), bytes));
+    /// Where `file` is kept while partial.
+    fn partial_path_of(file: &RemoteFile) -> PathBuf {
+        let mut path = Self::path_of(file).into_os_string();
+        path.push(".part");
+        PathBuf::from(path)
+    }
+
+    fn set_on_disk(&mut self, file: &RemoteFile, bytes: u64, written_at: Timestamp) {
+        self.on_disk.retain(|on_disk| on_disk.file != *file);
+        self.on_disk.push(OnDisk {
+            file: file.clone(),
+            bytes,
+            written_at,
+        });
     }
 
     /// The SHA-256 of the content it serves for `file`.
@@ -155,7 +187,7 @@ impl ModelDownloader for FakeModelDownloader {
             .map_or(total, |(at_byte, _)| (*at_byte).min(total));
         while written < stop_at {
             written += self.step_bytes.min(stop_at - written);
-            self.set_on_disk(file, written);
+            self.set_on_disk(file, written, Timestamp::from_unix_millis(0));
             let progress = DownloadProgress::new(written, total)
                 .map_err(|error| DownloadError::Storage(error.to_string()))?;
             if on_progress(progress).is_break() {
@@ -172,8 +204,25 @@ impl ModelDownloader for FakeModelDownloader {
     }
 
     fn discard(&mut self, file: &RemoteFile) -> Result<(), DownloadError> {
-        self.on_disk.retain(|(on_disk, _)| on_disk != file);
+        self.on_disk.retain(|on_disk| on_disk.file != *file);
         Ok(())
+    }
+
+    fn discard_partials_written_before(
+        &mut self,
+        cutoff: Timestamp,
+    ) -> Result<Vec<PathBuf>, DownloadError> {
+        let abandoned = |on_disk: &OnDisk| {
+            on_disk.bytes < on_disk.file.file.size_bytes() && on_disk.written_at < cutoff
+        };
+        let discarded = self
+            .on_disk
+            .iter()
+            .filter(|on_disk| abandoned(on_disk))
+            .map(|on_disk| Self::partial_path_of(&on_disk.file))
+            .collect();
+        self.on_disk.retain(|on_disk| !abandoned(on_disk));
+        Ok(discarded)
     }
 }
 

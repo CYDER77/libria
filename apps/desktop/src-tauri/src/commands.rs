@@ -16,7 +16,10 @@ use tauri::ipc::Channel;
 
 use crate::startup::StartupReport;
 use crate::views::parse_id;
-use crate::{ChatWorker, ConversationSummaryView, ConversationView, ErrorCode, StartupProblemView};
+use crate::{
+    ChatWorker, ConversationSummaryView, ConversationView, ErrorCode, LocalModelView,
+    StartupProblemView,
+};
 
 /// Resolves with why the app opened without its conversations, or `null`
 /// when it has them. The page asks first, and shows the problem in place
@@ -27,8 +30,19 @@ pub fn startup_problem(report: State<'_, StartupReport>) -> Option<StartupProble
     report.0.clone()
 }
 
-/// Loads the GGUF model file at `path` in place of the current model.
-/// Resolves once the model is loaded.
+/// Adds the GGUF model file at `path`, chosen by the user, to the library
+/// where it is, and resolves with its entry.
+#[tauri::command]
+pub async fn import_model(
+    path: PathBuf,
+    worker: State<'_, ChatWorker>,
+) -> Result<LocalModelView, ErrorCode> {
+    let worker = worker.inner().clone();
+    in_blocking_pool(move || worker.import_model(path)).await
+}
+
+/// Loads the model of the library whose file is at `path` in place of the
+/// current model. Resolves once the model is loaded.
 #[tauri::command]
 pub async fn load_model(path: PathBuf, worker: State<'_, ChatWorker>) -> Result<(), ErrorCode> {
     let worker = worker.inner().clone();

@@ -6,6 +6,7 @@ import type {
   ConversationSummary,
   ConversationView,
   GenerationStateChange,
+  LocalModelView,
   StartupProblem,
 } from './api'
 
@@ -18,7 +19,12 @@ export interface Backend {
   startupProblem(): Promise<StartupProblem | null>
   /** Asks the user for a GGUF file; resolves with its path, or null if cancelled. */
   chooseModelFile(): Promise<string | null>
-  /** Loads the model at `path`; resolves once it is loaded. */
+  /**
+   * Adds the GGUF file at `path` to the library where it is, once checked;
+   * resolves with its entry.
+   */
+  importModel(path: string): Promise<LocalModelView>
+  /** Loads the model of the library at `path`; resolves once it is loaded. */
   loadModel(path: string): Promise<void>
   /** Starts a new, empty conversation. */
   createConversation(): Promise<ConversationView>

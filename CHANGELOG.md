@@ -53,6 +53,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CatalogError` gains `Offline`, `TimedOut` and `RateLimited`;
   `DownloadError` gains `NotFound`, `Offline`, `TimedOut` and
   `RateLimited`. `RepositoryNotFound` also covers a private repository.
+- The library of model files is kept on disk: `libria-store`'s
+  `SqliteModelLibrary`, in the same database file as the conversations
+  (migration 3, table `models`: path, size, time added, whether the file
+  was missing, and for a download its repository, file name, SHA-256 and
+  licence). An import reads the file's first bytes and refuses a file
+  that does not start like GGUF, whatever its extension; removing a
+  model deletes a downloaded file, never an imported one, and keeps the
+  model when its file cannot be deleted.
+- Reconciling the library with the disk (`ModelLibrary::reconcile`,
+  use case `reconcile_library`) marks a model whose file is gone as
+  missing, and keeps it, so that it comes back with its file.
+- Abandoned downloads: `ModelDownloader::discard_partials_written_before`
+  deletes the partial files no one wrote to since a cutoff;
+  `discard_abandoned_downloads` sets it three days back
+  (`ABANDONED_AFTER`). `libria-hub` looks for `.part` files at any depth
+  of its models folder, by their modification time, and follows no
+  link.
+- At start-up, before the window opens, the desktop app reconciles the
+  library (a model that lost its file is logged as a warning) and
+  deletes the downloads abandoned in its models folder (`models/` in the
+  data folder, `models-dev/` for development builds). A failure is only
+  logged.
+- Command `import_model`, and error codes `model_not_in_library` and
+  `library_failure`, translated.
+- The `ModelLibrary` contract suite (`contract::model_library`, which
+  reaches the library's disk through `LibraryDisk`), run against the
+  in-memory fake and the SQLite library; new rules in the
+  `ModelDownloader` suite for abandoned downloads.
+- Use case `find_local_model`. In the domain, `ModelFormat::from_signature`
+  tells a file's format by its first bytes, `Timestamp::earlier_by` goes
+  back in time, and a `LocalModel` knows when it was added, its licence
+  (downloaded models), whether its file is missing, its file name, and
+  the descriptor to load it with.
+
+### Changed
+
+- Choosing a model file in the app imports it into the library, where it
+  is, then loads it from there: `load_model` takes the path of a model
+  of the library (`model_not_in_library` otherwise), and the use case
+  `load_model` a `LocalModel`. The model's name now comes from the
+  library, no longer from the shell. A refused import leaves the model
+  in use loaded.
+- `ModelLibrary::import` takes the time the file is added and refuses a
+  file that is not GGUF (`LibraryError::UnsupportedFormat`);
+  `import_local_file` takes the clock, and `download_model` the clock
+  and the repository's licence. `ModelOrigin::Downloaded` holds the
+  catalogue's file and the licence. `ChatWorker::spawn` takes the model
+  library.
+- The desktop app depends on `libria-hub`. `libria-store` enables
+  rusqlite's `fallible_uint` feature, to store file sizes (`u64`).
 
 ## [0.2.0] - 2026-12-02
 

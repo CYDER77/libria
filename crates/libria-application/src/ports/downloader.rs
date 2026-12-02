@@ -2,7 +2,7 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use libria_domain::{DownloadProgress, RemoteFile, Sha256};
+use libria_domain::{DownloadProgress, RemoteFile, Sha256, Timestamp};
 
 /// The port through which the application downloads model files from the
 /// catalogue onto the user's disk, one file per call. Every call blocks
@@ -43,6 +43,15 @@ pub trait ModelDownloader {
     /// Deletes whatever was downloaded of `file`, partial or complete.
     /// Nothing to delete is not an error.
     fn discard(&mut self, file: &RemoteFile) -> Result<(), DownloadError>;
+
+    /// Deletes every partial file last written before `cutoff`, whatever
+    /// file it was for, and gives their paths: downloads abandoned long
+    /// enough that no one will continue them. Complete files are never
+    /// touched. Nothing to delete is not an error.
+    fn discard_partials_written_before(
+        &mut self,
+        cutoff: Timestamp,
+    ) -> Result<Vec<PathBuf>, DownloadError>;
 }
 
 /// How a download that did not fail ended.

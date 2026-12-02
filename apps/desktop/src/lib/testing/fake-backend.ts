@@ -11,6 +11,7 @@ import type {
   ErrorCode,
   GenerationState,
   GenerationStateChange,
+  LocalModelView,
   MessageView,
   StartupProblem,
 } from '../api'
@@ -66,6 +67,10 @@ export class FakeBackend implements Backend {
   startupProblemAnswer: StartupProblem | null = null
   /** What the file dialog returns; null plays a cancelled dialog. */
   dialogAnswer: string | null = '/home/user/models/qwen2.5-0.5b-instruct-q4_k_m.gguf'
+  /** Every path it was asked to import, oldest first. */
+  readonly imports: string[] = []
+  /** When set, every import is refused with this code. */
+  importFailure: ErrorCode | null = null
   /** Every path it was asked to load, oldest first. */
   readonly loads: string[] = []
   /** How many conversations it was asked to start. */
@@ -129,6 +134,16 @@ export class FakeBackend implements Backend {
 
   chooseModelFile(): Promise<string | null> {
     return Promise.resolve(this.dialogAnswer)
+  }
+
+  /** Imports at once: the entry is the file where it is, named after it. */
+  importModel(path: string): Promise<LocalModelView> {
+    this.imports.push(path)
+    if (this.importFailure !== null) {
+      return Promise.reject(this.importFailure)
+    }
+    const name = path.split('/').pop() ?? path
+    return Promise.resolve({ path, name })
   }
 
   loadModel(path: string): Promise<void> {

@@ -18,7 +18,7 @@
 use std::ops::ControlFlow;
 use std::path::Path;
 
-use libria_domain::{DownloadProgress, ModelFile, RemoteFile, RepositoryId, Sha256};
+use libria_domain::{DownloadProgress, ModelFile, RemoteFile, RepositoryId, Sha256, Timestamp};
 
 use crate::ports::{DownloadError, DownloadOutcome, DownloadedFile, ModelDownloader};
 
@@ -69,6 +69,10 @@ macro_rules! model_downloader_contract {
             discarding_a_file_never_downloaded_is_not_an_error,
             files_are_kept_apart,
             the_free_space_can_be_read,
+            partial_files_written_before_the_cutoff_are_discarded_and_named,
+            partial_files_written_after_the_cutoff_are_kept,
+            complete_files_are_never_discarded_as_partial_ones,
+            discarding_old_partial_files_when_there_are_none_is_not_an_error,
         );
     };
     (@rules $new_downloader:expr; $($rule:ident),+ $(,)?) => {
@@ -347,4 +351,78 @@ pub fn the_free_space_can_be_read<D: ModelDownloader>(
     let available = downloader.available_space().unwrap();
 
     assert!(available > 0);
+}
+
+/// A cutoff after any file a rule writes: every partial file was written
+/// before it.
+fn far_future() -> Timestamp {
+    Timestamp::from_unix_millis(i64::MAX)
+}
+
+/// A cutoff before any file a rule writes: every partial file was written
+/// after it.
+fn far_past() -> Timestamp {
+    Timestamp::from_unix_millis(i64::MIN)
+}
+
+/// Every partial file last written before the cutoff is deleted, whatever
+/// file it was for, and its path is given.
+pub fn partial_files_written_before_the_cutoff_are_discarded_and_named<D: ModelDownloader>(
+    new_downloader: &impl Fn(Vec<ServedFile>) -> D,
+) {
+    let first = first_file();
+    let second = second_file();
+    let mut downloader = new_downloader(vec![first.clone(), second.clone()]);
+    download_and_cancel(&mut downloader, &first.file);
+    download_and_cancel(&mut downloader, &second.file);
+
+    let discarded = downloader
+        .discard_partials_written_before(far_future())
+        .unwrap();
+
+    assert_eq!(discarded.len(), 2, "{discarded:?}");
+    assert_ne!(discarded[0], discarded[1]);
+    assert_eq!(downloader.partial_size(&first.file), Ok(0));
+    assert_eq!(downloader.partial_size(&second.file), Ok(0));
+}
+
+/// A partial file last written after the cutoff is kept, for the next
+/// download to continue.
+pub fn partial_files_written_after_the_cutoff_are_kept<D: ModelDownloader>(
+    new_downloader: &impl Fn(Vec<ServedFile>) -> D,
+) {
+    let file = first_file();
+    let mut downloader = new_downloader(vec![file.clone()]);
+    let kept = download_and_cancel(&mut downloader, &file.file);
+
+    let discarded = downloader.discard_partials_written_before(far_past());
+
+    assert_eq!(discarded, Ok(vec![]));
+    assert_eq!(downloader.partial_size(&file.file), Ok(kept));
+}
+
+/// A complete file, however old, is never taken for a partial one.
+pub fn complete_files_are_never_discarded_as_partial_ones<D: ModelDownloader>(
+    new_downloader: &impl Fn(Vec<ServedFile>) -> D,
+) {
+    let file = first_file();
+    let mut downloader = new_downloader(vec![file.clone()]);
+    complete(download_all(&mut downloader, &file.file).0);
+
+    let discarded = downloader.discard_partials_written_before(far_future());
+
+    assert_eq!(discarded, Ok(vec![]));
+}
+
+/// With nothing ever downloaded, there is nothing to discard, and that is
+/// not an error.
+pub fn discarding_old_partial_files_when_there_are_none_is_not_an_error<D: ModelDownloader>(
+    new_downloader: &impl Fn(Vec<ServedFile>) -> D,
+) {
+    let mut downloader = new_downloader(vec![first_file()]);
+
+    assert_eq!(
+        downloader.discard_partials_written_before(far_future()),
+        Ok(vec![])
+    );
 }

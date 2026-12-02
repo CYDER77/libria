@@ -95,6 +95,10 @@ export const fr: Messages = {
     conversation_not_found: 'Cette conversation n’existe plus.',
     storage_failure:
       'Les conversations n’ont pas pu être enregistrées ou lues. Les détails sont dans les journaux.',
+    model_not_in_library:
+      'Ce modèle n’est pas dans la bibliothèque. Choisissez à nouveau son fichier.',
+    library_failure:
+      'La bibliothèque de modèles n’a pas pu être enregistrée ou lue. Les détails sont dans les journaux.',
     empty_title: 'Donnez un titre à la conversation.',
     title_too_long: 'Ce titre est trop long.',
     engine_failure: 'Le moteur d’inférence a échoué. Les détails sont dans les journaux.',

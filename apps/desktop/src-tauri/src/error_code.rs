@@ -1,5 +1,5 @@
 use libria_application::ApplicationError;
-use libria_application::ports::{InferenceError, RepositoryError};
+use libria_application::ports::{InferenceError, LibraryError, RepositoryError};
 use libria_domain::DomainError;
 use serde::Serialize;
 
@@ -44,6 +44,12 @@ pub enum ErrorCode {
     /// The conversations could not be read or saved (disk full, damaged
     /// file); details go to the logs.
     StorageFailure,
+    /// No model of the library has the path the command named: the page
+    /// asked to load a file it had not imported.
+    ModelNotInLibrary,
+    /// The library of models could not be read or saved, or a model's file
+    /// could not be deleted; details go to the logs.
+    LibraryFailure,
     /// A conversation title was empty or only whitespace.
     EmptyTitle,
     /// A conversation title was longer than the limit.
@@ -68,12 +74,12 @@ impl From<ApplicationError> for ErrorCode {
             ApplicationError::EmptyReply => Self::EmptyReply,
             ApplicationError::ReplyPending | ApplicationError::ModelLoading => Self::Busy,
             ApplicationError::ModelInUse => Self::ModelInUse,
+            ApplicationError::Library(error) => error.into(),
             // No command runs the model catalogue's use cases yet, so these
             // cannot reach the window. They get codes of their own, and
             // translations, along with the commands that can meet them.
             ApplicationError::Catalog(_)
             | ApplicationError::Download(_)
-            | ApplicationError::Library(_)
             | ApplicationError::NotEnoughDiskSpace { .. }
             | ApplicationError::ChecksumMismatch => Self::Internal,
         }
@@ -120,6 +126,20 @@ impl From<RepositoryError> for ErrorCode {
             RepositoryError::NotFound => Self::ConversationNotFound,
             // The worker logs the details before they are dropped here.
             RepositoryError::StorageFailure(_) => Self::StorageFailure,
+        }
+    }
+}
+
+impl From<LibraryError> for ErrorCode {
+    fn from(error: LibraryError) -> Self {
+        match error {
+            LibraryError::NotInLibrary => Self::ModelNotInLibrary,
+            // The same codes as the engine's: the user meets the same
+            // problem, a file to import or to load that is gone or no GGUF.
+            LibraryError::FileNotFound => Self::ModelNotFound,
+            LibraryError::UnsupportedFormat => Self::UnsupportedFormat,
+            // The worker logs the details before they are dropped here.
+            LibraryError::Storage(_) => Self::LibraryFailure,
         }
     }
 }
@@ -218,7 +238,19 @@ mod tests {
             (DomainError::ProgressBeyondTotal.into(), ErrorCode::Internal),
             (CatalogError::RepositoryNotFound.into(), ErrorCode::Internal),
             (DownloadError::AccessDenied.into(), ErrorCode::Internal),
-            (LibraryError::NotInLibrary.into(), ErrorCode::Internal),
+            (
+                LibraryError::NotInLibrary.into(),
+                ErrorCode::ModelNotInLibrary,
+            ),
+            (LibraryError::FileNotFound.into(), ErrorCode::ModelNotFound),
+            (
+                LibraryError::UnsupportedFormat.into(),
+                ErrorCode::UnsupportedFormat,
+            ),
+            (
+                LibraryError::Storage("disk full".to_owned()).into(),
+                ErrorCode::LibraryFailure,
+            ),
             (
                 ApplicationError::NotEnoughDiskSpace {
                     needed_bytes: 2,
@@ -253,6 +285,8 @@ mod tests {
             (ErrorCode::ModelInUse, "model_in_use"),
             (ErrorCode::ConversationNotFound, "conversation_not_found"),
             (ErrorCode::StorageFailure, "storage_failure"),
+            (ErrorCode::ModelNotInLibrary, "model_not_in_library"),
+            (ErrorCode::LibraryFailure, "library_failure"),
             (ErrorCode::EmptyTitle, "empty_title"),
             (ErrorCode::TitleTooLong, "title_too_long"),
             (ErrorCode::EngineFailure, "engine_failure"),
@@ -266,7 +300,7 @@ mod tests {
     }
 
     /// Every code, in declaration order.
-    const EVERY_CODE: [ErrorCode; 18] = [
+    const EVERY_CODE: [ErrorCode; 20] = [
         ErrorCode::EmptyMessage,
         ErrorCode::InvalidModelPath,
         ErrorCode::ModelNotFound,
@@ -280,6 +314,8 @@ mod tests {
         ErrorCode::ModelInUse,
         ErrorCode::ConversationNotFound,
         ErrorCode::StorageFailure,
+        ErrorCode::ModelNotInLibrary,
+        ErrorCode::LibraryFailure,
         ErrorCode::EmptyTitle,
         ErrorCode::TitleTooLong,
         ErrorCode::EngineFailure,
@@ -305,6 +341,8 @@ mod tests {
             | ErrorCode::ModelInUse
             | ErrorCode::ConversationNotFound
             | ErrorCode::StorageFailure
+            | ErrorCode::ModelNotInLibrary
+            | ErrorCode::LibraryFailure
             | ErrorCode::EmptyTitle
             | ErrorCode::TitleTooLong
             | ErrorCode::EngineFailure

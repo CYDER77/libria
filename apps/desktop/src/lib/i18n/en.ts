@@ -100,6 +100,8 @@ export const en = {
     model_in_use: 'Stop or wait for the replies in progress before changing the model.',
     conversation_not_found: 'This conversation no longer exists.',
     storage_failure: 'The conversations could not be saved or read. See the logs for details.',
+    model_not_in_library: 'This model is not in the library. Choose its file again.',
+    library_failure: 'The model library could not be saved or read. See the logs for details.',
     empty_title: 'Give the conversation a title.',
     title_too_long: 'This title is too long.',
     engine_failure: 'The inference engine failed. See the logs for details.',

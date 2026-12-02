@@ -39,6 +39,17 @@ describe('choosing a model', () => {
     expect(session.error).toBeNull()
   })
 
+  it('imports the chosen file into the library, then loads it from there', async () => {
+    const loading = session.chooseModel()
+    await flush()
+
+    expect(backend.imports).toEqual([backend.dialogAnswer])
+    expect(backend.loads).toEqual([backend.dialogAnswer])
+
+    backend.finishLoading()
+    await loading
+  })
+
   it('shows the file name while loading, then the model as ready', async () => {
     const loading = session.chooseModel()
     await flush()
@@ -60,8 +71,21 @@ describe('choosing a model', () => {
 
     await session.chooseModel()
 
+    expect(backend.imports).toEqual([])
     expect(backend.loads).toEqual([])
     expect(session.model).toEqual({ status: 'none' })
+  })
+
+  it('reports a refused import, loads nothing and keeps the model in use', async () => {
+    await loadAModel()
+    backend.dialogAnswer = '/home/user/notes.txt'
+    backend.importFailure = 'unsupported_format'
+
+    await session.chooseModel()
+
+    expect(session.error).toBe('unsupported_format')
+    expect(backend.loads).toHaveLength(1)
+    expect(session.model).toEqual({ status: 'ready', file: 'qwen2.5-0.5b-instruct-q4_k_m.gguf' })
   })
 
   it('reports a failed load and leaves no model', async () => {

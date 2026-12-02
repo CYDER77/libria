@@ -1,12 +1,14 @@
-use std::fs::{self, File, OpenOptions};
+use std::ffi::OsStr;
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use futures::StreamExt;
 use hf_hub::repository::download::HFByteStream;
 use libria_application::ports::{DownloadError, DownloadOutcome, DownloadedFile, ModelDownloader};
-use libria_domain::{DownloadProgress, RemoteFile, Sha256};
+use libria_domain::{DownloadProgress, RemoteFile, Sha256, Timestamp};
 use sha2::Digest;
 
 use crate::client::HubClient;
@@ -157,6 +159,58 @@ impl ModelDownloader for HubDownloader {
         remove_if_present(&partial_path(&final_path)).map_err(storage)?;
         remove_if_present(&final_path).map_err(storage)
     }
+
+    fn discard_partials_written_before(
+        &mut self,
+        cutoff: Timestamp,
+    ) -> Result<Vec<PathBuf>, DownloadError> {
+        let mut discarded = Vec::new();
+        discard_old_partials_in(&self.models_dir, cutoff, &mut discarded).map_err(storage)?;
+        Ok(discarded)
+    }
+}
+
+/// Deletes the partial files under `folder`, at any depth, last written
+/// before `cutoff`, and adds their paths to `discarded`. A folder that
+/// does not exist yet holds none. Links are not followed, so nothing
+/// outside the models folder is ever deleted.
+fn discard_old_partials_in(
+    folder: &Path,
+    cutoff: Timestamp,
+    discarded: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    let entries = match fs::read_dir(folder) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        // The entry's own type: a link is neither a folder nor a file here.
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            discard_old_partials_in(&path, cutoff, discarded)?;
+        } else if kind.is_file()
+            && path.extension() == Some(OsStr::new("part"))
+            && written_at(&entry.metadata()?)? < cutoff
+        {
+            fs::remove_file(&path)?;
+            discarded.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// When a file was last written, as its file system recorded it.
+fn written_at(metadata: &Metadata) -> io::Result<Timestamp> {
+    let modified = metadata.modified()?;
+    let millis = match modified.duration_since(UNIX_EPOCH) {
+        Ok(after) => i64::try_from(after.as_millis()).unwrap_or(i64::MAX),
+        Err(before) => {
+            i64::try_from(before.duration().as_millis()).map_or(i64::MIN, |millis| -millis)
+        }
+    };
+    Ok(Timestamp::from_unix_millis(millis))
 }
 
 /// A file being downloaded: its bytes on disk so far, and the SHA-256 of

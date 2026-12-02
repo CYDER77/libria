@@ -16,7 +16,9 @@
 
 mod create_conversation;
 mod delete_conversation;
+mod discard_abandoned_downloads;
 mod download_model;
+mod find_local_model;
 #[cfg(test)]
 mod generation_scenarios;
 mod import_local_file;
@@ -24,6 +26,7 @@ mod list_conversations;
 mod list_model_files;
 mod load_model;
 mod open_conversation;
+mod reconcile_library;
 mod remove_local_model;
 mod rename_conversation;
 mod reply;
@@ -32,12 +35,15 @@ mod submit_message;
 
 pub use create_conversation::create_conversation;
 pub use delete_conversation::delete_conversation;
+pub use discard_abandoned_downloads::{ABANDONED_AFTER, discard_abandoned_downloads};
 pub use download_model::{DownloadModelOutcome, download_model};
+pub use find_local_model::find_local_model;
 pub use import_local_file::import_local_file;
 pub use list_conversations::list_conversations;
 pub use list_model_files::list_model_files;
 pub use load_model::load_model;
 pub use open_conversation::open_conversation;
+pub use reconcile_library::reconcile_library;
 pub use remove_local_model::remove_local_model;
 pub use rename_conversation::rename_conversation;
 pub use reply::{ReplyJob, WrittenReply, finish_reply, start_next_reply, write_reply};

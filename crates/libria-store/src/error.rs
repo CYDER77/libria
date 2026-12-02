@@ -1,9 +1,12 @@
-use libria_application::ports::RepositoryError;
+use std::io;
+use std::path::PathBuf;
+
+use libria_application::ports::{LibraryError, RepositoryError};
 use libria_domain::DomainError;
 
 /// What can go wrong inside the store. It never leaves the crate: the
-/// store reports it through the port as a [`RepositoryError`], so no
-/// rusqlite type reaches the application.
+/// store reports it through the ports as a [`RepositoryError`] or a
+/// [`LibraryError`], so no rusqlite type reaches the application.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StoreError {
     /// SQLite could not open the file, or failed or refused a statement.
@@ -18,9 +21,9 @@ pub(crate) enum StoreError {
         /// The latest version this app knows.
         latest: i64,
     },
-    /// A stored conversation breaks a domain rule: the file was damaged or
-    /// edited by another program.
-    #[error("a stored conversation breaks a rule: {0}")]
+    /// A stored conversation or model breaks a domain rule: the file was
+    /// damaged or edited by another program.
+    #[error("stored data breaks a rule: {0}")]
     BrokenRule(#[from] DomainError),
     /// A stored conversation id is not a UUID.
     #[error("a stored conversation id is not a UUID: {0}")]
@@ -28,11 +31,28 @@ pub(crate) enum StoreError {
     /// A stored message has a role this app does not know.
     #[error("a stored message has an unknown role: {0:?}")]
     UnknownRole(String),
+    /// A model's path is not valid UTF-8, and paths are stored as text.
+    #[error("the path {} is not valid UTF-8", .0.display())]
+    PathNotUtf8(PathBuf),
+    /// A model's file could not be deleted.
+    #[error("could not delete the model file {}: {source}", path.display())]
+    Delete {
+        /// The file the library tried to delete.
+        path: PathBuf,
+        /// What the operating system answered.
+        source: io::Error,
+    },
 }
 
 impl From<StoreError> for RepositoryError {
     fn from(error: StoreError) -> Self {
         Self::StorageFailure(error.to_string())
+    }
+}
+
+impl From<StoreError> for LibraryError {
+    fn from(error: StoreError) -> Self {
+        Self::Storage(error.to_string())
     }
 }
 
@@ -49,6 +69,16 @@ mod tests {
             RepositoryError::StorageFailure(
                 "a stored message has an unknown role: \"narrator\"".to_owned()
             )
+        );
+    }
+
+    #[test]
+    fn a_store_error_reaches_the_library_port_as_a_storage_failure_with_its_details() {
+        let error = StoreError::PathNotUtf8(PathBuf::from("/models/model.gguf"));
+
+        assert_eq!(
+            LibraryError::from(error),
+            LibraryError::Storage("the path /models/model.gguf is not valid UTF-8".to_owned())
         );
     }
 }

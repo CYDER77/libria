@@ -14,27 +14,34 @@ use libria_application::fakes::{FakeClock, FakeConversationRepository, FakeIdGen
 use libria_desktop::{ChatWorker, MessageView, RoleView};
 use libria_domain::ConversationId;
 use libria_llama::{LlamaEngine, LlamaSettings};
+use libria_store::SqliteModelLibrary;
+use tempfile::TempDir;
 use uuid::Uuid;
 
-/// A worker with the real engine and the model loaded, and a new
-/// conversation in it.
-fn loaded_worker() -> (ChatWorker, ConversationId) {
+/// A worker with the real engine and the model imported into a library of
+/// its own and loaded, as the app does it, and a new conversation in it.
+/// The library's folder is removed once dropped.
+fn loaded_worker() -> (ChatWorker, ConversationId, TempDir) {
     let path = std::env::var_os("LIBRIA_TEST_MODEL")
         .map(PathBuf::from)
         .expect("LIBRIA_TEST_MODEL must hold the path of a GGUF chat model");
+    let folder = TempDir::new().unwrap();
+    let library = SqliteModelLibrary::open(&folder.path().join("libria.db")).unwrap();
     let engine = LlamaEngine::new(LlamaSettings::default());
     let worker = ChatWorker::spawn(
         engine,
         FakeConversationRepository::default(),
+        library,
         FakeClock::default(),
         FakeIdGenerator::default(),
         |_| {},
     )
     .unwrap();
+    worker.import_model(path.clone()).unwrap();
     worker.load_model(path).unwrap();
     let created = worker.create_conversation().unwrap();
     let id = ConversationId::from_uuid(Uuid::parse_str(&created.id).unwrap());
-    (worker, id)
+    (worker, id, folder)
 }
 
 fn last_message(worker: &ChatWorker, id: ConversationId) -> MessageView {
@@ -49,7 +56,7 @@ fn last_message(worker: &ChatWorker, id: ConversationId) -> MessageView {
 #[test]
 #[ignore = "needs a real model: set LIBRIA_TEST_MODEL and run `just test-model`"]
 fn a_reply_from_a_real_model_is_streamed_and_kept() {
-    let (worker, id) = loaded_worker();
+    let (worker, id, _folder) = loaded_worker();
     let (sender, chunks) = mpsc::channel();
 
     worker
@@ -71,7 +78,7 @@ fn a_reply_from_a_real_model_is_streamed_and_kept() {
 #[test]
 #[ignore = "needs a real model: set LIBRIA_TEST_MODEL and run `just test-model`"]
 fn a_real_reply_stops_when_asked() {
-    let (worker, id) = loaded_worker();
+    let (worker, id, _folder) = loaded_worker();
     let stopper = worker.clone();
     let (sender, chunks) = mpsc::channel();
 

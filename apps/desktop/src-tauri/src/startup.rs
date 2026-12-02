@@ -4,10 +4,15 @@
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-use libria_application::ports::RepositoryError;
-use libria_store::SqliteConversationRepository;
+use libria_application::ports::{
+    Clock, LibraryError, ModelDownloader, ModelLibrary, RepositoryError,
+};
+use libria_application::use_cases;
+use libria_hub::{HubClient, HubDownloader, HubOptions};
+use libria_store::{SqliteConversationRepository, SqliteModelLibrary};
 
 use crate::StartupProblemView;
+use crate::system::SystemClock;
 
 /// Why the app could not start. [`crate::run`] writes it to the log.
 #[derive(Debug, thiserror::Error)]
@@ -32,6 +37,15 @@ pub enum StartupError {
         /// What the store answered.
         source: RepositoryError,
     },
+    /// The library of model files, kept in the same database file as the
+    /// conversations, could not be opened.
+    #[error("could not open the model library in {}: {source}", path.display())]
+    Library {
+        /// The database file.
+        path: PathBuf,
+        /// What the store answered.
+        source: LibraryError,
+    },
     /// The operating system could not start one of the worker's threads.
     #[error("could not start a worker thread: {0}")]
     Worker(io::Error),
@@ -52,9 +66,11 @@ impl StartupError {
             Self::DataFolder { path, .. } => Some(StartupProblemView::DataFolder {
                 path: path.display().to_string(),
             }),
-            Self::Database { path, .. } => Some(StartupProblemView::Database {
-                path: path.display().to_string(),
-            }),
+            Self::Database { path, .. } | Self::Library { path, .. } => {
+                Some(StartupProblemView::Database {
+                    path: path.display().to_string(),
+                })
+            }
             Self::Tauri(_) | Self::Worker(_) => None,
         }
     }
@@ -72,37 +88,122 @@ fn database_file(development: bool) -> &'static str {
     }
 }
 
-/// Opens the conversation database in `data_folder`, making the folder
-/// first when it does not exist yet, as on the app's first start. Debug
-/// builds open a database of their own (see [`database_file`]).
-pub(crate) fn open_conversations(
-    data_folder: &Path,
-) -> Result<SqliteConversationRepository, StartupError> {
+/// Where models are downloaded in `data_folder`. Development builds keep
+/// their own, as they keep their own database: a model the built app
+/// downloaded is in its library, and only there.
+pub(crate) fn models_folder(data_folder: &Path, development: bool) -> PathBuf {
+    data_folder.join(if development { "models-dev" } else { "models" })
+}
+
+/// What the app keeps in its database file: the conversations and the
+/// library of model files, each through a connection of its own.
+#[derive(Debug)]
+pub(crate) struct Storage {
+    /// The conversations.
+    pub(crate) conversations: SqliteConversationRepository,
+    /// The library of model files.
+    pub(crate) library: SqliteModelLibrary,
+}
+
+/// Opens the database in `data_folder`, making the folder first when it
+/// does not exist yet, as on the app's first start. Debug builds open a
+/// database of their own (see [`database_file`]).
+pub(crate) fn open_storage(data_folder: &Path) -> Result<Storage, StartupError> {
     fs::create_dir_all(data_folder).map_err(|source| StartupError::DataFolder {
         path: data_folder.to_owned(),
         source,
     })?;
     let path = data_folder.join(database_file(cfg!(debug_assertions)));
-    SqliteConversationRepository::open(&path)
-        .map_err(|source| StartupError::Database { path, source })
+    let conversations =
+        SqliteConversationRepository::open(&path).map_err(|source| StartupError::Database {
+            path: path.clone(),
+            source,
+        })?;
+    let library =
+        SqliteModelLibrary::open(&path).map_err(|source| StartupError::Library { path, source })?;
+    Ok(Storage {
+        conversations,
+        library,
+    })
+}
+
+/// Brings the library up to date with the disk before the window opens:
+/// marks the models whose file is gone, and deletes the downloads left
+/// unfinished in the models folder of `data_folder` for too long. The app
+/// works without either, so a failure is only logged.
+pub(crate) fn tidy_library(library: &mut dyn ModelLibrary, data_folder: &Path) {
+    check_library(library);
+    // The hub client sends nothing here: the downloader only looks at its
+    // own folder. It is dropped once done.
+    match HubClient::new(&HubOptions::default()) {
+        Ok(client) => {
+            let folder = models_folder(data_folder, cfg!(debug_assertions));
+            discard_abandoned_downloads(&mut HubDownloader::new(client, folder), &SystemClock);
+        }
+        Err(error) => tracing::warn!("could not look for abandoned downloads: {error}"),
+    }
+}
+
+/// Marks the models of `library` whose file is gone, and logs each one.
+fn check_library(library: &mut dyn ModelLibrary) {
+    match use_cases::reconcile_library(library) {
+        Ok(missing) => {
+            for model in missing {
+                tracing::warn!(path = %model.path().display(), "a model of the library has lost its file");
+            }
+        }
+        Err(error) => tracing::warn!("could not check the files of the model library: {error}"),
+    }
+}
+
+/// Deletes the partial downloads of `downloader` that no one has written
+/// to for [`use_cases::ABANDONED_AFTER`].
+fn discard_abandoned_downloads(downloader: &mut dyn ModelDownloader, clock: &dyn Clock) {
+    match use_cases::discard_abandoned_downloads(downloader, clock) {
+        Ok(discarded) => {
+            for path in discarded {
+                tracing::info!(path = %path.display(), "deleted an abandoned partial download");
+            }
+        }
+        Err(error) => tracing::warn!("could not delete the abandoned partial downloads: {error}"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
 
-    use libria_application::ports::ConversationRepository;
-    use libria_domain::{Conversation, ConversationId, Timestamp};
+    use libria_application::fakes::{FakeClock, FakeModelDownloader, FakeModelLibrary};
+    use libria_application::ports::{ConversationRepository, ModelLibrary};
+    use libria_domain::{
+        Conversation, ConversationId, LocalModel, ModelFile, RemoteFile, RepositoryId, Sha256,
+        Timestamp,
+    };
     use tempfile::TempDir;
     use uuid::Uuid;
 
     use super::*;
     use crate::StartupProblemView;
+    use crate::logging::capture::log_of;
 
     #[test]
     fn development_builds_keep_a_database_of_their_own() {
         assert_eq!(database_file(false), "libria.db");
         assert_eq!(database_file(true), "libria-dev.db");
+    }
+
+    #[test]
+    fn development_builds_download_models_to_a_folder_of_their_own() {
+        let data_folder = Path::new("/data/org.libria.desktop");
+
+        assert_eq!(
+            models_folder(data_folder, false),
+            Path::new("/data/org.libria.desktop/models")
+        );
+        assert_eq!(
+            models_folder(data_folder, true),
+            Path::new("/data/org.libria.desktop/models-dev")
+        );
     }
 
     #[test]
@@ -114,14 +215,83 @@ mod tests {
             Timestamp::from_unix_millis(0),
         );
 
-        let mut store = open_conversations(&data_folder).unwrap();
-        store.save(&conversation).unwrap();
+        let mut storage = open_storage(&data_folder).unwrap();
+        storage.conversations.save(&conversation).unwrap();
 
         // Tests are debug builds.
         assert!(data_folder.join("libria-dev.db").is_file());
-        drop(store);
-        let reopened = open_conversations(&data_folder).unwrap();
-        assert_eq!(reopened.load(conversation.id()), Ok(conversation));
+        drop(storage);
+        let reopened = open_storage(&data_folder).unwrap();
+        assert_eq!(
+            reopened.conversations.load(conversation.id()),
+            Ok(conversation)
+        );
+    }
+
+    #[test]
+    fn the_library_is_kept_in_the_same_database_as_the_conversations() {
+        let data_folder = TempDir::new().unwrap();
+        let model = LocalModel::imported("/home/me/llama.gguf", 64, Timestamp::from_unix_millis(0))
+            .unwrap();
+
+        let mut storage = open_storage(data_folder.path()).unwrap();
+        storage.library.add(&model).unwrap();
+        drop(storage);
+
+        let reopened = open_storage(data_folder.path()).unwrap();
+        assert_eq!(reopened.library.list(), Ok(vec![model]));
+        let files: Vec<_> = fs::read_dir(data_folder.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".db"))
+            .collect();
+        assert_eq!(files, ["libria-dev.db"]);
+    }
+
+    #[test]
+    fn a_model_whose_file_is_gone_is_marked_missing_and_logged() {
+        let mut library = FakeModelLibrary::default().with_gguf_file("/home/me/kept.gguf", 64);
+        library
+            .import(
+                Path::new("/home/me/kept.gguf"),
+                Timestamp::from_unix_millis(0),
+            )
+            .unwrap();
+        let gone = LocalModel::imported("/media/usb/gone.gguf", 64, Timestamp::from_unix_millis(0))
+            .unwrap();
+        library.add(&gone).unwrap();
+
+        let log = log_of(|| check_library(&mut library));
+
+        assert!(log.contains("/media/usb/gone.gguf"), "log: {log:?}");
+        assert!(!log.contains("kept.gguf"), "log: {log:?}");
+        let missing: Vec<bool> = library
+            .list()
+            .unwrap()
+            .iter()
+            .map(LocalModel::is_missing)
+            .collect();
+        assert_eq!(missing, [false, true]);
+    }
+
+    #[test]
+    fn a_download_abandoned_for_days_is_discarded() {
+        let file = RemoteFile {
+            repository: RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct-GGUF").unwrap(),
+            file: ModelFile::new(
+                "qwen.gguf",
+                4_000,
+                Sha256::from_hex(&"ab".repeat(32)).unwrap(),
+            )
+            .unwrap(),
+        };
+        // Written at the Unix epoch, and now is ten days later.
+        let mut downloader = FakeModelDownloader::default().with_partial_file(&file, 1_000);
+        let clock = FakeClock::at(Timestamp::from_unix_millis(10 * 24 * 60 * 60 * 1000));
+
+        discard_abandoned_downloads(&mut downloader, &clock);
+
+        assert_eq!(downloader.bytes_on_disk(&file), 0);
     }
 
     #[test]
@@ -132,9 +302,9 @@ mod tests {
         fs::create_dir(data_folder.path().join("localstorage")).unwrap();
         fs::write(data_folder.path().join("hsts-storage.sqlite"), "").unwrap();
 
-        let store = open_conversations(data_folder.path()).unwrap();
+        let storage = open_storage(data_folder.path()).unwrap();
 
-        assert_eq!(store.list_summaries(), Ok(vec![]));
+        assert_eq!(storage.conversations.list_summaries(), Ok(vec![]));
         assert!(data_folder.path().join("localstorage").is_dir());
     }
 
@@ -144,7 +314,7 @@ mod tests {
         let file = root.path().join("a file");
         fs::write(&file, "not a folder").unwrap();
 
-        let outcome = open_conversations(&file.join("data"));
+        let outcome = open_storage(&file.join("data"));
 
         assert!(
             matches!(outcome, Err(StartupError::DataFolder { .. })),
@@ -161,7 +331,7 @@ mod tests {
         )
         .unwrap();
 
-        let outcome = open_conversations(root.path());
+        let outcome = open_storage(root.path());
 
         assert!(
             matches!(outcome, Err(StartupError::Database { .. })),
@@ -181,6 +351,10 @@ mod tests {
             path: database.clone(),
             source: RepositoryError::StorageFailure("file is not a database".to_owned()),
         };
+        let no_library = StartupError::Library {
+            path: database.clone(),
+            source: LibraryError::Storage("database is locked".to_owned()),
+        };
 
         assert_eq!(
             no_folder.problem(),
@@ -190,6 +364,12 @@ mod tests {
         );
         assert_eq!(
             no_database.problem(),
+            Some(StartupProblemView::Database {
+                path: database.display().to_string()
+            })
+        );
+        assert_eq!(
+            no_library.problem(),
             Some(StartupProblemView::Database {
                 path: database.display().to_string()
             })

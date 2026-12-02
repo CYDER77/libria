@@ -12,6 +12,7 @@ use crate::error::StoreError;
 pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("migrations/001_conversations.sql"),
     include_str!("migrations/002_no_reply_in_progress.sql"),
+    include_str!("migrations/003_models.sql"),
 ];
 
 /// Applies the `migrations` the database at `connection` lacks, all in
@@ -80,8 +81,8 @@ mod tests {
 
         migrate(&mut connection, MIGRATIONS).unwrap();
 
-        assert_eq!(version(&connection), 2);
-        assert_eq!(tables(&connection), ["conversations", "messages"]);
+        assert_eq!(version(&connection), 3);
+        assert_eq!(tables(&connection), ["conversations", "messages", "models"]);
     }
 
     #[test]
@@ -96,7 +97,7 @@ mod tests {
             )
             .unwrap();
 
-        migrate(&mut connection, MIGRATIONS).unwrap();
+        migrate(&mut connection, &MIGRATIONS[..2]).unwrap();
 
         assert_eq!(version(&connection), 2);
         assert_eq!(
@@ -117,6 +118,40 @@ mod tests {
     }
 
     #[test]
+    fn migration_3_adds_the_models_table_and_keeps_the_conversations() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        migrate(&mut connection, &MIGRATIONS[..2]).unwrap();
+        connection
+            .execute(
+                "INSERT INTO conversations (id, created_at, updated_at) VALUES ('kept', 0, 0)",
+                [],
+            )
+            .unwrap();
+
+        migrate(&mut connection, MIGRATIONS).unwrap();
+
+        assert_eq!(version(&connection), 3);
+        assert_eq!(
+            columns(&connection, "models"),
+            [
+                "id",
+                "path",
+                "size_bytes",
+                "added_at",
+                "missing",
+                "source_repository",
+                "file_name",
+                "sha256",
+                "licence"
+            ]
+        );
+        let kept: String = connection
+            .query_row("SELECT id FROM conversations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kept, "kept");
+    }
+
+    #[test]
     fn migrating_twice_is_harmless() {
         let mut connection = Connection::open_in_memory().unwrap();
         migrate(&mut connection, MIGRATIONS).unwrap();
@@ -131,7 +166,7 @@ mod tests {
         let second_run = migrate(&mut connection, MIGRATIONS);
 
         assert!(second_run.is_ok(), "{second_run:?}");
-        assert_eq!(version(&connection), 2);
+        assert_eq!(version(&connection), 3);
         let count: i64 = connection
             .query_row("SELECT COUNT(*) FROM conversations", [], |row| row.get(0))
             .unwrap();

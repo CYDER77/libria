@@ -20,7 +20,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 use std::{env, thread};
 
-use libria_application::fakes::{FakeClock, FakeEngine, FakeIdGenerator};
+use libria_application::fakes::{FakeClock, FakeEngine, FakeIdGenerator, FakeModelLibrary};
 use libria_application::ports::{InferenceEngine, InferenceError};
 use libria_desktop::{ChatWorker, MessageView, RoleView};
 use libria_domain::{ConversationId, GenerationParams, Message, ModelDescriptor};
@@ -67,6 +67,7 @@ fn worker(engine: impl InferenceEngine + Send + 'static, database: &Path) -> Cha
     ChatWorker::spawn(
         engine,
         SqliteConversationRepository::open(database).unwrap(),
+        FakeModelLibrary::default(),
         FakeClock::default(),
         FakeIdGenerator::default(),
         |_| {},

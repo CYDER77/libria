@@ -47,12 +47,14 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
 
 - **Two threads** (`ChatWorker`, in `worker.rs`). The *coordinator*
   thread owns the conversations (a repository, a clock and an id
-  generator, through which the use cases create, load and save them) and
-  the generation queue of `libria-application`. The *engine* thread owns
-  the inference engine and only loads models and writes replies. The
-  repository is the SQLite store of `libria-store` (see [Where
-  conversations are kept](#where-conversations-are-kept)), the clock and
-  ids are real (`system.rs`). Commands post requests to the coordinator
+  generator, through which the use cases create, load and save them),
+  the library of model files and the generation queue of
+  `libria-application`. The *engine* thread owns the inference engine
+  and only loads models and writes replies. The repository and the
+  library are the SQLite store of `libria-store` (see [Where
+  conversations and models are
+  kept](#where-conversations-and-models-are-kept)), the clock and ids
+  are real (`system.rs`). Commands post requests to the coordinator
   over a channel and wait for its answer on Tauri's thread pool for
   blocking work, so the window never freezes.
 - **The coordinator always answers.** Listing, opening, renaming,
@@ -69,6 +71,11 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
   message stays, with no reply), or asks the one being written to stop:
   the engine checks between two chunks, and the text so far is kept as
   an interrupted reply. Neither touches the other conversations.
+- **Choosing a model.** The file the user picks is first imported into
+  the library (`import_model`): it stays where it is, once checked to
+  start like a GGUF file (`unsupported_format` otherwise). `load_model`
+  then loads it, named by its path; a path that is not in the library
+  is refused as `model_not_in_library`.
 - **Changing model.** `load_model` is refused as `model_in_use` while a
   reply is queued or being written, and as `busy` while another model
   loads. A message sent during a load waits for it.
@@ -96,9 +103,10 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
 - **The logic is tested without a window**: `worker.rs`, `error_code.rs`,
   `views.rs`, `logging.rs`, `startup.rs` and `system.rs` are
   plain Rust; the worker is tested with the application's fakes
-  (`FakeEngine`, `FakeConversationRepository`, `FakeClock`,
-  `FakeIdGenerator`), and the log with a damaged GGUF file read by the
-  real engine.
+  (`FakeEngine`, `FakeConversationRepository`, `FakeModelLibrary`,
+  `FakeClock`, `FakeIdGenerator`), the start-up's tidying with
+  `FakeModelLibrary` and `FakeModelDownloader`, and the log with a
+  damaged GGUF file read by the real engine.
   `tests/real_model.rs` runs the worker with the real engine
   (`just test-model`); `tests/crash.rs` kills a copy of the test
   executable playing the app; `tests/window_security.rs` and
@@ -111,7 +119,8 @@ A conversation is named by its id, a UUID in text form (`conversationId`).
 | Command               | Arguments                                             | Resolves with                   |
 |-----------------------|-------------------------------------------------------|---------------------------------|
 | `startup_problem`     | none                                                  | `null`, or why the app opened without its conversations |
-| `load_model`          | `path`: string                                        | nothing, once loaded            |
+| `import_model`        | `path`: string, a file chosen by the user             | a model of the library          |
+| `load_model`          | `path`: string, of a model of the library             | nothing, once loaded            |
 | `create_conversation` | none                                                  | a conversation                  |
 | `list_conversations`  | none                                                  | summaries, most recent first    |
 | `open_conversation`   | `conversationId`                                      | a conversation                  |
@@ -123,7 +132,8 @@ A conversation is named by its id, a UUID in text form (`conversationId`).
 A conversation is `{ id, title, state, messages: [{ role, text,
 interrupted }] }` and a summary `{ id, title, updatedAt, state }`, where
 `title` is null until there is one, `updatedAt` counts milliseconds since
-the Unix epoch, and `state` is `idle`, `queued` or `generating`.
+the Unix epoch, and `state` is `idle`, `queued` or `generating`. A
+model of the library is `{ path, name }`, `name` being its file's.
 A start-up problem is `{ problem, path }`, where `problem` is
 `data_folder` or `database` and `path` the folder or file concerned; no
 other command works then. `src/lib/api.ts` wraps the commands with
@@ -141,14 +151,15 @@ A failed command rejects with a stable code, never a text: `empty_message`,
 `invalid_model_path`, `model_not_found`, `unsupported_format`,
 `no_model_loaded`, `context_too_long`, `missing_chat_template`,
 `unsupported_chat_template`, `empty_reply`, `busy`, `model_in_use`,
-`conversation_not_found`, `storage_failure`, `empty_title`,
-`title_too_long`, `engine_failure`, `engine_stopped`, `internal`. The UI
-translates each one. The list lives in `src-tauri/src/error_code.rs` and
-is mirrored by hand in `src/lib/api.ts`; a test in `error_code.rs` fails
-when the two lists differ. Details of an `engine_failure` and of a
-`storage_failure` are written to the log.
+`conversation_not_found`, `storage_failure`, `model_not_in_library`,
+`library_failure`, `empty_title`, `title_too_long`, `engine_failure`,
+`engine_stopped`, `internal`. The UI translates each one. The list lives
+in `src-tauri/src/error_code.rs` and is mirrored by hand in
+`src/lib/api.ts`; a test in `error_code.rs` fails when the two lists
+differ. Details of an `engine_failure`, a `storage_failure` and a
+`library_failure` are written to the log.
 
-### Where conversations are kept
+### Where conversations and models are kept
 
 In `libria.db`, a SQLite file in the user's data folder, which Tauri
 finds from the app's identifier (`org.libria.desktop`):
@@ -169,6 +180,17 @@ version of LibrIA, a folder that cannot be made), the window opens all
 the same and says what could not be opened, where, and what to do; the
 log says why. Only a failure of Tauri itself leaves no window, and then
 only the log.
+
+The library of model files lives in the same file, table `models`: the
+files the user imported, where they are, and those LibrIA downloaded,
+into `models/` in the same folder (`models-dev/` for development
+builds). Before the window opens, `startup.rs` also tidies the library:
+a model whose file is gone (deleted, moved, on a drive not plugged in)
+is marked missing, and kept; a partial download (`.part`) of the models
+folder not written to for three days is deleted. A failure there is only
+logged, at the warning level; each deleted download is logged at the
+info level. No command lists or removes models yet; removing one will
+delete a downloaded model's file, never an imported one's.
 
 While the app runs, recent changes sit in `libria.db-wal` beside the
 file (SQLite's write-ahead log); closing the app writes them back. To

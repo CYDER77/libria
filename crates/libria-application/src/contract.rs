@@ -9,3 +9,4 @@
 pub mod conversation_repository;
 pub mod model_catalog;
 pub mod model_downloader;
+pub mod model_library;

@@ -8,7 +8,8 @@ hf-hub, reqwest or tokio appears in its public API: callers only see
 `HubClient`, `HubOptions`, `HubCatalog`, `HubDownloader`, `HubError` and
 the ports' own types.
 
-It is not used by the desktop app yet.
+The desktop app only uses its downloader at start-up so far, to delete
+abandoned partial downloads.
 
 ## What it does
 
@@ -34,6 +35,12 @@ It is not used by the desktop app yet.
   bytes included. A repository or file name that would lead out of the
   models folder (`..`, an absolute path) is refused before anything is
   asked.
+- **Abandoned downloads**: `discard_partials_written_before(cutoff)`
+  deletes every `.part` file of the models folder, at any depth, last
+  modified before the cutoff, and gives their paths. Complete files and
+  other files are never touched, links are not followed, and a models
+  folder not made yet holds nothing. The application decides the cutoff
+  (three days before now).
 - **Failures** become the ports' typed errors:
 
   | What happened                                   | Catalogue            | Download              |
@@ -103,7 +110,9 @@ It is not used by the desktop app yet.
   in-memory fakes run, so the two cannot drift apart.
 - `tests/catalog.rs` and `tests/downloader.rs` cover what is specific to
   the hub: what is asked, what is left out, where files go, resuming by
-  range, unsafe names, and every failure as a typed error.
+  range, unsafe names, every failure as a typed error, and which files
+  the deletion of abandoned downloads leaves alone (it dates them with
+  their real modification time).
 
 `just test-hub` runs `tests/real_hub.rs` against huggingface.co (network
 needed): search, file listing, a download cancelled, resumed and checked,

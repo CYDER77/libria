@@ -11,8 +11,9 @@
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
+use std::time::Duration;
 
 use libria_application::ApplicationError;
 use libria_application::ports::{
@@ -45,6 +46,17 @@ type ChunkSink = Box<dyn FnMut(&str) + Send>;
 
 /// Where the coordinator posts the outcome of a request.
 type Answer<T> = Sender<Result<T, ErrorCode>>;
+
+/// How [`ChatWorker::shut_down`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shutdown {
+    /// Every reply was recorded and the conversations' storage closed.
+    Complete,
+    /// The reply being written did not stop in time: the engine was still
+    /// reading its conversation, which cannot be interrupted. Its user's
+    /// message is stored; the reply is lost.
+    TimedOut,
+}
 
 /// What the coordinator is asked: by a handle, each request carrying the
 /// sender on which to post its answer, or by the engine thread, which
@@ -81,6 +93,10 @@ enum Request {
     StopGeneration {
         id: ConversationId,
         answer: Answer<()>,
+    },
+    /// The app closes; `done` hears once everything is recorded and closed.
+    ShutDown {
+        done: Sender<()>,
     },
     /// From the engine thread: a load has ended.
     ModelLoaded {
@@ -146,6 +162,7 @@ impl ChatWorker {
             queue: GenerationQueue::new(),
             engine: jobs,
             on_state: Box::new(on_state),
+            closing: None,
         };
         thread::Builder::new()
             .name("libria-chat".to_owned())
@@ -216,6 +233,27 @@ impl ChatWorker {
         self.ask(|answer| Request::StopGeneration { id, answer })
     }
 
+    /// Readies the worker for the app to exit, and returns once it is done
+    /// or `patience` has passed: withdraws the replies that wait, stops the
+    /// one being written and records it as interrupted, then closes the
+    /// conversations' storage. The worker answers no request afterwards.
+    ///
+    /// The engine can only stop between two pieces of a reply, and before
+    /// the first one it may read a long conversation for seconds; hence
+    /// the limit, after which the app may exit anyway.
+    pub fn shut_down(&self, patience: Duration) -> Shutdown {
+        let (done, finished) = mpsc::channel();
+        if self.requests.send(Request::ShutDown { done }).is_err() {
+            // The coordinator has stopped already, closing the storage.
+            return Shutdown::Complete;
+        }
+        match finished.recv_timeout(patience) {
+            // Dropped without a word: the coordinator stopped all the same.
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => Shutdown::Complete,
+            Err(RecvTimeoutError::Timeout) => Shutdown::TimedOut,
+        }
+    }
+
     /// Posts a request and waits for the coordinator's answer.
     fn ask<T>(&self, request: impl FnOnce(Answer<T>) -> Request) -> Result<T, ErrorCode> {
         let (answer, answered) = mpsc::channel();
@@ -240,23 +278,40 @@ struct Coordinator {
     /// Where jobs for the engine thread are posted.
     engine: Sender<EngineJob>,
     on_state: Box<dyn FnMut(StateChange) + Send>,
+    /// Set once the app closes: who waits for the worker to be done.
+    closing: Option<Sender<()>>,
 }
 
 impl Coordinator {
     /// Handles requests one at a time, starting the next reply and pushing
-    /// the state changes after each, until the engine thread has stopped.
-    /// Leaving drops every waiting handle, which then hears
-    /// [`ErrorCode::EngineStopped`].
+    /// the state changes after each, until the engine thread has stopped or
+    /// the app closes and no reply is being written any more. Leaving drops
+    /// every waiting handle, which then hears [`ErrorCode::EngineStopped`],
+    /// and closes the repository.
     fn run(mut self, inbox: Receiver<Request>) {
         for request in inbox {
             if let Request::EngineStopped = request {
-                return;
+                break;
             }
             self.handle(request);
-            self.start_next_reply();
+            // Once closing, no new reply starts.
+            if self.closing.is_none() {
+                self.start_next_reply();
+            }
             for change in self.queue.take_state_changes() {
                 (self.on_state)(change);
             }
+            if self.closing.is_some() && !self.queue.is_writing() {
+                break;
+            }
+        }
+        let closing = self.closing.take();
+        // Dropping the repository closes it; only then is the caller told,
+        // since the process may exit as soon as it hears.
+        drop(self);
+        if let Some(done) = closing {
+            // Fails only when the caller gave up waiting.
+            let _ = done.send(());
         }
     }
 
@@ -298,6 +353,10 @@ impl Coordinator {
             Request::StopGeneration { id, answer } => {
                 self.queue.cancel(id);
                 let _ = answer.send(Ok(()));
+            }
+            Request::ShutDown { done } => {
+                self.queue.cancel_all();
+                self.closing = Some(done);
             }
             Request::ReplyWritten(reply) => use_cases::finish_reply(
                 &mut self.queue,
@@ -432,6 +491,7 @@ fn model_at(path: PathBuf) -> Result<ModelDescriptor, ErrorCode> {
 #[cfg(test)]
 mod tests {
     use std::ops::ControlFlow;
+    use std::path::Path;
     use std::sync::mpsc::{Receiver, RecvTimeoutError};
     use std::thread;
     use std::time::Duration;
@@ -441,6 +501,8 @@ mod tests {
     };
     use libria_application::queue::GenerationState;
     use libria_domain::{GenerationParams, Message};
+    use libria_store::SqliteConversationRepository;
+    use tempfile::TempDir;
     use uuid::Uuid;
 
     use super::*;
@@ -1079,5 +1141,182 @@ mod tests {
 
         assert_eq!(first, Ok(Err(ErrorCode::EngineStopped)));
         assert_eq!(second, Ok(Err(ErrorCode::EngineStopped)));
+    }
+
+    /// An engine whose replies never end on their own: it writes "word "
+    /// again and again until it is stopped.
+    struct EndlessEngine;
+
+    impl InferenceEngine for EndlessEngine {
+        fn load_model(&mut self, _model: &ModelDescriptor) -> Result<(), InferenceError> {
+            Ok(())
+        }
+
+        fn loaded_model(&self) -> Option<&ModelDescriptor> {
+            None
+        }
+
+        fn generate(
+            &mut self,
+            _messages: &[Message],
+            _params: GenerationParams,
+            on_chunk: &mut dyn FnMut(&str) -> ControlFlow<()>,
+        ) -> Result<(), InferenceError> {
+            while on_chunk("word ").is_continue() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        }
+    }
+
+    /// An engine that is still reading the conversation, as llama.cpp does
+    /// before the first word of a long one: it says when it starts reading,
+    /// cannot be stopped, and writes nothing until the test lets it go, or
+    /// [`TIME_LIMIT`] passes.
+    struct ReadingEngine {
+        reading: Sender<()>,
+        release: Receiver<()>,
+    }
+
+    impl InferenceEngine for ReadingEngine {
+        fn load_model(&mut self, _model: &ModelDescriptor) -> Result<(), InferenceError> {
+            Ok(())
+        }
+
+        fn loaded_model(&self) -> Option<&ModelDescriptor> {
+            None
+        }
+
+        fn generate(
+            &mut self,
+            _messages: &[Message],
+            _params: GenerationParams,
+            _on_chunk: &mut dyn FnMut(&str) -> ControlFlow<()>,
+        ) -> Result<(), InferenceError> {
+            let _ = self.reading.send(());
+            let _ = self.release.recv_timeout(TIME_LIMIT);
+            Ok(())
+        }
+    }
+
+    /// A worker driving `engine` and keeping its conversations in the
+    /// SQLite file at `path`, as the app does.
+    fn worker_on_file(engine: impl InferenceEngine + Send + 'static, path: &Path) -> ChatWorker {
+        ChatWorker::spawn(
+            engine,
+            SqliteConversationRepository::open(path).unwrap(),
+            FakeClock::default(),
+            FakeIdGenerator::default(),
+            |_| {},
+        )
+        .unwrap()
+    }
+
+    /// Sends a message in `conversation` from a thread of its own, and
+    /// returns once the model has written the first piece of its reply,
+    /// with the thread that gives the request's outcome.
+    fn reply_started(
+        worker: &ChatWorker,
+        conversation: ConversationId,
+    ) -> thread::JoinHandle<Result<(), ErrorCode>> {
+        let (started, has_started) = mpsc::channel();
+        let sender = worker.clone();
+        let request = thread::spawn(move || {
+            sender.send_message(conversation, "Tell me a story".to_owned(), move |_| {
+                // The test stops listening after the first piece.
+                let _ = started.send(());
+            })
+        });
+        has_started.recv_timeout(TIME_LIMIT).unwrap();
+        request
+    }
+
+    #[test]
+    fn shutting_down_during_a_reply_keeps_it_as_interrupted() {
+        let folder = TempDir::new().unwrap();
+        let path = folder.path().join("libria.db");
+        let worker = worker_on_file(EndlessEngine, &path);
+        let conversation = new_conversation(&worker);
+        let request = reply_started(&worker, conversation);
+
+        let outcome = worker.shut_down(TIME_LIMIT);
+
+        assert_eq!(outcome, Shutdown::Complete);
+        assert_eq!(request.join().unwrap(), Ok(()));
+        let stored = SqliteConversationRepository::open(&path)
+            .unwrap()
+            .load(conversation)
+            .unwrap();
+        let reply = stored.messages().last().unwrap();
+        assert!(reply.is_interrupted());
+        assert!(reply.text().starts_with("word "), "{:?}", reply.text());
+    }
+
+    #[test]
+    fn shutting_down_closes_the_database_file() {
+        let folder = TempDir::new().unwrap();
+        let path = folder.path().join("libria.db");
+        let write_ahead_log = folder.path().join("libria.db-wal");
+        let worker = worker_on_file(EndlessEngine, &path);
+        new_conversation(&worker);
+        assert!(write_ahead_log.exists());
+
+        let outcome = worker.shut_down(TIME_LIMIT);
+
+        // SQLite writes the log back into the file and deletes it when the
+        // last connection closes: the file is then complete on its own.
+        assert_eq!(outcome, Shutdown::Complete);
+        assert!(!write_ahead_log.exists());
+    }
+
+    #[test]
+    fn shutting_down_withdraws_the_replies_that_wait() {
+        let (worker, states) = spawn_with(EndlessEngine, FakeConversationRepository::default());
+        let written = new_conversation(&worker);
+        let waiting = new_conversation(&worker);
+        let _request = reply_started(&worker, written);
+        let sender = worker.clone();
+        let waiting_request =
+            thread::spawn(move || sender.send_message(waiting, "Hello".to_owned(), ignore_chunks));
+        wait_for(&states, change(waiting, GenerationState::Queued));
+
+        let outcome = worker.shut_down(TIME_LIMIT);
+
+        assert_eq!(outcome, Shutdown::Complete);
+        assert_eq!(waiting_request.join().unwrap(), Ok(()));
+    }
+
+    #[test]
+    fn a_reply_that_cannot_stop_in_time_lets_the_shutdown_give_up() {
+        let (reading, is_reading) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        let engine = ReadingEngine {
+            reading,
+            release: held,
+        };
+        let (worker, _states) = spawn_with(engine, FakeConversationRepository::default());
+        let conversation = new_conversation(&worker);
+        let sender = worker.clone();
+        thread::spawn(move || sender.send_message(conversation, "Hello".to_owned(), ignore_chunks));
+        // Not the `generating` state: the engine may not have begun yet,
+        // and a reply stopped before it begins ends at once.
+        is_reading.recv_timeout(TIME_LIMIT).unwrap();
+
+        let outcome = worker.shut_down(Duration::from_millis(50));
+
+        assert_eq!(outcome, Shutdown::TimedOut);
+        drop(release);
+    }
+
+    #[test]
+    fn once_shut_down_every_request_says_the_engine_stopped() {
+        let worker = worker_replying(&["Hi"]);
+
+        worker.shut_down(TIME_LIMIT);
+
+        assert_eq!(
+            worker.list_conversations().map(|_| ()),
+            Err(ErrorCode::EngineStopped)
+        );
     }
 }

@@ -2,10 +2,20 @@
 // app passes the Tauri implementation (`tauriBackend` in api.ts), tests pass
 // a fake. The same idea as the ports of libria-application, on the UI side.
 
-import type { ConversationSummary, ConversationView, GenerationStateChange } from './api'
+import type {
+  ConversationSummary,
+  ConversationView,
+  GenerationStateChange,
+  StartupProblem,
+} from './api'
 
 /** Everything the chat screen asks of the system around it. */
 export interface Backend {
+  /**
+   * Why the app opened without its conversations, or null when it has
+   * them; nothing else works when there is a problem.
+   */
+  startupProblem(): Promise<StartupProblem | null>
   /** Asks the user for a GGUF file; resolves with its path, or null if cancelled. */
   chooseModelFile(): Promise<string | null>
   /** Loads the model at `path`; resolves once it is loaded. */

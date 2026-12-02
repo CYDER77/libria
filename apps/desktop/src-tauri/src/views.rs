@@ -90,6 +90,25 @@ pub struct StateChangeView {
     pub state: GenerationStateView,
 }
 
+/// Why the app opened without its conversations, for the page to say so:
+/// sent as `{"problem": "data_folder" | "database", "path": "…"}`, the
+/// folder or the file the user may have to look at. Mirrored in
+/// src/lib/api.ts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "problem", rename_all = "snake_case")]
+pub enum StartupProblemView {
+    /// The folder that holds the conversations could not be made.
+    DataFolder {
+        /// The folder.
+        path: String,
+    },
+    /// The conversation database could not be opened.
+    Database {
+        /// The database file.
+        path: String,
+    },
+}
+
 impl ConversationView {
     /// The view of `conversation`, which stands in `state`.
     pub fn new(conversation: &Conversation, state: GenerationState) -> Self {
@@ -290,6 +309,37 @@ mod tests {
                 name
             );
         }
+    }
+
+    #[test]
+    fn a_startup_problem_crosses_as_its_kind_and_path() {
+        let problems = [
+            StartupProblemView::DataFolder {
+                path: "/data/org.libria.desktop".to_owned(),
+            },
+            StartupProblemView::Database {
+                path: "/data/org.libria.desktop/libria.db".to_owned(),
+            },
+        ];
+
+        let json: Vec<_> = problems
+            .into_iter()
+            .map(|problem| serde_json::to_value(problem).unwrap())
+            .collect();
+
+        assert_eq!(
+            json,
+            [
+                serde_json::json!({
+                    "problem": "data_folder",
+                    "path": "/data/org.libria.desktop",
+                }),
+                serde_json::json!({
+                    "problem": "database",
+                    "path": "/data/org.libria.desktop/libria.db",
+                }),
+            ]
+        );
     }
 
     #[test]

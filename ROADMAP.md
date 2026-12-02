@@ -18,7 +18,12 @@ The limitations of the current release are listed in the README's
   (`.get()`, `tojson`, `dictsort`), the variables they expect
   (`messages`, `add_generation_prompt`, `bos_token`…), and tests on
   several real templates. A new dependency, so its licence and
-  `cargo deny` come first.
+  `cargo deny` come first. Also decide what to send when two user
+  messages follow each other, which many Jinja templates (Gemma,
+  Mistral) refuse with `raise_exception`: a conversation ends with the
+  user's message after a crash, an engine error or a stop before the
+  first word, so the next message makes two in a row. llama.cpp's
+  built-in engine accepts them.
 - **Support newer architectures by updating `llama-cpp-2`.** The
   llama.cpp bundled by `llama-cpp-2` 0.1.161 does not know `lfm3`
   (LFM3 models fail with `unknown model architecture`). llama.cpp knows
@@ -111,9 +116,3 @@ The limitations of the current release are listed in the README's
 - **Duplicate crates.** `cargo deny` warns about some twenty crates
   present in two versions, all in Tauri's dependency tree; revisit after
   the Tauri update.
-
-## Release process
-
-- **Write down the release checklist.** Keep the ten-step manual test
-  script of 0.1.0 in `docs/RELEASING.md`, so every release runs it on
-  the built app (where the Content Security Policy applies).

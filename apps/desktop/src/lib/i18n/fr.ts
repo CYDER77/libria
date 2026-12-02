@@ -56,6 +56,21 @@ export const fr: Messages = {
     confirmDelete: 'Supprimer',
     cancel: 'Annuler',
   },
+  startup: {
+    title: 'LibrIA ne peut pas ouvrir ses conversations',
+    problems: {
+      data_folder: {
+        what: 'Le dossier qui doit les contenir ne peut pas être créé :',
+        remedy: 'Vérifiez que vous avez le droit d’écrire à cet endroit, puis relancez LibrIA.',
+      },
+      database: {
+        what: 'Le fichier qui les contient ne peut pas être ouvert :',
+        remedy:
+          'Il est peut-être endommagé, ou écrit par une version plus récente de LibrIA. Pour repartir sans conversation, fermez LibrIA et déplacez ce fichier ailleurs, avec les fichiers voisins dont le nom se termine par -wal et -shm.',
+      },
+    },
+    details: 'Le détail est dans le journal, dans le terminal d’où LibrIA a été lancé.',
+  },
   code: {
     copy: 'Copier',
     copied: 'Copié',

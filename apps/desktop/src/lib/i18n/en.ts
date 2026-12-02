@@ -1,4 +1,4 @@
-import type { ErrorCode } from '../api'
+import type { ErrorCode, StartupProblemKind } from '../api'
 
 /**
  * Every user-visible text of the UI, in English. This object is the
@@ -61,6 +61,21 @@ export const en = {
     deleteStopsReply: 'Its reply in progress will be stopped.',
     confirmDelete: 'Delete',
     cancel: 'Cancel',
+  },
+  startup: {
+    title: 'LibrIA cannot open its conversations',
+    problems: {
+      data_folder: {
+        what: 'The folder that should hold them cannot be created:',
+        remedy: 'Check that you are allowed to write there, then restart LibrIA.',
+      },
+      database: {
+        what: 'The file that holds them cannot be opened:',
+        remedy:
+          'It may be damaged, or written by a newer version of LibrIA. To start again with no conversation, close LibrIA and move this file elsewhere, with the files beside it whose names end in -wal and -shm.',
+      },
+    } satisfies Record<StartupProblemKind, { what: string; remedy: string }>,
+    details: 'The details are in the log, in the terminal LibrIA was started from.',
   },
   code: {
     copy: 'Copy',

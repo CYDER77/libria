@@ -16,6 +16,7 @@ import {
   type GenerationState,
   type GenerationStateChange,
   type MessageView,
+  type StartupProblem,
 } from '../api'
 import type { Backend } from '../backend'
 import { readStored, store } from '../storage'
@@ -68,6 +69,7 @@ class Thread {
 /** The conversations with one model, as the chat screen sees them. */
 export class ChatSession {
   #backend: Backend
+  #startupProblem = $state<StartupProblem | null>(null)
   #model = $state<ModelState>({ status: 'none' })
   #conversations = $state<ConversationSummary[]>([])
   /** The conversation on screen. */
@@ -88,6 +90,11 @@ export class ChatSession {
 
   constructor(backend: Backend) {
     this.#backend = backend
+  }
+
+  /** Why the app opened without its conversations; null when it has them. */
+  get startupProblem(): StartupProblem | null {
+    return this.#startupProblem
   }
 
   /** The model's state. */
@@ -151,9 +158,19 @@ export class ChatSession {
 
   /**
    * Listens to the worker's state changes, lists the conversations and
-   * reopens the one open when the app last closed, if it still exists.
+   * reopens the one open when the app last closed, if it still exists;
+   * unless the app opened without its conversations, which is all there
+   * is to show then.
    */
   async start(): Promise<void> {
+    try {
+      this.#startupProblem = await this.#backend.startupProblem()
+    } catch (rejection) {
+      this.#error = errorCode(rejection)
+    }
+    if (this.#startupProblem !== null) {
+      return
+    }
     try {
       const stop = await this.#backend.onGenerationStateChange((change) =>
         this.#onStateChange(change),

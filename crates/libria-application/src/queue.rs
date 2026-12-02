@@ -173,6 +173,26 @@ impl<L: ReplyListener> GenerationQueue<L> {
         }
     }
 
+    /// Cancels every request, as when the app closes: each waiting reply is
+    /// withdrawn (its listener hears at once that it ended), and the reply
+    /// being written is asked to stop; it ends as usual, with the text
+    /// written so far.
+    pub fn cancel_all(&mut self) {
+        if let Some(running) = &self.running {
+            running.stop.raise();
+        }
+        for withdrawn in std::mem::take(&mut self.waiting) {
+            self.record(withdrawn.conversation, GenerationState::Idle);
+            withdrawn.listener.on_end(Ok(()));
+        }
+    }
+
+    /// Whether a reply is being written: from its start until it finishes,
+    /// stopped or not.
+    pub fn is_writing(&self) -> bool {
+        self.running.is_some()
+    }
+
     /// Puts a request at the end of the queue. The caller has checked that
     /// `conversation` is idle.
     pub(crate) fn push(&mut self, conversation: ConversationId, listener: L) {
@@ -397,6 +417,36 @@ mod tests {
 
         assert!(first.stop.is_raised());
         assert!(!second.stop.is_raised());
+    }
+
+    #[test]
+    fn cancelling_everything_withdraws_every_waiting_reply_and_stops_the_one_being_written() {
+        let (mut queue, listeners) = queue_with(&[id(1), id(2), id(3)]);
+        let running = queue.start_next().unwrap();
+
+        queue.cancel_all();
+
+        assert!(running.stop.is_raised());
+        assert_eq!(queue.state(id(1)), Generating);
+        assert_eq!(listeners[0].end(), None);
+        assert_eq!(queue.state(id(2)), Idle);
+        assert_eq!(queue.state(id(3)), Idle);
+        assert_eq!(listeners[1].end(), Some(Ok(())));
+        assert_eq!(listeners[2].end(), Some(Ok(())));
+    }
+
+    #[test]
+    fn a_reply_is_being_written_from_its_start_until_it_finishes() {
+        let (mut queue, _) = queue_with(&[id(1)]);
+        let before = queue.is_writing();
+
+        queue.start_next();
+        let during = queue.is_writing();
+        queue.finish(id(1));
+
+        assert!(!before);
+        assert!(during);
+        assert!(!queue.is_writing());
     }
 
     #[test]

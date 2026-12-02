@@ -78,6 +78,21 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
   stops it and drops it.
 - **A panic in the engine** stops the engine thread; every request then
   fails with `engine_stopped` until the app restarts.
+- **Closing the app.** Once the window is closed, Tauri ends the process
+  at once (`App::run` never returns), without dropping what the threads
+  own. So `lib.rs` waits for `RunEvent::Exit` and calls
+  `ChatWorker::shut_down`: the coordinator withdraws the replies that
+  wait, stops the one being written and records it as interrupted, then
+  closes the database, which writes `libria.db-wal` back into `libria.db`
+  and deletes it. It waits at most 2 seconds: before the first word of a
+  long conversation the engine is still reading it and cannot be
+  stopped, and that reply is then lost (its message is kept).
+- **A crash or a kill loses only the reply being written.** The user's
+  message is saved when it is sent, and a reply in one transaction when
+  it ends; nothing is written in between. A conversation saved in the
+  middle of a reply would load back without it, ready for the next
+  message. `tests/crash.rs` kills the app in the middle of a reply and
+  starts it again on the same file.
 - **The logic is tested without a window**: `worker.rs`, `error_code.rs`,
   `views.rs`, `logging.rs`, `startup.rs` and `system.rs` are
   plain Rust; the worker is tested with the application's fakes
@@ -85,7 +100,9 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
   `FakeIdGenerator`), and the log with a damaged GGUF file read by the
   real engine.
   `tests/real_model.rs` runs the worker with the real engine
-  (`just test-model`).
+  (`just test-model`); `tests/crash.rs` kills a copy of the test
+  executable playing the app; `tests/window_security.rs` and
+  `tests/version.rs` check `tauri.conf.json` and the version.
 
 ### Commands
 
@@ -93,6 +110,7 @@ A conversation is named by its id, a UUID in text form (`conversationId`).
 
 | Command               | Arguments                                             | Resolves with                   |
 |-----------------------|-------------------------------------------------------|---------------------------------|
+| `startup_problem`     | none                                                  | `null`, or why the app opened without its conversations |
 | `load_model`          | `path`: string                                        | nothing, once loaded            |
 | `create_conversation` | none                                                  | a conversation                  |
 | `list_conversations`  | none                                                  | summaries, most recent first    |
@@ -106,7 +124,10 @@ A conversation is `{ id, title, state, messages: [{ role, text,
 interrupted }] }` and a summary `{ id, title, updatedAt, state }`, where
 `title` is null until there is one, `updatedAt` counts milliseconds since
 the Unix epoch, and `state` is `idle`, `queued` or `generating`.
-`src/lib/api.ts` wraps the commands with types.
+A start-up problem is `{ problem, path }`, where `problem` is
+`data_folder` or `database` and `path` the folder or file concerned; no
+other command works then. `src/lib/api.ts` wraps the commands with
+types.
 
 ### Events
 
@@ -138,12 +159,23 @@ finds from the app's identifier (`org.libria.desktop`):
 | macOS   | `~/Library/Application Support/org.libria.desktop/libria.db` |
 | Windows | `%APPDATA%\org.libria.desktop\libria.db`                     |
 
+Development (debug) builds, as `just dev` makes, use `libria-dev.db` in
+the same folder instead, so that trying a newer schema never makes the
+built app refuse its own conversations.
+
 `src-tauri/src/startup.rs` makes the folder and opens the file before
 the window opens. When that fails (a damaged file, one made by a newer
-version of LibrIA), the app does not start and the log says why. The
-file can be inspected with any SQLite tool; deleting it (app closed,
-together with `libria.db-wal` and `libria.db-shm` if present) starts
-over with no conversation.
+version of LibrIA, a folder that cannot be made), the window opens all
+the same and says what could not be opened, where, and what to do; the
+log says why. Only a failure of Tauri itself leaves no window, and then
+only the log.
+
+While the app runs, recent changes sit in `libria.db-wal` beside the
+file (SQLite's write-ahead log); closing the app writes them back. To
+copy the conversations, copy the file with the app closed, or the three
+files together. The file can be inspected with any SQLite tool; deleting
+it (app closed, together with `libria.db-wal` and `libria.db-shm` if
+present) starts over with no conversation.
 
 ### Log
 
@@ -175,10 +207,15 @@ src/
     components/            TopBar, LanguageSwitch, Sidebar,
                            ConversationItem, ConfirmDialog,
                            ModelEmptyState, MessageList, MessageItem,
-                           Markdown, ErrorBanner, Composer
+                           Markdown, ErrorBanner, Composer,
+                           StartupProblem
     testing/               FakeBackend, a fake matchMedia, test setup
 ```
 
+- **Without its conversations.** `ChatSession` first asks the worker
+  whether the app opened without them (`startup_problem`); if so, the
+  window shows only why, where and what to do (`StartupProblem`), with
+  the language switch, and nothing else is asked of the worker.
 - **Components hold no rule.** `ChatSession` decides what happens (load,
   list, open, send, stream, stop, rename, delete, errors); it reaches
   Tauri only through the `Backend` interface, so it is tested with

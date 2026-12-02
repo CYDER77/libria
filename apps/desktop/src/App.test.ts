@@ -425,3 +425,37 @@ describe('the sidebar', () => {
     })
   })
 })
+
+describe('when the conversations cannot be opened', () => {
+  const path = '/home/user/.local/share/org.libria.desktop/libria.db'
+
+  it('says so in place of the chat, with the file to look at and what to do', async () => {
+    backend.startupProblemAnswer = { problem: 'database', path }
+    renderApp()
+
+    expect(await screen.findByRole('heading', { name: en.startup.title })).toBeDefined()
+    expect(screen.getByText(path)).toBeDefined()
+    expect(screen.getByText(en.startup.problems.database.what)).toBeDefined()
+    expect(screen.getByText(en.startup.problems.database.remedy)).toBeDefined()
+    expect(screen.queryByRole('textbox')).toBeNull()
+    expect(screen.queryByRole('button', { name: en.model.choose })).toBeNull()
+  })
+
+  it('names the folder that could not be made', async () => {
+    backend.startupProblemAnswer = { problem: 'data_folder', path: '/home/user/.local/share' }
+    renderApp()
+
+    expect(await screen.findByText(en.startup.problems.data_folder.what)).toBeDefined()
+    expect(screen.getByText('/home/user/.local/share')).toBeDefined()
+  })
+
+  it('can be read in French', async () => {
+    backend.startupProblemAnswer = { problem: 'database', path }
+    renderApp()
+    await screen.findByRole('heading', { name: en.startup.title })
+
+    await userEvent.click(screen.getByRole('button', { name: 'Français' }))
+
+    expect(screen.getByRole('heading', { name: fr.startup.title })).toBeDefined()
+  })
+})

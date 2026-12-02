@@ -9,7 +9,10 @@ use crate::error::StoreError;
 /// The schema's migrations, oldest first: script number `n` (counting
 /// from 1) takes the database from version `n - 1` to version `n`. Only
 /// ever append to this list; a released script is never edited.
-pub(crate) const MIGRATIONS: &[&str] = &[include_str!("migrations/001_conversations.sql")];
+pub(crate) const MIGRATIONS: &[&str] = &[
+    include_str!("migrations/001_conversations.sql"),
+    include_str!("migrations/002_no_reply_in_progress.sql"),
+];
 
 /// Applies the `migrations` the database at `connection` lacks, all in
 /// one transaction: either every one of them is applied, or none is and
@@ -51,6 +54,16 @@ mod tests {
             .unwrap()
     }
 
+    fn columns(connection: &Connection, table: &str) -> Vec<String> {
+        connection
+            .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
+            .unwrap()
+            .query_map([table], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
     fn tables(connection: &Connection) -> Vec<String> {
         connection
             .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
@@ -67,8 +80,40 @@ mod tests {
 
         migrate(&mut connection, MIGRATIONS).unwrap();
 
-        assert_eq!(version(&connection), 1);
+        assert_eq!(version(&connection), 2);
         assert_eq!(tables(&connection), ["conversations", "messages"]);
+    }
+
+    #[test]
+    fn migration_2_drops_the_reply_in_progress_flag_and_keeps_the_conversations() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        migrate(&mut connection, &MIGRATIONS[..1]).unwrap();
+        connection
+            .execute(
+                "INSERT INTO conversations (id, created_at, updated_at, replying) \
+                 VALUES ('saved mid-reply', 0, 0, 1)",
+                [],
+            )
+            .unwrap();
+
+        migrate(&mut connection, MIGRATIONS).unwrap();
+
+        assert_eq!(version(&connection), 2);
+        assert_eq!(
+            columns(&connection, "conversations"),
+            [
+                "id",
+                "title",
+                "created_at",
+                "updated_at",
+                "last_model_name",
+                "system_prompt"
+            ]
+        );
+        let kept: String = connection
+            .query_row("SELECT id FROM conversations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kept, "saved mid-reply");
     }
 
     #[test]
@@ -77,8 +122,8 @@ mod tests {
         migrate(&mut connection, MIGRATIONS).unwrap();
         connection
             .execute(
-                "INSERT INTO conversations (id, created_at, updated_at, replying) \
-                 VALUES ('kept', 0, 0, 0)",
+                "INSERT INTO conversations (id, created_at, updated_at) \
+                 VALUES ('kept', 0, 0)",
                 [],
             )
             .unwrap();
@@ -86,7 +131,7 @@ mod tests {
         let second_run = migrate(&mut connection, MIGRATIONS);
 
         assert!(second_run.is_ok(), "{second_run:?}");
-        assert_eq!(version(&connection), 1);
+        assert_eq!(version(&connection), 2);
         let count: i64 = connection
             .query_row("SELECT COUNT(*) FROM conversations", [], |row| row.get(0))
             .unwrap();

@@ -4,11 +4,10 @@ LibrIA is an open-source desktop app to chat with large language models
 running locally. You pick a model file (GGUF first), open one or more
 conversations, and everything runs on your machine.
 
-**Status:** version 0.1.0, the first release, loads a GGUF chat model
-and holds one conversation with it, in English or French, on the CPU.
-The code here, not released yet, keeps several conversations, listed in
-a sidebar (see the [changelog](CHANGELOG.md)). Read the [known
-limitations](#known-limitations) before you start.
+**Status:** version 0.2.0 loads a GGUF chat model and holds several
+conversations with it, kept on your disk and listed in a sidebar, in
+English or French, on the CPU (see the [changelog](CHANGELOG.md)). Read
+the [known limitations](#known-limitations) before you start.
 
 ## Quick start
 
@@ -78,6 +77,12 @@ In the app, click **Choose a .gguf file…**, pick the file, and wait for
 its name to appear in the top bar. Then write a message: Enter sends,
 Shift+Enter starts a new line, and Stop (or Escape) ends a reply early.
 
+Your conversations are saved as you go, in
+`~/.local/share/org.libria.desktop/libria.db` on Linux (the [desktop
+README](apps/desktop/README.md#where-conversations-are-kept) gives the
+other systems, and how to copy the file). Closing the window while the
+model writes keeps the reply so far, marked as stopped before the end.
+
 Larger models answer better but need more memory and are slower on the
 CPU. As a rule of thumb, a model needs about as much free RAM as its file
 size, plus a little for the conversation. Quantised files named `Q4_K_M`
@@ -85,7 +90,7 @@ are a good balance between size and quality.
 
 ## Known limitations
 
-Version 0.1.0 is deliberately small. In particular:
+Version 0.2.0 is deliberately small. In particular:
 
 - **A full context window ends a conversation.** The model reads at
   most 4096 tokens (the whole conversation plus its reply). Once the
@@ -94,6 +99,11 @@ Version 0.1.0 is deliberately small. In particular:
   go on.
 - **The model is not reloaded at start.** The conversation open last is
   shown again, but a model must be chosen before writing.
+- **A crash loses the reply being written.** If LibrIA is killed or
+  crashes while the model writes, your message is kept but not the
+  reply, and nothing says so; the same happens when the window is closed
+  while the model still reads a long conversation, before its first
+  word. There is no "ask again" button: send a message again.
 - **A reply cut short by a limit looks complete.** A reply stops at 2048
   tokens, or earlier when the context window is full; it is then shown
   as finished, not as "Stopped before the end".
@@ -168,6 +178,9 @@ change that touches the page's resources in the built app.
 
 `just deny` downloads the RustSec advisory database, so it needs network
 access.
+
+Releases follow [docs/RELEASING.md](docs/RELEASING.md): a checklist, and
+the manual test script to run on the built app.
 
 ## Licence
 

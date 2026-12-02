@@ -346,6 +346,45 @@ function stateOf(id: string) {
   return session.conversations.find((conversation) => conversation.id === id)?.state
 }
 
+describe('when the conversations cannot be opened', () => {
+  const problem = {
+    problem: 'database',
+    path: '/home/user/.local/share/org.libria.desktop/libria.db',
+  } as const
+
+  it('says why, and asks the worker nothing more', async () => {
+    backend.startupProblemAnswer = problem
+    backend.addConversation({ title: 'Out of reach' })
+
+    await session.start()
+
+    expect(session.startupProblem).toEqual(problem)
+    expect(session.conversations).toEqual([])
+    expect(backend.listeners).toBe(0)
+  })
+
+  it('starts as usual when there is no problem', async () => {
+    const stored = backend.addConversation({ title: 'Kept' })
+
+    await session.start()
+
+    expect(session.startupProblem).toBeNull()
+    expect(listed()).toEqual([stored])
+  })
+
+  it('starts as usual, reporting the failure, when the question itself fails', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    backend.startupProblem = () => Promise.reject(new Error('IPC failure'))
+    const stored = backend.addConversation({ title: 'Kept' })
+
+    await session.start()
+
+    expect(session.startupProblem).toBeNull()
+    expect(session.error).toBe('internal')
+    expect(listed()).toEqual([stored])
+  })
+})
+
 describe('the list of conversations', () => {
   it('lists the stored conversations at start, as the worker orders them', async () => {
     const older = backend.addConversation({ title: 'Older', updatedAt: 1_000 })

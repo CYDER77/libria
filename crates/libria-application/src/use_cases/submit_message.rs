@@ -210,19 +210,19 @@ mod tests {
     }
 
     #[test]
-    fn a_conversation_stored_in_the_middle_of_a_reply_takes_no_message() {
+    fn a_conversation_saved_in_the_middle_of_a_reply_takes_the_next_message() {
         let mut conversation = Conversation::new(some_id(), at(1_000));
         conversation.add_user_message("Hello", at(1_000)).unwrap();
         conversation.start_reply().unwrap();
-        let mut setup = Setup::holding(conversation.clone());
+        let mut setup = Setup::holding(conversation);
 
         let listener = setup.submit("Are you there?");
 
+        assert_eq!(listener.end(), None);
         assert_eq!(
-            listener.end(),
-            Some(Err(ApplicationError::Domain(DomainError::ReplyInProgress)))
+            setup.stored().messages(),
+            [user("Hello"), user("Are you there?")]
         );
-        assert_eq!(setup.stored(), conversation);
-        assert_eq!(setup.queue.state(some_id()), GenerationState::Idle);
+        assert_eq!(setup.queue.state(some_id()), GenerationState::Queued);
     }
 }

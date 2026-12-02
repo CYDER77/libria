@@ -48,30 +48,29 @@ impl SqliteConversationRepository {
     }
 
     fn write(&mut self, conversation: &Conversation) -> Result<(), StoreError> {
+        let parts = ConversationParts::from(conversation);
         let transaction = self.connection.transaction()?;
-        let id = id_text(conversation.id());
+        let id = id_text(parts.id);
         transaction.execute(
             "INSERT INTO conversations \
-                 (id, title, created_at, updated_at, last_model_name, system_prompt, replying) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                 (id, title, created_at, updated_at, last_model_name, system_prompt) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
              ON CONFLICT (id) DO UPDATE SET \
                  title = excluded.title, \
                  created_at = excluded.created_at, \
                  updated_at = excluded.updated_at, \
                  last_model_name = excluded.last_model_name, \
-                 system_prompt = excluded.system_prompt, \
-                 replying = excluded.replying",
+                 system_prompt = excluded.system_prompt",
             params![
                 id,
-                conversation.title().map(Title::as_str),
-                conversation.created_at().as_unix_millis(),
-                conversation.updated_at().as_unix_millis(),
-                conversation.last_model_name(),
-                conversation.system_prompt().map(Message::text),
-                conversation.is_replying(),
+                parts.title.as_ref().map(Title::as_str),
+                parts.created_at.as_unix_millis(),
+                parts.updated_at.as_unix_millis(),
+                parts.last_model_name,
+                parts.system_prompt,
             ],
         )?;
-        replace_messages(&transaction, &id, conversation.messages())?;
+        replace_messages(&transaction, &id, &parts.messages)?;
         transaction.commit()?;
         Ok(())
     }
@@ -85,7 +84,7 @@ impl SqliteConversationRepository {
         let id_text = id_text(id);
         let Some(row) = transaction
             .query_row(
-                "SELECT title, created_at, updated_at, last_model_name, system_prompt, replying \
+                "SELECT title, created_at, updated_at, last_model_name, system_prompt \
                  FROM conversations WHERE id = ?1",
                 [&id_text],
                 ConversationRow::read,
@@ -206,7 +205,6 @@ struct ConversationRow {
     updated_at: i64,
     last_model_name: Option<String>,
     system_prompt: Option<String>,
-    replying: bool,
 }
 
 impl ConversationRow {
@@ -218,7 +216,6 @@ impl ConversationRow {
             updated_at: row.get(2)?,
             last_model_name: row.get(3)?,
             system_prompt: row.get(4)?,
-            replying: row.get(5)?,
         })
     }
 
@@ -237,7 +234,6 @@ impl ConversationRow {
             last_model_name: self.last_model_name,
             system_prompt: self.system_prompt,
             messages,
-            replying: self.replying,
         };
         Ok(Conversation::restore(parts)?)
     }

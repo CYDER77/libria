@@ -4,11 +4,12 @@ use libria_domain::{Conversation, ConversationId, Timestamp, Title};
 /// stores them. Every call blocks until it is done.
 ///
 /// Conversations are saved between turns, never while the model is
-/// writing a reply, so a stored conversation is always ready for the next
-/// message.
+/// writing a reply. A stored conversation is always ready for the next
+/// message: a reply in progress is not part of what is stored (see
+/// [`ConversationParts`](libria_domain::ConversationParts)).
 pub trait ConversationRepository {
     /// Stores `conversation`, in place of any earlier version with the same
-    /// id.
+    /// id. A reply in progress, if any, is not stored.
     fn save(&mut self, conversation: &Conversation) -> Result<(), RepositoryError>;
 
     /// The stored conversation with this id, or

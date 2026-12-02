@@ -1,11 +1,13 @@
 use std::cmp::Reverse;
 
-use libria_domain::{Conversation, ConversationId};
+use libria_domain::{Conversation, ConversationId, ConversationParts};
 
 use crate::ports::{ConversationRepository, ConversationSummary, RepositoryError};
 
 /// A repository that keeps conversations in memory and can be told to
-/// refuse saves, so use cases can be tested without a disk.
+/// refuse saves, so use cases can be tested without a disk. Like a real
+/// store, it keeps a conversation's parts, so a reply in progress is not
+/// kept.
 #[derive(Debug, Default)]
 pub struct FakeConversationRepository {
     conversations: Vec<Conversation>,
@@ -43,9 +45,10 @@ impl FakeConversationRepository {
 impl ConversationRepository for FakeConversationRepository {
     fn save(&mut self, conversation: &Conversation) -> Result<(), RepositoryError> {
         self.check_save_allowed()?;
+        let stored = as_stored(conversation)?;
         match self.position(conversation.id()) {
-            Ok(index) => self.conversations[index] = conversation.clone(),
-            Err(_) => self.conversations.push(conversation.clone()),
+            Ok(index) => self.conversations[index] = stored,
+            Err(_) => self.conversations.push(stored),
         }
         Ok(())
     }
@@ -71,6 +74,14 @@ impl ConversationRepository for FakeConversationRepository {
         self.conversations.remove(index);
         Ok(())
     }
+}
+
+/// The conversation as a real store gives it back: rebuilt from its parts.
+fn as_stored(conversation: &Conversation) -> Result<Conversation, RepositoryError> {
+    // Cannot fail: the parts of a conversation keep its rules. Reported as
+    // a real store reports a stored conversation that breaks one.
+    Conversation::restore(ConversationParts::from(conversation))
+        .map_err(|error| RepositoryError::StorageFailure(error.to_string()))
 }
 
 #[cfg(test)]

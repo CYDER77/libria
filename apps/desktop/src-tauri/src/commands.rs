@@ -4,9 +4,9 @@
 //! window. A conversation is named by its id in text form, as the views
 //! send it.
 //!
-//! Every command waits for the worker, so each one is `async` and does its
-//! waiting on Tauri's thread pool for blocking work: a plain command would
-//! run on the main thread and freeze the window meanwhile.
+//! Every command that waits for the worker is `async` and does its waiting
+//! on Tauri's thread pool for blocking work: a plain command would run on
+//! the main thread and freeze the window meanwhile.
 
 use std::path::PathBuf;
 
@@ -14,8 +14,18 @@ use tauri::State;
 use tauri::async_runtime::spawn_blocking;
 use tauri::ipc::Channel;
 
+use crate::startup::StartupReport;
 use crate::views::parse_id;
-use crate::{ChatWorker, ConversationSummaryView, ConversationView, ErrorCode};
+use crate::{ChatWorker, ConversationSummaryView, ConversationView, ErrorCode, StartupProblemView};
+
+/// Resolves with why the app opened without its conversations, or `null`
+/// when it has them. The page asks first, and shows the problem in place
+/// of the chat: no other command works then. Answered at once, so it
+/// needs no thread of its own.
+#[tauri::command]
+pub fn startup_problem(report: State<'_, StartupReport>) -> Option<StartupProblemView> {
+    report.0.clone()
+}
 
 /// Loads the GGUF model file at `path` in place of the current model.
 /// Resolves once the model is loaded.

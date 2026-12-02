@@ -40,10 +40,15 @@ pub struct Conversation {
     reply_in_progress: bool,
 }
 
-/// Everything a conversation is made of, part by part, for adapters that
-/// store conversations and must rebuild them with
+/// Everything a stored conversation is made of, part by part, for
+/// adapters that store conversations: they take the parts of a
+/// conversation with `ConversationParts::from` and rebuild it with
 /// [`Conversation::restore`]. Each part is what the getter of the same
 /// name returns; the system prompt is kept as its text.
+///
+/// A reply in progress is not one of the parts. A conversation is stored
+/// between turns; and were one stored in the middle of a reply, that reply
+/// could not go on once rebuilt, since whatever was writing it is gone.
 ///
 /// The fields are public because it is plain data: `restore` checks the
 /// rules.
@@ -63,8 +68,23 @@ pub struct ConversationParts {
     pub system_prompt: Option<String>,
     /// See [`Conversation::messages`].
     pub messages: Vec<Message>,
-    /// See [`Conversation::is_replying`].
-    pub replying: bool,
+}
+
+impl From<&Conversation> for ConversationParts {
+    fn from(conversation: &Conversation) -> Self {
+        Self {
+            id: conversation.id,
+            title: conversation.title.clone(),
+            created_at: conversation.created_at,
+            updated_at: conversation.updated_at,
+            last_model_name: conversation.last_model_name.clone(),
+            system_prompt: conversation
+                .system_prompt
+                .as_ref()
+                .map(|prompt| prompt.text().to_owned()),
+            messages: conversation.messages.clone(),
+        }
+    }
 }
 
 impl Conversation {
@@ -97,8 +117,9 @@ impl Conversation {
         })
     }
 
-    /// Rebuilds a conversation from its stored parts, exactly as it was
-    /// saved. Checks the rules a conversation always keeps:
+    /// Rebuilds a conversation from its stored parts, as it was saved,
+    /// between turns: no reply is in progress. Checks the rules a
+    /// conversation always keeps:
     /// [`DomainError::EmptyText`] when the system prompt is blank,
     /// [`DomainError::MisplacedSystemMessage`] when a system message is
     /// among the messages, and [`DomainError::EmptyModelName`] when the
@@ -130,7 +151,7 @@ impl Conversation {
             last_model_name: parts.last_model_name,
             system_prompt,
             messages: parts.messages,
-            reply_in_progress: parts.replying,
+            reply_in_progress: false,
         })
     }
 
@@ -452,21 +473,8 @@ mod tests {
         assert_eq!(conversation.last_model_name(), Some("Mistral 7B"));
     }
 
-    /// The parts of `conversation`, read through its getters, as a store
-    /// saves them.
     fn parts_of(conversation: &Conversation) -> ConversationParts {
-        ConversationParts {
-            id: conversation.id(),
-            title: conversation.title().cloned(),
-            created_at: conversation.created_at(),
-            updated_at: conversation.updated_at(),
-            last_model_name: conversation.last_model_name().map(str::to_owned),
-            system_prompt: conversation
-                .system_prompt()
-                .map(|prompt| prompt.text().to_owned()),
-            messages: conversation.messages().to_vec(),
-            replying: conversation.is_replying(),
-        }
+        ConversationParts::from(conversation)
     }
 
     #[test]
@@ -481,12 +489,24 @@ mod tests {
         conversation.start_reply().unwrap();
         conversation.interrupt_reply("Hi", later()).unwrap();
         conversation.add_user_message("Hello?", later()).unwrap();
-        conversation.start_reply().unwrap();
 
         assert_eq!(
             Conversation::restore(parts_of(&conversation)),
             Ok(conversation)
         );
+    }
+
+    #[test]
+    fn a_conversation_restored_from_parts_taken_during_a_reply_is_between_turns() {
+        let mut conversation = new_conversation();
+        conversation.add_user_message("Hello", start()).unwrap();
+        let between_turns = conversation.clone();
+        conversation.start_reply().unwrap();
+
+        let mut restored = Conversation::restore(parts_of(&conversation)).unwrap();
+
+        assert_eq!(restored, between_turns);
+        assert_eq!(restored.add_user_message("Hello?", later()), Ok(()));
     }
 
     #[test]

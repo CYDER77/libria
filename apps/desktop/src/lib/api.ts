@@ -79,6 +79,22 @@ export interface ConversationSummary {
   state: GenerationState
 }
 
+/**
+ * What could not be opened when the app started: the folder that holds
+ * the conversations, or their database file.
+ */
+export type StartupProblemKind = 'data_folder' | 'database'
+
+/**
+ * Why the app opened without its conversations. Mirrors
+ * `StartupProblemView` in src-tauri/src/views.rs.
+ */
+export interface StartupProblem {
+  problem: StartupProblemKind
+  /** The folder or file concerned, for the user to find it. */
+  path: string
+}
+
 /** A conversation that changed state. Mirrors `StateChangeView`. */
 export interface GenerationStateChange {
   conversationId: string
@@ -99,6 +115,11 @@ export function errorCode(rejection: unknown): ErrorCode {
   }
   console.error('unexpected command failure', rejection)
   return 'internal'
+}
+
+/** Why the app opened without its conversations, or null when it has them. */
+export function startupProblem(): Promise<StartupProblem | null> {
+  return invoke('startup_problem')
 }
 
 /** Loads the GGUF model at `path`; resolves once it is loaded. */
@@ -178,6 +199,7 @@ function chooseModelFile(): Promise<string | null> {
  * the webview's clipboard. Not unit-tested: it only forwards to Tauri.
  */
 export const tauriBackend: Backend = {
+  startupProblem,
   chooseModelFile,
   loadModel,
   createConversation,

@@ -16,8 +16,13 @@ appears in its public API: callers only see
   connection) and write-ahead logging (WAL), then applies the schema
   migrations the file lacks.
 - `save` writes a conversation and its whole list of messages in one
-  transaction, in place of the earlier version; `load` gives it back
-  exactly; `delete` removes it, and its messages with it.
+  transaction, in place of the earlier version; `load` gives it back,
+  between turns (a reply in progress is not stored, see below); `delete`
+  removes it, and its messages with it.
+- Dropping the store closes the file: SQLite then writes its
+  write-ahead log back into it and deletes `libria.db-wal`. Until then,
+  recent changes are only in that log; a process killed before is no
+  danger, since the next open reads the log again.
 - Translates every failure into a `RepositoryError`: SQLite's errors, a
   file made by a newer version of the app, and stored rows that break a
   domain rule (a file damaged or edited by another program) all become
@@ -25,12 +30,17 @@ appears in its public API: callers only see
 
 ## Schema
 
-Two tables, created by migration 1 (`src/migrations/001_conversations.sql`):
+Two tables, created by migration 1 (`src/migrations/001_conversations.sql`)
+and changed by migration 2 (`src/migrations/002_no_reply_in_progress.sql`):
 
 - `conversations`: one row per conversation: id (UUID text), title,
   creation and update times (milliseconds since the Unix epoch), name of
-  the model that last replied, system prompt, and whether a reply was in
-  progress at the time of the save.
+  the model that last replied, and system prompt. Migration 1 also kept
+  whether a reply was in progress at the time of the save; migration 2
+  drops that column. A reply in progress cannot go on after a restart,
+  and a conversation still marked as replying would refuse every
+  message: a conversation is stored between turns (the domain's
+  `ConversationParts` has no such part).
 - `messages`: one row per user or assistant message, keyed by
   conversation and position, with its role, text and whether it was
   interrupted. Deleting a conversation deletes its messages
@@ -62,4 +72,8 @@ was released: users' files have already run it.
   deleting messages with their conversation, WAL, and every failure
   reported as a port error.
 - `src/schema.rs` tests the migrations: run twice, partly applied,
-  failing halfway, newer than the app.
+  failing halfway, newer than the app, and migration 2 on a file at
+  version 1.
+- `tests/sqlite.rs` also opens files as they may be found: an empty
+  (0-byte) file, and a file at schema version 1 holding a conversation
+  saved in the middle of a reply.

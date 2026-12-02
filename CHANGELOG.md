@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-02
+
+Several conversations with one model, kept on disk and listed in a
+sidebar.
+
 ### Added
 
 - Conversations have a title, creation and update times, and the name of
@@ -24,12 +29,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SQLite bundled), with foreign keys and write-ahead logging on, and
   versioned schema migrations applied at start-up in one transaction. A
   file made by a newer version of the app is refused and left as it is.
+  A conversation is stored between turns: one saved in the middle of a
+  reply loads back without it, ready for the next message (migration 2
+  drops the column where migration 1 recorded a reply in progress, which
+  would have left such a conversation refusing every message).
 - A contract test suite of `ConversationRepository` in
   `libria-application` (`test-support` feature), run against both the
   in-memory fake and the SQLite store.
 - `Conversation::restore` and `Message::restore` rebuild stored
   conversations and messages, checking the domain's rules (new errors
-  `MisplacedSystemMessage` and `InterruptedNonAssistantMessage`).
+  `MisplacedSystemMessage` and `InterruptedNonAssistantMessage`);
+  `ConversationParts::from` takes a conversation apart for a store. A
+  reply in progress is not one of the parts.
 - `GenerationQueue` in `libria-application`: several conversations share
   one loaded model. One reply is written at a time, first asked first
   written; each conversation is idle, queued or generating, and every
@@ -43,6 +54,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Port `ReplyListener` hears a reply's chunks and how it ended, with the
   fake `FakeReplyListener`; `FakeEngine::echoing` repeats the last
   message, so each conversation gets a reply of its own.
+  `GenerationQueue::cancel_all` withdraws every waiting reply and stops
+  the one being written.
+- Closing the window while the model writes keeps the reply so far,
+  marked as stopped before the end, then closes the database cleanly
+  (`ChatWorker::shut_down`, run on Tauri's `RunEvent::Exit`, waits at
+  most 2 seconds). Tauri ends the process as soon as the window is
+  closed, so without it the reply was lost and the database never
+  closed.
+- When the conversations cannot be opened at start (a damaged file, one
+  made by a newer version, a data folder that cannot be made), the
+  window opens and says what could not be opened, where, and what to do,
+  in English and French (command `startup_problem`); the log has the
+  details.
+- Development builds (`just dev`) keep their conversations in
+  `libria-dev.db`, beside the built app's `libria.db`.
 - Desktop commands `create_conversation`, `list_conversations`,
   `open_conversation`, `rename_conversation` and
   `delete_conversation`, and the `generation-state` event that pushes
@@ -61,6 +87,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   folds away, and on a narrow window (below 760 px) opens over the
   conversation; the window is at least 400 px wide. All new texts are in
   English and French.
+- Tests that kill the app in the middle of a reply and start it again on
+  the same file (`tests/crash.rs`), and that open an empty database file,
+  one at schema version 1 and a data folder left by 0.1.0.
+- `docs/RELEASING.md`: the release checklist, and the manual test script
+  to run on the built app.
 
 ### Changed
 
@@ -73,9 +104,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `delete_conversation` takes the queue: it withdraws the conversation's
   queued reply, or stops the one being written.
 - The desktop worker keeps its conversations in a repository: `libria.db`
-  in the user's data folder, opened before the window opens; when it
-  cannot be opened, the app exits and logs why. Storage failures are
-  logged with their details and reach the page as `storage_failure`.
+  in the user's data folder, opened before the window opens. Storage
+  failures are logged with their details and reach the page as
+  `storage_failure`.
 - The desktop worker runs two threads: a coordinator, which keeps the
   conversations and the queue and answers at once, even while a reply is
   written or a model loads, and an engine thread. `send_message` and
@@ -89,6 +120,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   window may listen to events (`core:event:allow-listen` and
   `core:event:allow-unlisten`).
 - `sha2` 0.11.2, yanked, is replaced by 0.11.3 in `Cargo.lock`.
+- The app's version is written once, in `Cargo.toml`: `tauri.conf.json`
+  no longer repeats it, and a test checks that `package.json` does.
+
+### Known limitations
+
+- The model is not reloaded at start: the conversation open last is
+  shown again, but a model must be chosen before writing.
+- A crash, or a kill, loses the reply being written (the user's message
+  is kept), and so does closing the window while the model still reads
+  a long conversation before its first word. Nothing marks the missing
+  reply, and no action asks for it again.
+- A full context window still ends a conversation: every new message in
+  it is refused as too long.
+- A reply cut short by `max_tokens` or by a full context window is
+  recorded as complete, not as interrupted.
+- Models of an architecture unknown to the bundled llama.cpp (from
+  `llama-cpp-2` 0.1.161), such as LFM3, fail to load as an engine
+  failure; models whose chat format the built-in template engine does
+  not recognise, such as Gemma 4, are refused.
+- The desktop app runs the model on the CPU only; generation settings
+  cannot be changed.
+- No installer; tested on Arch Linux only.
 
 ## [0.1.0] - 2026-11-29
 
@@ -207,5 +260,6 @@ The first release: chat with a local GGUF model in a desktop window.
 - Generation settings use their defaults and cannot be changed.
 - No installer; tested on Arch Linux only.
 
-[Unreleased]: https://github.com/CYDER77/libria/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/CYDER77/libria/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/CYDER77/libria/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/CYDER77/libria/releases/tag/v0.1.0

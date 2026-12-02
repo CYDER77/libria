@@ -34,7 +34,7 @@ macro_rules! conversation_repository_contract {
             a_new_repository_holds_no_conversation,
             a_saved_conversation_loads_back_unchanged,
             a_conversation_without_optional_parts_loads_back_unchanged,
-            a_conversation_saved_during_a_reply_loads_back_replying,
+            a_conversation_saved_during_a_reply_loads_back_ready_for_the_next_message,
             message_texts_are_kept_exactly,
             saving_again_replaces_the_earlier_version,
             saving_a_version_with_fewer_messages_drops_the_others,
@@ -123,18 +123,23 @@ pub fn a_conversation_without_optional_parts_loads_back_unchanged(
     assert_eq!(repository.load(id(1)), Ok(conversation));
 }
 
-/// A conversation saved while the model was replying loads back replying.
-/// The use cases never save one in that state, but a repository gives
-/// back exactly what it was given rather than guess.
-pub fn a_conversation_saved_during_a_reply_loads_back_replying(
+/// A conversation saved while the model was replying loads back between
+/// turns, without that reply, ready for the next message. The use cases
+/// never save one in that state; but the reply could not go on after a
+/// restart anyway, since whatever was writing it is gone, and a
+/// conversation that stayed "replying" would refuse every message.
+pub fn a_conversation_saved_during_a_reply_loads_back_ready_for_the_next_message(
     mut repository: impl ConversationRepository,
 ) {
-    let mut conversation = conversation(1, 10);
-    conversation.start_reply().unwrap();
+    let between_turns = conversation(1, 10);
+    let mut replying = between_turns.clone();
+    replying.start_reply().unwrap();
 
-    repository.save(&conversation).unwrap();
+    repository.save(&replying).unwrap();
 
-    assert_eq!(repository.load(id(1)), Ok(conversation));
+    let mut loaded = repository.load(id(1)).unwrap();
+    assert_eq!(loaded, between_turns);
+    assert_eq!(loaded.add_user_message("Are you there?", at(20)), Ok(()));
 }
 
 /// Message texts come back byte for byte: outer spaces, line breaks,

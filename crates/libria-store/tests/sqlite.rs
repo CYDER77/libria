@@ -104,6 +104,51 @@ fn the_database_uses_write_ahead_logging() {
 }
 
 #[test]
+fn an_empty_file_is_set_up_as_a_new_database() {
+    let (_folder, path) = database_file();
+    fs::write(&path, "").unwrap();
+
+    let mut store = open(&path);
+    store.save(&conversation(1)).unwrap();
+
+    assert_eq!(store.load(id(1)), Ok(conversation(1)));
+}
+
+#[test]
+fn a_database_at_schema_version_1_opens_with_its_conversations_ready_for_a_message() {
+    let (_folder, path) = database_file();
+    // A file as the first schema left it, with a conversation saved while
+    // the model was replying, which that schema could record.
+    let old = raw(&path);
+    old.execute_batch(include_str!("../src/migrations/001_conversations.sql"))
+        .unwrap();
+    old.pragma_update(None, "user_version", 1).unwrap();
+    old.execute_batch(&format!(
+        "INSERT INTO conversations (id, title, created_at, updated_at, replying) \
+         VALUES ('{id}', 'Hello', 0, 10, 1); \
+         INSERT INTO messages (conversation_id, position, role, text, interrupted) \
+         VALUES ('{id}', 0, 'user', 'Hello', 0);",
+        id = id(1).as_uuid()
+    ))
+    .unwrap();
+    drop(old);
+
+    let mut store = open(&path);
+    let mut stored = store.load(id(1)).unwrap();
+    stored.add_user_message("Are you there?", at(20)).unwrap();
+    store.save(&stored).unwrap();
+
+    let texts: Vec<String> = store
+        .load(id(1))
+        .unwrap()
+        .messages()
+        .iter()
+        .map(|message| message.text().to_owned())
+        .collect();
+    assert_eq!(texts, ["Hello", "Are you there?"]);
+}
+
+#[test]
 fn a_file_that_is_not_a_database_is_a_storage_failure() {
     let (_folder, path) = database_file();
     fs::write(
@@ -158,8 +203,8 @@ fn a_stored_id_that_is_not_a_uuid_is_a_storage_failure() {
 
     raw(&path)
         .execute(
-            "INSERT INTO conversations (id, created_at, updated_at, replying) \
-             VALUES ('not a uuid', 0, 0, 0)",
+            "INSERT INTO conversations (id, created_at, updated_at) \
+             VALUES ('not a uuid', 0, 0)",
             [],
         )
         .unwrap();

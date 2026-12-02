@@ -12,6 +12,7 @@ import type {
   GenerationState,
   GenerationStateChange,
   MessageView,
+  StartupProblem,
 } from '../api'
 import type { Backend } from '../backend'
 
@@ -61,6 +62,8 @@ function tidy(text: string): string {
 
 /** A scriptable Backend that records every call. */
 export class FakeBackend implements Backend {
+  /** Why the app opened without its conversations; null when it has them. */
+  startupProblemAnswer: StartupProblem | null = null
   /** What the file dialog returns; null plays a cancelled dialog. */
   dialogAnswer: string | null = '/home/user/models/qwen2.5-0.5b-instruct-q4_k_m.gguf'
   /** Every path it was asked to load, oldest first. */
@@ -159,6 +162,10 @@ export class FakeBackend implements Backend {
     }
     this.conversations.push(conversation)
     return Promise.resolve(view(conversation))
+  }
+
+  startupProblem(): Promise<StartupProblem | null> {
+    return Promise.resolve(this.startupProblemAnswer)
   }
 
   listConversations(): Promise<ConversationSummary[]> {

@@ -1,0 +1,314 @@
+//! What the Hugging Face downloader does beyond the `ModelDownloader`
+//! contract: where it writes, what it asks the hub, what it refuses, and
+//! how the hub's failures reach the application. Against a fake hub on
+//! this machine.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod support;
+
+use std::fs;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use libria_application::ports::{DownloadError, DownloadOutcome, DownloadedFile, ModelDownloader};
+use libria_domain::{ModelFile, RemoteFile, RepositoryId, Sha256};
+use libria_hub::{HubClient, HubDownloader, HubOptions};
+use support::FakeHub;
+use tempfile::TempDir;
+
+use libria_application::contract::model_downloader::ServedFile;
+
+/// 100 KiB of bytes, and their SHA-256.
+fn content() -> Vec<u8> {
+    (0..100 * 1024).map(|i: u32| (i % 241) as u8).collect()
+}
+
+const CONTENT_SHA256: &str = "580b8b2b7e56ce325d8f1cd7666e56b0f36da4768b61205daca9bf883225096c";
+
+/// A file of the content above, in a folder of its repository.
+fn served() -> ServedFile {
+    let content = content();
+    ServedFile {
+        file: remote_file(
+            "bartowski/Llama-3.2-1B-Instruct-GGUF",
+            "Q4_K_M/Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+            content.len() as u64,
+            &sha256_of(&content),
+        ),
+        content,
+        connection_drops_at: None,
+    }
+}
+
+fn sha256_of(content: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(content)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn remote_file(repository: &str, name: &str, size: u64, sha256: &str) -> RemoteFile {
+    RemoteFile {
+        repository: RepositoryId::new(repository).unwrap(),
+        file: ModelFile::new(name, size, Sha256::from_hex(sha256).unwrap()).unwrap(),
+    }
+}
+
+/// A downloader of `hub`'s files, writing under its own models folder.
+struct Setup {
+    downloader: HubDownloader,
+    folder: TempDir,
+}
+
+impl Setup {
+    fn new(options: &HubOptions) -> Self {
+        let folder = TempDir::new().unwrap();
+        let downloader = HubDownloader::new(
+            HubClient::new(options).unwrap(),
+            folder.path().join("models"),
+        );
+        Self { downloader, folder }
+    }
+
+    fn of(hub: &FakeHub) -> Self {
+        Self::new(&support::options(&hub.endpoint()))
+    }
+
+    fn models(&self) -> PathBuf {
+        self.folder.path().join("models")
+    }
+
+    /// Where the served file is written once complete.
+    fn final_path(&self) -> PathBuf {
+        self.models()
+            .join("bartowski")
+            .join("Llama-3.2-1B-Instruct-GGUF")
+            .join("Q4_K_M")
+            .join("Llama-3.2-1B-Instruct-Q4_K_M.gguf")
+    }
+
+    /// Where the served file is kept while partial.
+    fn partial_path(&self) -> PathBuf {
+        self.final_path()
+            .with_file_name("Llama-3.2-1B-Instruct-Q4_K_M.gguf.part")
+    }
+
+    fn download(&mut self, file: &RemoteFile) -> Result<DownloadOutcome, DownloadError> {
+        self.downloader
+            .download(file, &mut |_| ControlFlow::Continue(()))
+    }
+
+    /// Downloads `file` and cancels at the first progress; gives the bytes
+    /// kept.
+    fn download_and_cancel(&mut self, file: &RemoteFile) -> u64 {
+        let mut kept = 0;
+        let result = self.downloader.download(file, &mut |progress| {
+            kept = progress.downloaded_bytes();
+            ControlFlow::Break(())
+        });
+        assert_eq!(result, Ok(DownloadOutcome::Cancelled));
+        kept
+    }
+}
+
+fn complete(result: Result<DownloadOutcome, DownloadError>) -> DownloadedFile {
+    match result {
+        Ok(DownloadOutcome::Complete(downloaded)) => downloaded,
+        other => panic!("expected a complete download, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_sha256_of_the_test_content_is_right() {
+    assert_eq!(sha256_of(&content()), CONTENT_SHA256);
+}
+
+#[test]
+fn a_file_is_written_in_the_models_folder_under_its_repository_and_path() {
+    let hub = FakeHub::start().serving(&[served()]);
+    let mut setup = Setup::of(&hub);
+
+    let downloaded = complete(setup.download(&served().file));
+
+    assert_eq!(downloaded.path, setup.final_path());
+    assert_eq!(fs::read(setup.final_path()).unwrap(), content());
+    assert!(!setup.partial_path().exists());
+}
+
+#[test]
+fn a_partial_file_is_kept_next_to_the_file_with_a_part_extension() {
+    let hub = FakeHub::start().serving(&[served()]);
+    let mut setup = Setup::of(&hub);
+
+    let kept = setup.download_and_cancel(&served().file);
+
+    assert_eq!(
+        fs::read(setup.partial_path()).unwrap(),
+        content()[..kept as usize]
+    );
+    assert!(!setup.final_path().exists());
+}
+
+#[test]
+fn a_resumed_download_asks_the_hub_only_for_the_missing_bytes() {
+    let hub = FakeHub::start().serving(&[served()]);
+    let mut setup = Setup::of(&hub);
+    let kept = setup.download_and_cancel(&served().file);
+
+    complete(setup.download(&served().file));
+
+    let last_get = hub
+        .requests()
+        .into_iter()
+        .rfind(|request| request.method == "GET")
+        .unwrap();
+    let last_byte = content().len() - 1;
+    assert_eq!(last_get.range, Some(format!("bytes={kept}-{last_byte}")));
+    assert_eq!(fs::read(setup.final_path()).unwrap(), content());
+}
+
+#[test]
+fn a_hub_sending_the_whole_file_despite_the_range_starts_it_again() {
+    let hub = FakeHub::start().serving(&[served()]).ignoring_ranges();
+    let mut setup = Setup::of(&hub);
+    setup.download_and_cancel(&served().file);
+
+    let downloaded = complete(setup.download(&served().file));
+
+    assert_eq!(&downloaded.sha256, served().file.file.sha256());
+    assert_eq!(fs::read(setup.final_path()).unwrap(), content());
+}
+
+#[test]
+fn a_partial_file_longer_than_the_file_is_started_again() {
+    let hub = FakeHub::start().serving(&[served()]);
+    let mut setup = Setup::of(&hub);
+    fs::create_dir_all(setup.partial_path().parent().unwrap()).unwrap();
+    fs::write(setup.partial_path(), vec![0; content().len() + 10]).unwrap();
+
+    let downloaded = complete(setup.download(&served().file));
+
+    assert_eq!(&downloaded.sha256, served().file.file.sha256());
+    assert_eq!(fs::read(setup.final_path()).unwrap(), content());
+}
+
+#[test]
+fn a_partial_file_with_every_byte_is_finished_without_downloading() {
+    let hub = FakeHub::start().serving(&[served()]);
+    let mut setup = Setup::of(&hub);
+    fs::create_dir_all(setup.partial_path().parent().unwrap()).unwrap();
+    fs::write(setup.partial_path(), content()).unwrap();
+
+    let downloaded = complete(setup.download(&served().file));
+
+    assert_eq!(&downloaded.sha256, served().file.file.sha256());
+    assert!(hub.requests().iter().all(|request| request.method != "GET"));
+}
+
+#[test]
+fn discarding_a_complete_file_deletes_it() {
+    let hub = FakeHub::start().serving(&[served()]);
+    let mut setup = Setup::of(&hub);
+    complete(setup.download(&served().file));
+
+    setup.downloader.discard(&served().file).unwrap();
+
+    assert!(!setup.final_path().exists());
+}
+
+#[test]
+fn a_file_of_a_gated_repository_is_access_denied_and_nothing_is_written() {
+    let served = served();
+    let hub = FakeHub::start()
+        .serving(std::slice::from_ref(&served))
+        .gating(served.file.repository.as_str());
+    let mut setup = Setup::of(&hub);
+
+    assert_eq!(
+        setup.download(&served.file),
+        Err(DownloadError::AccessDenied)
+    );
+    assert_eq!(setup.downloader.partial_size(&served.file), Ok(0));
+}
+
+#[test]
+fn a_file_the_hub_does_not_have_is_not_found() {
+    let hub = FakeHub::start().serving(&[served()]);
+    let mut setup = Setup::of(&hub);
+    let missing_file = remote_file(
+        "bartowski/Llama-3.2-1B-Instruct-GGUF",
+        "Llama-3.2-1B-Instruct-Q8_0.gguf",
+        10,
+        CONTENT_SHA256,
+    );
+    let missing_repository = remote_file("nobody/Nothing-GGUF", "model.gguf", 10, CONTENT_SHA256);
+
+    assert_eq!(setup.download(&missing_file), Err(DownloadError::NotFound));
+    assert_eq!(
+        setup.download(&missing_repository),
+        Err(DownloadError::NotFound)
+    );
+}
+
+#[test]
+fn an_unreachable_hub_is_offline() {
+    let mut setup = Setup::new(&support::options(&FakeHub::unreachable_endpoint()));
+
+    assert_eq!(setup.download(&served().file), Err(DownloadError::Offline));
+}
+
+#[test]
+fn a_hub_that_does_not_answer_in_time_has_timed_out() {
+    let hub = FakeHub::start().serving(&[served()]).silent();
+    let mut setup = Setup::new(&HubOptions {
+        read_timeout: Duration::from_millis(300),
+        ..support::options(&hub.endpoint())
+    });
+
+    assert_eq!(setup.download(&served().file), Err(DownloadError::TimedOut));
+}
+
+#[test]
+fn a_hub_refusing_too_many_requests_is_rate_limited() {
+    let hub = FakeHub::start()
+        .serving(&[served()])
+        .refusing_too_many_requests();
+    let mut setup = Setup::of(&hub);
+
+    assert_eq!(
+        setup.download(&served().file),
+        Err(DownloadError::RateLimited {
+            retry_after: Some(Duration::from_secs(7))
+        })
+    );
+}
+
+#[test]
+fn a_file_name_that_would_leave_the_models_folder_is_refused_before_asking_the_hub() {
+    let hub = FakeHub::start().serving(&[served()]);
+    let mut setup = Setup::of(&hub);
+    let escaping = [
+        remote_file(
+            "someone/Model-GGUF",
+            "../../escape.gguf",
+            10,
+            CONTENT_SHA256,
+        ),
+        remote_file("someone/Model-GGUF", "/tmp/escape.gguf", 10, CONTENT_SHA256),
+        remote_file("../..", "escape.gguf", 10, CONTENT_SHA256),
+    ];
+
+    for file in &escaping {
+        let result = setup.download(file);
+        assert!(
+            matches!(result, Err(DownloadError::Storage(_))),
+            "{}: {result:?}",
+            file.file.name()
+        );
+    }
+    assert_eq!(hub.requests(), []);
+    assert!(!Path::new(&setup.folder.path().join("escape.gguf")).exists());
+}

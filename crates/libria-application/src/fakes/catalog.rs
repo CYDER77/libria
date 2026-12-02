@@ -83,3 +83,29 @@ fn position_in(cursor: &PageCursor) -> Result<usize, CatalogError> {
         .parse()
         .map_err(|_| CatalogError::Unavailable(format!("unknown cursor {:?}", cursor.as_str())))
 }
+
+#[cfg(test)]
+mod tests {
+    // The rules every catalogue follows, the Hugging Face one included.
+    mod contract {
+        use crate::contract::model_catalog::CatalogContent;
+        use crate::fakes::FakeModelCatalog;
+
+        /// A fake catalogue holding `content`.
+        fn holding(content: CatalogContent) -> FakeModelCatalog {
+            let models = content
+                .repositories
+                .iter()
+                .map(|repository| repository.model.clone())
+                .collect();
+            content.repositories.into_iter().fold(
+                FakeModelCatalog::with_models(models),
+                |catalog, repository| {
+                    catalog.with_files(repository.model.repository, repository.files)
+                },
+            )
+        }
+
+        crate::model_catalog_contract!(holding);
+    }
+}

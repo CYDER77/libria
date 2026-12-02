@@ -183,6 +183,30 @@ mod tests {
 
     use super::*;
 
+    // The rules every downloader follows, the Hugging Face one included.
+    mod contract {
+        use crate::contract::model_downloader::ServedFile;
+        use crate::fakes::FakeModelDownloader;
+        use crate::ports::DownloadError;
+
+        /// A fake downloader serving `files`, 16 KiB at a time. It has no
+        /// content to serve: the checksum it gives is the catalogue's, which
+        /// the contract makes the content's.
+        fn serving(files: Vec<ServedFile>) -> FakeModelDownloader {
+            let downloader = FakeModelDownloader::default().in_steps_of(16 * 1024);
+            let drop = files.iter().find_map(|served| served.connection_drops_at);
+            match drop {
+                Some(at_byte) => downloader.dropping_connection_at(
+                    at_byte,
+                    DownloadError::Network("connection reset".to_owned()),
+                ),
+                None => downloader,
+            }
+        }
+
+        crate::model_downloader_contract!(serving);
+    }
+
     fn remote_file() -> RemoteFile {
         RemoteFile {
             repository: RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct-GGUF").unwrap(),

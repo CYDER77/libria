@@ -94,7 +94,12 @@ The limitations of the current release are listed in the README's
   `EmptyFileName`, `InvalidChecksum`, `ProgressBeyondTotal`) map to
   `internal` in `error_code.rs`, since no command runs those use cases
   yet. Give them codes of their own, in `api.ts` and translated, along
-  with the commands that can meet them.
+  with the commands that can meet them. The ports' variants each need
+  their own message: `Offline`, `TimedOut`, `RateLimited` (with the wait
+  when the hub gives one), `RepositoryNotFound` and `NotFound` ("missing
+  or private": without a token the hub does not tell them apart), and
+  `AccessDenied` for a gated repository (accept its terms on the hub;
+  tokens are not supported yet).
 - **A failed load can hide a model that is still loaded.** When the
   engine's pre-check refuses a file (`ModelNotFound`,
   `UnsupportedFormat`), the previous model stays loaded, yet the screen
@@ -122,4 +127,5 @@ The limitations of the current release are listed in the README's
   above the field's auto-grow effect only restates the code.
 - **Duplicate crates.** `cargo deny` warns about some twenty crates
   present in two versions, all in Tauri's dependency tree; revisit after
-  the Tauri update.
+  the Tauri update. `hf-hub` (in `libria-hub`) adds seven more, mostly
+  for other platforms (`core-foundation`, `jni`, `wasi`).

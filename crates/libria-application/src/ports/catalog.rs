@@ -1,4 +1,5 @@
 use std::num::NonZeroUsize;
+use std::time::Duration;
 
 use libria_domain::{ModelFile, RemoteModel, RepositoryId};
 
@@ -75,12 +76,27 @@ impl PageCursor {
 /// text goes through the i18n layer, keyed on the variant.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CatalogError {
-    /// No repository has the requested id.
-    #[error("repository not found in the catalogue")]
+    /// No repository has the requested id, or it is private: a catalogue
+    /// asked without the user's credentials may answer both the same way.
+    #[error("repository not found in the catalogue, or private")]
     RepositoryNotFound,
-    /// The catalogue could not be reached or gave an answer that could not
-    /// be read. The text comes from the underlying library and is meant
-    /// for logs, never shown as is.
+    /// The catalogue could not be reached at all: no network, its address
+    /// could not be found, or nothing answered there.
+    #[error("the catalogue could not be reached")]
+    Offline,
+    /// The catalogue was reached but did not answer in time.
+    #[error("the catalogue did not answer in time")]
+    TimedOut,
+    /// The catalogue refuses requests for a while, because too many were
+    /// made. `retry_after` is how long it asked to wait, when it said.
+    #[error("too many requests to the catalogue")]
+    RateLimited {
+        /// How long to wait before asking again, when the catalogue said.
+        retry_after: Option<Duration>,
+    },
+    /// The catalogue failed, or gave an answer that could not be read. The
+    /// text comes from the underlying library and is meant for logs, never
+    /// shown as is.
     #[error("catalogue unavailable: {0}")]
     Unavailable(String),
 }

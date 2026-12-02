@@ -24,6 +24,7 @@ libria-domain = { path = "crates/libria-domain" }
 libria-application = { path = "crates/libria-application" }
 libria-llama = { path = "crates/libria-llama" }
 libria-store = { path = "crates/libria-store" }
+libria-hub = { path = "crates/libria-hub" }
 
 # External crates shared by several members, pinned here once.
 # Derives std::error::Error for the typed error enum of each crate.

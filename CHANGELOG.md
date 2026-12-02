@@ -36,6 +36,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - New application errors `Catalog`, `Download`, `Library`,
   `NotEnoughDiskSpace` and `ChecksumMismatch`. The desktop app maps them
   to `internal` until a command can meet them.
+- `libria-hub`: the model catalogue on the Hugging Face hub, through the
+  official `hf-hub` crate (version 1). Search lists GGUF repositories,
+  most downloaded first, with their licence and gated status; listing a
+  repository gives its GGUF files with the size and SHA-256 the hub
+  publishes. Downloads go to a models folder the caller chooses
+  (`<owner>/<name>/<path>`, never the shared Hugging Face cache), report
+  their progress, stop at once when cancelled, keep a `.part` file that
+  the next download resumes with a byte range, and give the SHA-256 of
+  the whole file. Unsafe file names are refused. Gated, missing or
+  private files, no network, timeouts and rate limits are typed errors.
+  `just test-hub` runs its tests against the real hub.
+- Contract test suites of `ModelCatalog` and `ModelDownloader` in
+  `libria-application` (`test-support` feature), run against the
+  in-memory fakes and against `libria-hub` on a fake hub.
+- `CatalogError` gains `Offline`, `TimedOut` and `RateLimited`;
+  `DownloadError` gains `NotFound`, `Offline`, `TimedOut` and
+  `RateLimited`. `RepositoryNotFound` also covers a private repository.
 
 ## [0.2.0] - 2026-12-02
 

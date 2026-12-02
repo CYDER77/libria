@@ -1,0 +1,46 @@
+[package]
+name = "libria-hub"
+description = "LibrIA model catalogue on the Hugging Face hub: the ModelCatalog and ModelDownloader adapters."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libria-application.workspace = true
+libria-domain.workspace = true
+# Free space of the disk models are downloaded to, which the standard
+# library does not give. Only that function is used, so no feature.
+fs4 = { version = "1.1.0", default-features = false }
+# `StreamExt::next`, to read a download one piece at a time; the same
+# crate hf-hub's streams come from.
+futures = "0.3.34"
+# The official Hugging Face hub client. Its async API is used, on a
+# runtime this crate owns: the blocking one cannot resume nor cancel a
+# download (see src/runtime.rs).
+hf-hub = "1.0.0"
+# The HTTP client hf-hub runs on, given to it with timeouts, which it
+# sets none of. Also lists a repository's files directly, because hf-hub
+# 1.0.0 loses their SHA-256 (see src/catalog.rs).
+reqwest = "0.13.5"
+# Reads the Hub's file listing.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+# The SHA-256 of each downloaded file, computed as its bytes are written.
+sha2 = "0.11.3"
+thiserror.workspace = true
+# The async runtime hf-hub needs, owned by this crate so that its ports
+# stay blocking. Multi-threaded because hf-hub's Xet transfers need it.
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "time", "net"] }
+# Warnings for the log, such as a repository the Hub lists with an id
+# LibrIA does not accept.
+tracing = "0.1.44"
+
+[dev-dependencies]
+# The contract suites of `ModelCatalog` and `ModelDownloader`.
+libria-application = { workspace = true, features = ["test-support"] }
+# A fresh models folder per test, removed afterwards.
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

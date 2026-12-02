@@ -154,13 +154,16 @@ The code follows a hexagonal (ports and adapters) architecture:
 - `crates/libria-store`: storage adapter that keeps conversations in a
   SQLite file, with versioned schema migrations. See its
   [README](crates/libria-store/README.md).
+- `crates/libria-hub`: model catalogue adapter that searches the Hugging
+  Face hub for GGUF models and downloads their files into a models
+  folder, resuming an interrupted download and checking its SHA-256. Not
+  used by the desktop app yet. See its
+  [README](crates/libria-hub/README.md).
 - `apps/desktop`: the Tauri desktop app. One thread owns the conversations
   (stored by `libria-store`) and the generation queue and always
   answers; another owns the engine. Thin Tauri commands pass them
   requests, and a Svelte chat screen, with its list of conversations,
   drives them. See its [README](apps/desktop/README.md).
-
-Another adapter crate (model hub) will be added later.
 
 ## Development
 
@@ -176,6 +179,7 @@ just dev          # start the desktop app, reloading on save
 just build        # build the release app into target/release/libria
 just ci           # format, clippy, tests, frontend checks and cargo-deny
 just test-model   # tests with a real model, read from LIBRIA_TEST_MODEL
+just test-hub     # tests against the real Hugging Face hub (network)
 ```
 
 `just dev` loads the frontend from Vite's development server, so the

@@ -42,6 +42,15 @@ allow = [
     # waives the notice duty for compiled code. Used by target-lexicon,
     # which the GTK bindings' build scripts use at build time only.
     "Apache-2.0 WITH LLVM-exception",
+    # BSD-2-Clause: permissive, BSD-3-Clause without the clause on the
+    # authors' names; keep the notice. Used by git-version and its macro,
+    # which write the version of hf-hub's Xet crates into them.
+    "BSD-2-Clause",
+    # CDLA-Permissive-2.0: permissive licence for data; keep the licence
+    # text with the data. Used by webpki-root-certs, Mozilla's list of
+    # root certificates, which reqwest's certificate checks (through
+    # hf-hub) fall back to on systems that do not provide one.
+    "CDLA-Permissive-2.0",
 ]
 # Below this confidence, a licence file that cargo-deny cannot match to a
 # known text is reported instead of guessed.
@@ -57,12 +66,14 @@ exceptions = [
     # They ship in the app: the Servo CSS crates (cssparser,
     # cssparser-macros, dtoa-short, selectors) through dom_query, which
     # Tauri and its webview layer (wry) use to edit HTML, and option-ext
-    # through dirs, which Tauri uses to find the user's folders.
+    # through dirs, which Tauri uses to find the user's folders. And colored,
+    # which colours terminal text for hf-hub's Xet crates (xet-runtime).
     { allow = ["MPL-2.0"], crate = "cssparser" },
     { allow = ["MPL-2.0"], crate = "cssparser-macros" },
     { allow = ["MPL-2.0"], crate = "dtoa-short" },
     { allow = ["MPL-2.0"], crate = "selectors" },
     { allow = ["MPL-2.0"], crate = "option-ext" },
+    { allow = ["MPL-2.0"], crate = "colored" },
 ]
 
 [bans]

@@ -1,5 +1,6 @@
 use std::ops::ControlFlow;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use libria_domain::{DownloadProgress, RemoteFile, Sha256};
 
@@ -76,8 +77,29 @@ pub enum DownloadError {
     /// user has not been granted access.
     #[error("access to the file was refused")]
     AccessDenied,
-    /// The connection failed or dropped. The text comes from the
-    /// underlying library and is meant for logs, never shown as is.
+    /// The catalogue has no such file, or its repository is private: a
+    /// catalogue asked without the user's credentials may answer both the
+    /// same way.
+    #[error("file not found in the catalogue, or private")]
+    NotFound,
+    /// The catalogue could not be reached at all: no network, its address
+    /// could not be found, or nothing answered there.
+    #[error("the catalogue could not be reached")]
+    Offline,
+    /// The catalogue stopped answering: it did not start the download, or
+    /// stopped sending bytes, for too long.
+    #[error("the catalogue did not answer in time")]
+    TimedOut,
+    /// The catalogue refuses requests for a while, because too many were
+    /// made. `retry_after` is how long it asked to wait, when it said.
+    #[error("too many requests to the catalogue")]
+    RateLimited {
+        /// How long to wait before asking again, when the catalogue said.
+        retry_after: Option<Duration>,
+    },
+    /// The connection failed or dropped during the download. The text
+    /// comes from the underlying library and is meant for logs, never
+    /// shown as is.
     #[error("network failure: {0}")]
     Network(String),
     /// The file could not be written, read back or deleted on disk. The

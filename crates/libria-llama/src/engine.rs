@@ -36,16 +36,24 @@ impl LlamaEngine {
 
 impl InferenceEngine for LlamaEngine {
     /// Loads the model and its chat template. The file is checked first, so
-    /// a wrong path keeps the current model loaded. Then the current model
-    /// is unloaded before the new one loads, so the two never take memory
-    /// at the same time: if loading fails, no model is loaded afterwards.
+    /// a wrong path, or a model in another format, keeps the current model
+    /// loaded. Then the current model is unloaded before the new one loads,
+    /// so the two never take memory at the same time: if loading fails, no
+    /// model is loaded afterwards.
     fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), InferenceError> {
         match model.format() {
             ModelFormat::Gguf => model_file::check_gguf_file(model.path())?,
+            ModelFormat::Safetensors => return Err(InferenceError::UnsupportedFormat),
         }
         self.loaded = None;
         self.loaded = Some(LoadedModel::load(model, self.settings)?);
         Ok(())
+    }
+
+    /// Drops the model, which frees its memory: llama.cpp's model is freed
+    /// when the value that holds it is dropped.
+    fn unload_model(&mut self) {
+        self.loaded = None;
     }
 
     fn loaded_model(&self) -> Option<&ModelDescriptor> {
@@ -107,8 +115,10 @@ impl LoadedModel {
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::Role;
-
+    // The rules every engine follows (no model loaded yet, a missing file,
+    // a damaged file, another format, unloading, replies...) are checked by
+    // the `InferenceEngine` contract, in tests/contract.rs. Here only what
+    // is llama.cpp's own: which error each kind of bad GGUF file gives.
     use super::*;
     use crate::test_files::{GgufBytes, TempFile};
 
@@ -118,27 +128,6 @@ mod tests {
 
     fn gguf_at(path: &std::path::Path) -> ModelDescriptor {
         ModelDescriptor::new("Test model", path, ModelFormat::Gguf).unwrap()
-    }
-
-    #[test]
-    fn a_reply_asked_for_before_any_model_is_loaded_is_refused() {
-        let messages = [Message::new(Role::User, "Hello").unwrap()];
-
-        let result = engine().generate(&messages, GenerationParams::default(), &mut |_| {
-            ControlFlow::Continue(())
-        });
-
-        assert_eq!(result, Err(InferenceError::NoModelLoaded));
-    }
-
-    #[test]
-    fn loading_a_missing_file_reports_it_as_not_found() {
-        let model = gguf_at(std::path::Path::new("/no/such/model.gguf"));
-
-        assert_eq!(
-            engine().load_model(&model),
-            Err(InferenceError::ModelNotFound)
-        );
     }
 
     #[test]
@@ -179,21 +168,6 @@ mod tests {
             engine().load_model(&gguf_at(file.path())),
             Err(InferenceError::IncompleteModel)
         );
-    }
-
-    #[test]
-    fn no_model_is_reported_before_any_load() {
-        assert_eq!(engine().loaded_model(), None);
-    }
-
-    #[test]
-    fn no_model_is_reported_after_a_failed_load() {
-        let file = TempFile::with_bytes("engine-damaged-twice.gguf", b"GGUF\0\0\0\0");
-        let mut engine = engine();
-
-        let _ = engine.load_model(&gguf_at(file.path()));
-
-        assert_eq!(engine.loaded_model(), None);
     }
 
     #[test]

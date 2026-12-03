@@ -194,8 +194,9 @@ The code follows a hexagonal (ports and adapters) architecture:
   model on disk, reconcile the library with the disk, delete abandoned
   downloads), the generation queue that lets several conversations
   share one model (one reply at a time, first asked first written), the
-  download queue (one file at a time, first asked first fetched), and
-  ports (traits: inference engine, conversation repository, clock, id
+  download queue (one file at a time, first asked first fetched), the
+  engine registry (one inference engine per model format, one model in
+  memory at a time), and ports (traits: inference engine, conversation repository, clock, id
   generator, reply listener, model catalogue, model downloader, model
   library, list of downloads, system memory), depends on the domain
   only. In-memory

@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- In `libria-domain`: the `Safetensors` model format, whose models are
+  folders; a model's descriptor names its file (GGUF) or its folder
+  (safetensors).
+- In `libria-application`: the `engines` module, whose `EngineRegistry`
+  maps each model format to its inference engine and is an engine
+  itself: a model is loaded by the engine of its format, with one model
+  in memory at a time whichever engine holds it, and a format no engine
+  runs is refused as unsupported. The `InferenceEngine` port gains
+  `unload_model`. The `InferenceEngine` contract suite
+  (`inference_engine_contract!`), which the fake engine, the registry
+  and llama.cpp's engine run; its rules that need a chat model are
+  ignored for llama.cpp unless `just test-model` runs them.
+
+### Changed
+
+- The desktop app loads models through the engine registry, with
+  llama.cpp for GGUF models; safetensors models are refused until their
+  engine comes.
+- `FakeEngine` can be told the format it runs, a context window, and
+  paths it refuses to load, and writes at most `max_tokens` chunks.
+- `libria-llama`'s real-model tests are now its run of the engine
+  contract (`tests/contract.rs`).
+
 ## [0.3.0] - 2026-12-03
 
 Models from Hugging Face: search, download and a library of the models

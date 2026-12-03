@@ -2,15 +2,23 @@ use std::path::{Path, PathBuf};
 
 use crate::DomainError;
 
-/// The file format of a model, which decides how it is loaded.
+/// The format of a model, which decides how it is loaded, and by which
+/// engine.
 ///
-/// Only GGUF is supported for now; Safetensors will be added as a variant.
 /// The enum is deliberately not `#[non_exhaustive]`: when a variant is
 /// added, the compiler must point at every `match` that has to handle it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelFormat {
     /// A single-file model in the llama.cpp GGUF format.
     Gguf,
+    /// A model in Hugging Face's layout, which is a folder, not a file: its
+    /// configuration (`config.json`, `generation_config.json`), its
+    /// tokenizer (`tokenizer.json`, `tokenizer_config.json`, which holds
+    /// the chat template) and its weights in one or more `*.safetensors`
+    /// files, listed in `model.safetensors.index.json` when there are
+    /// several. The folder's files tell this format, not the first bytes
+    /// of one of them.
+    Safetensors,
 }
 
 /// The four bytes every GGUF file starts with.
@@ -21,9 +29,10 @@ impl ModelFormat {
     /// needs to tell its format.
     pub const SIGNATURE_LEN: usize = GGUF_SIGNATURE.len();
 
-    /// The format of a file that starts with `first_bytes`, or `None` when
-    /// no supported format starts that way. The format is told by these
-    /// bytes, never by the file's extension, which anyone can change.
+    /// The format of a single-file model that starts with `first_bytes`, or
+    /// `None` when no supported format starts that way. The format is told
+    /// by these bytes, never by the file's extension, which anyone can
+    /// change. It is never [`Self::Safetensors`], whose models are folders.
     pub fn from_signature(first_bytes: &[u8]) -> Option<Self> {
         first_bytes
             .starts_with(GGUF_SIGNATURE)
@@ -31,9 +40,11 @@ impl ModelFormat {
     }
 }
 
-/// A model the user can chat with: how to show it and where to load it from.
+/// A model the user can chat with: how to show it, where to load it from,
+/// and in which format, which says whether that place is a file or a
+/// folder.
 ///
-/// It only describes the model. Whether the file exists or is readable is
+/// It only describes the model. Whether its files exist or are readable is
 /// checked by the adapter that loads it, because the domain does no I/O.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelDescriptor {
@@ -71,7 +82,8 @@ impl ModelDescriptor {
         &self.display_name
     }
 
-    /// Where the model file is on disk.
+    /// Where the model is on disk: the file of a GGUF model, the folder of
+    /// a safetensors model.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -95,6 +107,19 @@ mod tests {
         assert_eq!(model.display_name(), "Mistral 7B");
         assert_eq!(model.path(), Path::new("/models/mistral.gguf"));
         assert_eq!(model.format(), ModelFormat::Gguf);
+    }
+
+    #[test]
+    fn a_safetensors_model_is_described_by_its_folder() {
+        let model = ModelDescriptor::new(
+            "Qwen2.5 0.5B",
+            "/models/Qwen2.5-0.5B-Instruct",
+            ModelFormat::Safetensors,
+        )
+        .unwrap();
+
+        assert_eq!(model.path(), Path::new("/models/Qwen2.5-0.5B-Instruct"));
+        assert_eq!(model.format(), ModelFormat::Safetensors);
     }
 
     #[test]

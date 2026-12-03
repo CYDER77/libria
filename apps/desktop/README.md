@@ -57,7 +57,9 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
   the library of model files, the list of downloads kept for the next
   start, the generation queue and the download queue of
   `libria-application`. The *engine* thread owns the inference
-  engine and only loads models and writes replies. The *transfer*
+  engines, in `libria-application`'s engine registry (llama.cpp for
+  GGUF models; `engines` in `system.rs`), and only loads models and
+  writes replies. The *transfer*
   thread owns a downloader and only fetches files, one at a time; the
   coordinator keeps a second downloader on the same folder, to measure
   and delete partial files. The repository and the

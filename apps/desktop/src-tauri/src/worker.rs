@@ -1536,6 +1536,8 @@ mod tests {
             Ok(())
         }
 
+        fn unload_model(&mut self) {}
+
         fn loaded_model(&self) -> Option<&ModelDescriptor> {
             None
         }
@@ -1577,6 +1579,8 @@ mod tests {
             Ok(())
         }
 
+        fn unload_model(&mut self) {}
+
         fn loaded_model(&self) -> Option<&ModelDescriptor> {
             None
         }
@@ -1607,6 +1611,8 @@ mod tests {
         fn load_model(&mut self, _model: &ModelDescriptor) -> Result<(), InferenceError> {
             Ok(())
         }
+
+        fn unload_model(&mut self) {}
 
         fn loaded_model(&self) -> Option<&ModelDescriptor> {
             None

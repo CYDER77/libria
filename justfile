@@ -27,7 +27,7 @@ test:
 # Run the tests that need a real GGUF chat model.
 test-model *cargo_args:
     @test -n "${LIBRIA_TEST_MODEL:-}" || { echo "Set LIBRIA_TEST_MODEL to the path of a GGUF chat model (see crates/libria-llama/README.md)." >&2; exit 1; }
-    cargo test -p libria-llama --test real_model {{cargo_args}} -- --ignored
+    cargo test -p libria-llama --test contract {{cargo_args}} -- --ignored
     cargo test -p libria-desktop --test real_model -- --ignored
 
 # They download from huggingface.co, so they need the network.

@@ -14,6 +14,12 @@ pub trait InferenceEngine {
     /// loaded before.
     fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), InferenceError>;
 
+    /// Frees the model loaded, if any, so that it no longer takes memory;
+    /// replies are refused until another one loads. Unloading with no
+    /// model loaded does nothing. This lets several engines share the
+    /// machine with one model in memory at a time.
+    fn unload_model(&mut self);
+
     /// The model that replies would use now, or `None` when no model is
     /// loaded. After a failed load this says which model, if any, is still
     /// in memory.
@@ -46,7 +52,9 @@ pub enum InferenceError {
     /// The model file does not exist or cannot be read.
     #[error("model file not found or not readable")]
     ModelNotFound,
-    /// The model's format is one this engine cannot load.
+    /// The model is in a format this engine does not run (for the engine
+    /// registry: one no engine of it runs), or its file is not in the
+    /// format it claims.
     #[error("model format not supported by this engine")]
     UnsupportedFormat,
     /// The model file holds only part of a model, not all its layers: a

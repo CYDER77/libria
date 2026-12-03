@@ -32,11 +32,10 @@ use std::time::Duration;
 
 use libria_application::queue::StateChange;
 use libria_hub::{HubCatalog, HubClient, HubDownloader, HubOptions};
-use libria_llama::LlamaEngine;
 use tauri::{App, AppHandle, Emitter, Manager, RunEvent};
 
 use crate::startup::StartupReport;
-use crate::system::{MachineMemory, RandomIds, SystemClock, engine_settings};
+use crate::system::{MachineMemory, RandomIds, SystemClock, engines};
 
 /// How long the app waits, as it closes, for the reply being written to
 /// stop and be recorded. Stopping takes a few milliseconds, except while
@@ -136,7 +135,7 @@ fn start_worker(app: &App) -> Result<ChatWorker, StartupError> {
         move |repository| pages.page_url(repository),
     )));
     let ports = WorkerPorts {
-        engine: Box::new(LlamaEngine::new(engine_settings())),
+        engine: Box::new(engines()),
         repository: Box::new(storage.conversations),
         library: Box::new(storage.library),
         clock: Box::new(SystemClock),

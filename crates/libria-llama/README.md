@@ -145,8 +145,10 @@ The toolkit installs into `/opt/cuda`. Open a new login shell, or add
 the UTF-8 buffering, the context limits, the error translation, the file
 checks and the backend start.
 
-The tests in `tests/real_model.rs` load a real model and are ignored by
-default. They need a small GGUF chat model; this one is suggested:
+`tests/contract.rs` runs the `InferenceEngine` contract of
+`libria-application`, the rules every engine follows, the fake one
+included. The rules that load a model are ignored by default. They need
+a small GGUF chat model; this one is suggested:
 
 - [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF),
   file `qwen2.5-0.5b-instruct-q4_k_m.gguf` (491 MB, Apache-2.0 licence).

@@ -1,0 +1,354 @@
+//! The [`EngineRegistry`]: one inference engine per model format, behind
+//! the [`InferenceEngine`] port, with one model in memory at a time.
+
+use std::ops::ControlFlow;
+
+use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat};
+
+use crate::ports::{InferenceEngine, InferenceError};
+
+/// The engine of each model format, used as one engine: a model is
+/// loaded by the engine of its format, and replies come from the engine
+/// that holds the model. Only one model is in memory at a time, whichever
+/// engine holds it.
+///
+/// It is itself an [`InferenceEngine`], so the use cases that load models
+/// and write replies take it as they take any engine.
+///
+/// The engines must be `Send`, so that the registry can move to the
+/// thread that drives it.
+#[derive(Default)]
+pub struct EngineRegistry {
+    engines: Vec<(ModelFormat, Box<dyn InferenceEngine + Send>)>,
+}
+
+impl EngineRegistry {
+    /// Has `engine` run the models in `format`, in place of any engine
+    /// registered for it before, which goes with the model it held.
+    pub fn register(&mut self, format: ModelFormat, engine: Box<dyn InferenceEngine + Send>) {
+        match self.engine_of(format) {
+            Some(registered) => *registered = engine,
+            None => self.engines.push((format, engine)),
+        }
+    }
+
+    fn engine_of(&mut self, format: ModelFormat) -> Option<&mut Box<dyn InferenceEngine + Send>> {
+        self.engines
+            .iter_mut()
+            .find(|(registered, _)| *registered == format)
+            .map(|(_, engine)| engine)
+    }
+
+    /// Frees the model held by an engine of another format than `format`,
+    /// so that the engine of `format` can load one without two models
+    /// taking memory at the same time.
+    fn unload_other_formats(&mut self, format: ModelFormat) {
+        for (registered, engine) in &mut self.engines {
+            if *registered != format && engine.loaded_model().is_some() {
+                engine.unload_model();
+            }
+        }
+    }
+}
+
+impl InferenceEngine for EngineRegistry {
+    /// Loads `model` with the engine of its format. A model of the same
+    /// format as the one loaded is left to that engine, which may keep its
+    /// model when the new one is refused. A model of another format is
+    /// loaded only once the model loaded is freed: if it then fails, no
+    /// model is loaded. A format no engine runs is refused with
+    /// [`InferenceError::UnsupportedFormat`], keeping the model loaded.
+    fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), InferenceError> {
+        let format = model.format();
+        if self.engine_of(format).is_none() {
+            return Err(InferenceError::UnsupportedFormat);
+        }
+        self.unload_other_formats(format);
+        self.engine_of(format)
+            .ok_or(InferenceError::UnsupportedFormat)?
+            .load_model(model)
+    }
+
+    fn unload_model(&mut self) {
+        for (_, engine) in &mut self.engines {
+            engine.unload_model();
+        }
+    }
+
+    fn loaded_model(&self) -> Option<&ModelDescriptor> {
+        self.engines
+            .iter()
+            .find_map(|(_, engine)| engine.loaded_model())
+    }
+
+    fn generate(
+        &mut self,
+        messages: &[Message],
+        params: GenerationParams,
+        on_chunk: &mut dyn FnMut(&str) -> ControlFlow<()>,
+    ) -> Result<(), InferenceError> {
+        let (_, engine) = self
+            .engines
+            .iter_mut()
+            .find(|(_, engine)| engine.loaded_model().is_some())
+            .ok_or(InferenceError::NoModelLoaded)?;
+        engine.generate(messages, params, on_chunk)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::ControlFlow;
+    use std::sync::{Arc, Mutex};
+
+    use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat};
+
+    use super::*;
+    use crate::contract::inference_engine::EngineBench;
+    use crate::fakes::{FakeEngine, FakeEngineBench};
+    use crate::ports::{InferenceEngine, InferenceError};
+
+    /// What the engines of a test were asked, in order, each line named
+    /// after the engine.
+    type Log = Arc<Mutex<Vec<String>>>;
+
+    /// A fake engine that writes each load and unload in a log shared with
+    /// the test, so the test sees the order across engines.
+    struct LoggedEngine {
+        name: &'static str,
+        engine: FakeEngine,
+        log: Log,
+    }
+
+    impl LoggedEngine {
+        fn boxed(name: &'static str, engine: FakeEngine, log: &Log) -> Box<Self> {
+            Box::new(Self {
+                name,
+                engine,
+                log: Arc::clone(log),
+            })
+        }
+
+        fn write(&self, line: String) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{}: {line}", self.name));
+        }
+    }
+
+    impl InferenceEngine for LoggedEngine {
+        fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), InferenceError> {
+            self.write(format!("load {}", model.display_name()));
+            self.engine.load_model(model)
+        }
+
+        fn unload_model(&mut self) {
+            self.write("unload".to_owned());
+            self.engine.unload_model();
+        }
+
+        fn loaded_model(&self) -> Option<&ModelDescriptor> {
+            self.engine.loaded_model()
+        }
+
+        fn generate(
+            &mut self,
+            messages: &[Message],
+            params: GenerationParams,
+            on_chunk: &mut dyn FnMut(&str) -> ControlFlow<()>,
+        ) -> Result<(), InferenceError> {
+            self.engine.generate(messages, params, on_chunk)
+        }
+    }
+
+    fn gguf(name: &str) -> ModelDescriptor {
+        ModelDescriptor::new(name, format!("/models/{name}.gguf"), ModelFormat::Gguf).unwrap()
+    }
+
+    fn safetensors(name: &str) -> ModelDescriptor {
+        ModelDescriptor::new(name, format!("/models/{name}"), ModelFormat::Safetensors).unwrap()
+    }
+
+    /// A registry with a GGUF engine that answers "llama" and a
+    /// safetensors one that answers "candle", both logging to `log`.
+    fn registry(log: &Log) -> EngineRegistry {
+        registry_with(log, FakeEngine::replying(&["candle"]))
+    }
+
+    /// The same, with `safetensors_engine` as the safetensors engine.
+    fn registry_with(log: &Log, safetensors_engine: FakeEngine) -> EngineRegistry {
+        let mut registry = EngineRegistry::default();
+        registry.register(
+            ModelFormat::Gguf,
+            LoggedEngine::boxed("gguf", FakeEngine::replying(&["llama"]), log),
+        );
+        registry.register(
+            ModelFormat::Safetensors,
+            LoggedEngine::boxed("safetensors", safetensors_engine, log),
+        );
+        registry
+    }
+
+    fn reply(engine: &mut impl InferenceEngine) -> Result<String, InferenceError> {
+        let mut text = String::new();
+        engine.generate(&[], GenerationParams::default(), &mut |chunk: &str| {
+            text.push_str(chunk);
+            ControlFlow::Continue(())
+        })?;
+        Ok(text)
+    }
+
+    fn lines(log: &Log) -> Vec<String> {
+        log.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn a_model_is_loaded_and_run_by_the_engine_of_its_format() {
+        let log = Log::default();
+        let mut registry = registry(&log);
+
+        assert_eq!(registry.load_model(&safetensors("qwen")), Ok(()));
+
+        assert_eq!(registry.loaded_model(), Some(&safetensors("qwen")));
+        assert_eq!(reply(&mut registry), Ok("candle".to_owned()));
+        assert_eq!(lines(&log), ["safetensors: load qwen"]);
+    }
+
+    #[test]
+    fn a_model_of_another_format_is_loaded_once_the_model_loaded_is_unloaded() {
+        let log = Log::default();
+        let mut registry = registry(&log);
+        registry.load_model(&gguf("mistral")).unwrap();
+
+        assert_eq!(registry.load_model(&safetensors("qwen")), Ok(()));
+
+        assert_eq!(
+            lines(&log),
+            [
+                "gguf: load mistral",
+                "gguf: unload",
+                "safetensors: load qwen"
+            ]
+        );
+        assert_eq!(registry.loaded_model(), Some(&safetensors("qwen")));
+        assert_eq!(reply(&mut registry), Ok("candle".to_owned()));
+    }
+
+    #[test]
+    fn a_model_of_the_same_format_is_left_to_its_engine_to_replace() {
+        let log = Log::default();
+        let mut registry = registry(&log);
+        registry.load_model(&gguf("mistral")).unwrap();
+
+        assert_eq!(registry.load_model(&gguf("llama")), Ok(()));
+
+        assert_eq!(lines(&log), ["gguf: load mistral", "gguf: load llama"]);
+        assert_eq!(registry.loaded_model(), Some(&gguf("llama")));
+    }
+
+    #[test]
+    fn a_failed_load_in_another_engine_leaves_no_model() {
+        let log = Log::default();
+        let failing = FakeEngine::failing_to_load(InferenceError::ModelNotFound);
+        let mut registry = registry_with(&log, failing);
+        registry.load_model(&gguf("mistral")).unwrap();
+
+        assert_eq!(
+            registry.load_model(&safetensors("qwen")),
+            Err(InferenceError::ModelNotFound)
+        );
+
+        assert_eq!(registry.loaded_model(), None);
+        assert_eq!(reply(&mut registry), Err(InferenceError::NoModelLoaded));
+    }
+
+    #[test]
+    fn a_format_no_engine_runs_is_refused_and_the_model_loaded_stays() {
+        let log = Log::default();
+        let mut registry = EngineRegistry::default();
+        registry.register(
+            ModelFormat::Gguf,
+            LoggedEngine::boxed("gguf", FakeEngine::replying(&["llama"]), &log),
+        );
+        registry.load_model(&gguf("mistral")).unwrap();
+
+        assert_eq!(
+            registry.load_model(&safetensors("qwen")),
+            Err(InferenceError::UnsupportedFormat)
+        );
+
+        assert_eq!(lines(&log), ["gguf: load mistral"]);
+        assert_eq!(registry.loaded_model(), Some(&gguf("mistral")));
+    }
+
+    #[test]
+    fn unloading_unloads_every_engine() {
+        let log = Log::default();
+        let mut registry = registry(&log);
+        registry.load_model(&gguf("mistral")).unwrap();
+
+        registry.unload_model();
+
+        assert_eq!(registry.loaded_model(), None);
+        assert_eq!(reply(&mut registry), Err(InferenceError::NoModelLoaded));
+    }
+
+    #[test]
+    fn registering_a_format_again_replaces_its_engine() {
+        let log = Log::default();
+        let mut registry = registry(&log);
+
+        registry.register(
+            ModelFormat::Safetensors,
+            LoggedEngine::boxed("candle 2", FakeEngine::replying(&["candle 2"]), &log),
+        );
+        registry.load_model(&safetensors("qwen")).unwrap();
+
+        assert_eq!(lines(&log), ["candle 2: load qwen"]);
+        assert_eq!(reply(&mut registry), Ok("candle 2".to_owned()));
+    }
+
+    #[test]
+    fn the_registry_can_be_moved_to_another_thread() {
+        // The desktop app moves its engine to the thread that owns it.
+        // This only compiles if the registry is `Send`.
+        fn assert_send<T: Send>() {}
+        assert_send::<EngineRegistry>();
+    }
+
+    /// A registry with the fake engine's bench as its GGUF engine, and no
+    /// other: its foreign model is one no engine of the registry runs.
+    struct RegistryBench(FakeEngineBench);
+
+    impl EngineBench for RegistryBench {
+        type Engine = EngineRegistry;
+
+        fn engine(&mut self) -> EngineRegistry {
+            let mut registry = EngineRegistry::default();
+            registry.register(ModelFormat::Gguf, Box::new(self.0.engine()));
+            registry
+        }
+
+        fn chat_model(&mut self) -> ModelDescriptor {
+            self.0.chat_model()
+        }
+
+        fn missing_model(&mut self) -> ModelDescriptor {
+            self.0.missing_model()
+        }
+
+        fn damaged_model(&mut self) -> ModelDescriptor {
+            self.0.damaged_model()
+        }
+
+        fn foreign_model(&mut self) -> ModelDescriptor {
+            safetensors("qwen")
+        }
+    }
+
+    // A registry is an engine too: it follows the same rules.
+    mod contract {
+        crate::inference_engine_contract!(|| super::RegistryBench(crate::fakes::FakeEngineBench));
+    }
+}

@@ -23,5 +23,11 @@ libria-domain.workspace = true
 # llama.cpp spread the work over all CPU cores.
 llama-cpp-2 = { version = "0.1.161", default-features = false, features = ["openmp"] }
 
+[dev-dependencies]
+# The contract suite of `InferenceEngine`.
+libria-application = { workspace = true, features = ["test-support"] }
+# A fresh folder per test for the damaged and missing model files.
+tempfile = "3.27.0"
+
 [lints]
 workspace = true

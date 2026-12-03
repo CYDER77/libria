@@ -19,8 +19,9 @@ use crate::utf8::Utf8Stream;
 /// context of its own, holding a single conversation.
 const SEQUENCE: i32 = 0;
 
-/// Writes the reply that follows the `prompt` tokens, handing each piece of
-/// text to `on_chunk` as soon as it is complete.
+/// Writes the reply that follows the `prompt` tokens, on `threads` CPU
+/// threads, handing each piece of text to `on_chunk` as soon as it is
+/// complete.
 ///
 /// Stops on the model's end-of-generation token, after `max_tokens`, when
 /// the context window is full, or as soon as `on_chunk` returns `Break`.
@@ -30,11 +31,13 @@ pub(crate) fn write_reply(
     model: &LlamaModel,
     prompt: &[LlamaToken],
     context_size: NonZeroU32,
+    threads: NonZeroU32,
     params: GenerationParams,
     on_chunk: &mut dyn FnMut(&str) -> ControlFlow<()>,
 ) -> Result<(), InferenceError> {
     let budget = reply_budget(prompt.len(), context_size, params.max_tokens)?;
-    let mut reply = Reply::start(model, prompt, context_size, params)?;
+    let context_params = context_params(context_size, threads);
+    let mut reply = Reply::start(model, prompt, context_params, params)?;
     let vocab = model.vocab();
     let mut text = Utf8Stream::default();
     for written in 1..=budget {
@@ -58,6 +61,22 @@ pub(crate) fn write_reply(
     Ok(())
 }
 
+/// How the context of a reply is made: a window of `context_size` tokens,
+/// read and written on `threads` CPU threads.
+fn context_params(context_size: NonZeroU32, threads: NonZeroU32) -> LlamaContextParams {
+    // llama.cpp counts threads in an `i32`; no machine has more.
+    let threads = i32::try_from(threads.get()).unwrap_or(i32::MAX);
+    LlamaContextParams::default()
+        .with_n_ctx(Some(context_size))
+        // The prompt is read in one call, so a batch must be able to hold
+        // as many tokens as the whole context window.
+        .with_n_batch(context_size.get())
+        // The writing, one token at a time, and the reading of the prompt
+        // are both fastest with one thread per physical core.
+        .with_n_threads(threads)
+        .with_n_threads_batch(threads)
+}
+
 /// Hands a piece of text to the caller. Empty pieces are skipped: a token
 /// that only starts a character has no text to show yet.
 fn send(on_chunk: &mut dyn FnMut(&str) -> ControlFlow<()>, piece: &str) -> ControlFlow<()> {
@@ -79,18 +98,14 @@ struct Reply<'model> {
 }
 
 impl<'model> Reply<'model> {
-    /// Opens a context for the model and has it read the whole prompt.
+    /// Opens a context for the model, made as `context_params` say, and
+    /// has it read the whole prompt.
     fn start(
         model: &'model LlamaModel,
         prompt: &[LlamaToken],
-        context_size: NonZeroU32,
+        context_params: LlamaContextParams,
         params: GenerationParams,
     ) -> Result<Self, InferenceError> {
-        let context_params = LlamaContextParams::default()
-            .with_n_ctx(Some(context_size))
-            // The prompt is read in one call, so a batch must be able to
-            // hold as many tokens as the whole context window.
-            .with_n_batch(context_size.get());
         let mut context = model
             .new_context(backend()?, context_params)
             .map_err(IntoPortError::into_port_error)?;
@@ -167,5 +182,16 @@ mod tests {
     #[test]
     fn a_fixed_seed_is_passed_as_is() {
         assert_eq!(llama_seed(Seed::fixed(42).unwrap()), 42);
+    }
+
+    #[test]
+    fn a_reply_reads_and_writes_on_the_threads_asked() {
+        let size = NonZeroU32::new(4096).unwrap();
+        let threads = NonZeroU32::new(12).unwrap();
+
+        let params = context_params(size, threads);
+
+        assert_eq!(params.n_threads(), 12);
+        assert_eq!(params.n_threads_batch(), 12);
     }
 }

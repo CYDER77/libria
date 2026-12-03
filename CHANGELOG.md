@@ -186,6 +186,10 @@ on the computer, all from the app, which goes online only when asked.
   model library.
 - The desktop app depends on `libria-hub`. `libria-store` enables
   rusqlite's `fallible_uint` feature, to store file sizes (`u64`).
+- The model runs on one thread per physical core, instead of llama.cpp's
+  4: on a 12-core processor, a 10 GB model reads the conversation and
+  writes its reply about twice as fast (`LlamaSettings::threads`, set by
+  the desktop app from `sysinfo`).
 
 ### Known limitations
 

@@ -60,7 +60,7 @@ The limitations of the current release are listed in the README's
   Ryzen AI 9 HX 370), time from the request to the first chunk, median
   of three:
 
-  | Conversation | 4 threads (llama.cpp's default, used today) | 12 threads |
+  | Conversation | 4 threads (llama.cpp's default, used then)  | 12 threads |
   |--------------|---------------------------------------------|------------|
   | 370 tokens   | 0.9 s                                       | 0.4 s      |
   | 530 tokens   | 1.2 s                                       | 0.6 s      |
@@ -78,10 +78,13 @@ The limitations of the current release are listed in the README's
   context kept. Since the queue lets conversations take turns, keeping
   only the last conversation's context helps only when the same one
   asks twice in a row; a small cache of contexts, or saving a context
-  to disk between turns, are the options to weigh. The 12-thread column
-  shows a cheaper first gain, not taken yet: llama.cpp uses 4 threads
-  unless told otherwise. Measured with a throwaway test that times
-  `generate` with `max_tokens` set to 1; it was not kept.
+  to disk between turns, are the options to weigh. Measured with a
+  throwaway test that times `generate` with `max_tokens` set to 1; it
+  was not kept. The engine has run on one thread per physical core
+  since 2026-12-03. On a larger model the wait is far longer:
+  Qwen3.8-27B `UD-Q2_K_XL` (9.9 GB) reads 24 tokens a second with 12
+  threads, so a 3,000-token conversation waits about two minutes
+  before the first word of each reply.
 
 ## Conversations
 

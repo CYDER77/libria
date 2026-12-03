@@ -62,7 +62,14 @@ impl InferenceEngine for LlamaEngine {
         let prompt = loaded.prompt_tokens(messages)?;
         let context_size =
             limits::context_size(self.settings.context_size, loaded.model.n_ctx_train());
-        generation::write_reply(&loaded.model, &prompt, context_size, params, on_chunk)
+        generation::write_reply(
+            &loaded.model,
+            &prompt,
+            context_size,
+            self.settings.threads,
+            params,
+            on_chunk,
+        )
     }
 }
 

@@ -64,7 +64,9 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
   library are the SQLite store of `libria-store` (see [Where
   conversations and models are
   kept](#where-conversations-and-models-are-kept)), the clock and ids
-  are real (`system.rs`). Commands post requests to the coordinator
+  are real (`system.rs`), and the engine runs on one thread per
+  physical core of the computer (`engine_settings`, read by `sysinfo`):
+  llama.cpp, left to itself, uses 4. Commands post requests to the coordinator
   over a channel and wait for its answer on Tauri's thread pool for
   blocking work, so the window never freezes.
 - **The coordinator always answers.** Listing, opening, renaming,

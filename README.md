@@ -205,6 +205,10 @@ The code follows a hexagonal (ports and adapters) architecture:
 - `crates/libria-llama`: inference adapter that runs GGUF models with
   llama.cpp, on the CPU or, with the `cuda` or `vulkan` feature, on the
   GPU. See its [README](crates/libria-llama/README.md).
+- `crates/libria-candle`: inference adapter that runs safetensors models
+  (Hugging Face's folders) with candle, on the CPU or, with the `cuda` or
+  `metal` feature, on the GPU. Qwen2 and Qwen2.5 only so far, and not
+  used by the desktop app yet. See its [README](crates/libria-candle/README.md).
 - `crates/libria-store`: storage adapter that keeps conversations, the
   library of model files and the unfinished downloads in a SQLite file,
   with versioned schema migrations. See its [README](crates/libria-store/README.md).
@@ -233,6 +237,8 @@ just dev          # start the desktop app, reloading on save
 just build        # build the release app into target/release/libria
 just ci           # format, clippy, tests, frontend checks and cargo-deny
 just test-model   # tests with a real model, read from LIBRIA_TEST_MODEL
+just test-safetensors  # tests with a real safetensors model folder,
+                       # read from LIBRIA_TEST_SAFETENSORS_MODEL
 just test-hub     # tests against the real Hugging Face hub (network)
 ```
 

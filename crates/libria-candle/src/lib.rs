@@ -1,0 +1,62 @@
+//! LibrIA candle adapter: runs safetensors models, folders in Hugging
+//! Face's layout, behind the application's
+//! [`InferenceEngine`](libria_application::ports::InferenceEngine) port
+//! (ADR 0001).
+//!
+//! candle, tokenizers and minijinja stay hidden in this crate: their errors
+//! are translated into
+//! [`InferenceError`](libria_application::ports::InferenceError) and none
+//! of their types appear in the public API. See README.md for the
+//! architectures it runs, the memory check, the threads and the GPU
+//! features.
+//!
+//! ```no_run
+//! use std::ops::ControlFlow;
+//!
+//! use libria_application::ports::{InferenceEngine, SystemMemory};
+//! use libria_candle::{CandleEngine, CandleSettings};
+//! use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat, Role};
+//!
+//! /// A computer with 16 GB of memory to spare.
+//! struct Memory;
+//!
+//! impl SystemMemory for Memory {
+//!     fn available_bytes(&self) -> Option<u64> {
+//!         Some(16_000_000_000)
+//!     }
+//! }
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let mut engine = CandleEngine::new(CandleSettings::default(), Box::new(Memory));
+//! let model = ModelDescriptor::new(
+//!     "Qwen2.5 0.5B",
+//!     "/models/Qwen2.5-0.5B-Instruct",
+//!     ModelFormat::Safetensors,
+//! )?;
+//! engine.load_model(&model)?;
+//!
+//! let messages = [Message::new(Role::User, "Bonjour !")?];
+//! engine.generate(&messages, GenerationParams::default(), &mut |chunk: &str| {
+//!     print!("{chunk}");
+//!     ControlFlow::Continue(())
+//! })?;
+//! # Ok(())
+//! # }
+//! ```
+
+mod architecture;
+mod chat_template;
+mod device;
+mod engine;
+mod errors;
+mod folder;
+mod generation;
+mod limits;
+mod memory;
+mod sampling;
+mod settings;
+mod stop_tokens;
+mod text_stream;
+
+pub use engine::CandleEngine;
+pub use settings::CandleSettings;

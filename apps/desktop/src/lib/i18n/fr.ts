@@ -177,6 +177,12 @@ export const fr: Messages = {
     unsupported_format: 'Ce fichier n’est pas un modèle GGUF.',
     incomplete_model:
       'Ce fichier ne contient qu’une partie d’un modèle et ne peut pas discuter seul. Choisissez le fichier principal du modèle.',
+    missing_model_file:
+      'Il manque un fichier dans le dossier de ce modèle. Son nom est dans les journaux : téléchargez à nouveau le modèle.',
+    unsupported_architecture:
+      'LibrIA ne sait pas encore faire tourner ce type de modèle (son architecture n’est pas prise en charge).',
+    not_enough_memory:
+      'Pas assez de mémoire libre pour charger ce modèle. Fermez d’autres programmes, ou choisissez un modèle plus petit.',
     no_model_loaded: 'Choisissez d’abord un modèle.',
     context_too_long: 'La conversation est trop longue pour ce modèle.',
     missing_chat_template:

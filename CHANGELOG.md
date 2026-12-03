@@ -22,6 +22,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and llama.cpp's engine run; its rules that need a chat model are
   ignored for llama.cpp unless `just test-model` runs them.
 
+- `libria-candle`, the inference adapter for safetensors models, with
+  candle (ADR 0001): Qwen2 and Qwen2.5 models, the chat template of the
+  model run with minijinja, the model's folder checked file by file
+  before it loads, and a model refused when it needs more memory than
+  the computer has to spare. CPU by default, `cuda` and `metal`
+  features. It runs the engine contract; `just test-safetensors` runs
+  its rules that need a real model. The desktop app does not use it yet.
+- The `InferenceError` port gains `MissingModelFile` (naming the file a
+  model's folder lacks), `UnsupportedArchitecture` (naming it) and
+  `NotEnoughMemory` (with the bytes needed and free); the desktop app
+  reports them with error codes of their own (`missing_model_file`,
+  `unsupported_architecture`, `not_enough_memory`), translated, their
+  details in the log.
+
 ### Changed
 
 - The desktop app loads models through the engine registry, with

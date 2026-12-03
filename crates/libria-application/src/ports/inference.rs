@@ -62,6 +62,26 @@ pub enum InferenceError {
     /// model it goes with. It cannot write a reply on its own.
     #[error("the model file holds only part of a model")]
     IncompleteModel,
+    /// The model is a folder that lacks a file it needs. Holds the file's
+    /// name within the folder, such as `tokenizer.json` or one part of
+    /// the weights, so that the user can be told which one.
+    #[error("the model folder lacks {0}")]
+    MissingModelFile(String),
+    /// The model's architecture, the family of networks it belongs to, is
+    /// not one this engine runs. Holds its name as the model states it,
+    /// such as `qwen2` or `mamba`.
+    #[error("model architecture {0:?} not supported by this engine")]
+    UnsupportedArchitecture(String),
+    /// The model needs more memory than the computer has to spare, so it
+    /// was not loaded: trying would push everything else out to disk and
+    /// freeze the computer. Both counts are in bytes, the need estimated.
+    #[error("the model needs {needed_bytes} bytes of memory, {available_bytes} are free")]
+    NotEnoughMemory {
+        /// What loading the model and writing a reply would take.
+        needed_bytes: u64,
+        /// What the computer had to spare when the model was to load.
+        available_bytes: u64,
+    },
     /// A reply was asked for before any model was loaded.
     #[error("no model is loaded")]
     NoModelLoaded,

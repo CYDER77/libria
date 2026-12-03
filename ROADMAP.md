@@ -63,8 +63,11 @@ prompt for each item, in the suggested order.
   suggests. To check: Python-style methods used by real templates
   (`.get()`, `tojson`, `dictsort`), the variables they expect
   (`messages`, `add_generation_prompt`, `bos_token`…), and tests on
-  several real templates. A new dependency, so its licence and
-  `cargo deny` come first. Also decide what to send when two user
+  several real templates. `libria-candle` already runs Jinja templates
+  with minijinja (`chat_template.rs`: `trim_blocks` and `lstrip_blocks`
+  as in transformers, Python's methods, `raise_exception`, `tojson`,
+  tested on Qwen2.5's template): share that code rather than write it
+  again. Also decide what to send when two user
   messages follow each other, which many Jinja templates (Gemma,
   Mistral) refuse with `raise_exception`: a conversation ends with the
   user's message after a crash, an engine error or a stop before the
@@ -118,23 +121,25 @@ prompt for each item, in the suggested order.
 them; the spike that backs it is on the `spike/safetensors` branch
 (`spikes/candle-chat`).
 
-- **Run safetensors models with candle.** Approach: a new adapter crate,
-  `libria-candle`, behind `InferenceEngine`. A closed list of
-  architectures, read from `config.json`'s `model_type` and mapped to
-  `candle-transformers`' implementations: `qwen2` first, then one family
-  at a time, each with a real-model test; any other is refused with an
-  error of its own. F16 weights on the CPU (F32 for a family whose
-  activations overflow F16), memory-mapped (one justified `unsafe`
-  block). The adapter owns the generation loop: tokenizer, sampling, stop
-  tokens from `generation_config.json`, chunks that hold back incomplete
-  UTF-8, a stop between two tokens. The chat template is rendered with
-  minijinja, the same code as the item "Run the model's Jinja chat
-  template". rayon's global thread pool is sized once, one thread per
-  physical core (12 threads gave 21 tokens a second, the default 24 gave
-  12). The memory-fit estimate counts the weights in F16, plus the file
-  while it loads. On the CPU such a model runs about four times slower
-  than its Q4_K_M GGUF, which the user should be told. LoRA adapters
-  (milestone 6) are merged at load time, as the spike does.
+- **Run safetensors models in the desktop app.** `libria-candle` runs
+  them (ADR 0001) behind `InferenceEngine`, with a closed list of
+  architectures (`qwen2` so far), the chat template run by minijinja and
+  a memory check before loading; the desktop app does not register it
+  yet, since the library cannot hold a folder before "Models that are
+  folders". What is left, with that item: register `CandleEngine` for
+  `ModelFormat::Safetensors` in `system.rs`, given `MachineMemory`; have
+  `main.rs` set `RAYON_NUM_THREADS` to the physical core count in its
+  unsafe block, before any thread starts, since candle 0.11.1 otherwise
+  recounts the cores before every matrix product and writes at half
+  speed (17.6 tokens a second against 40 for Qwen2.5-0.5B; this, not the
+  thread count, is what ADR 0001 measured as 12 threads against 24);
+  optimise candle's crates in development builds, as `sha2` is, since
+  unoptimised it writes some 65 times slower under `just dev`; count the
+  weights in F16 in the memory-fit estimate of the file list; tell the
+  user that such a model runs about four times slower than its Q4_K_M
+  GGUF on the CPU. Then one family at a time beyond `qwen2`, each with a
+  real-model test. LoRA adapters (milestone 6) are merged at load time,
+  as the spike does.
 - **Models that are folders.** A safetensors model is a folder:
   `config.json`, `tokenizer.json`, `tokenizer_config.json`,
   `generation_config.json`, and its weights in one or more

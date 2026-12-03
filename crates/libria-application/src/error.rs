@@ -31,6 +31,10 @@ pub enum ApplicationError {
     /// those replies were asked of the model loaded now.
     #[error("a reply is queued or being written with the current model")]
     ModelInUse,
+    /// The model is the one loaded now, which the engine reads from its
+    /// file: another one must be loaded before it leaves the library.
+    #[error("the model is loaded now")]
+    ModelLoaded,
     /// Another model is still loading.
     #[error("a model is already loading")]
     ModelLoading,

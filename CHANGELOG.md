@@ -9,6 +9,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The models screen, in place of the conversations, with two tabs.
+  **Discover** searches Hugging Face once the user stops typing (the
+  most downloaded GGUF repositories while the field is empty), shows each
+  repository's author, downloads, licence and restricted access, and
+  lists its files with their quantization, size and whether they fit in
+  the free memory (fits, tight, too large). **My models** lists the
+  downloads and the models on the computer (size, origin, licence, in
+  use, file missing), loads one, removes one after a confirmation that
+  says whether its file is deleted, and imports a file without loading
+  it.
+- Downloads from the app, one at a time, with progress, speed and time
+  left, pause, resume, retry and cancel; they go on while the user
+  chats, and the top bar shows how far they have gone. Every download
+  first shows the repository's licence, with a link to its page and the
+  reminder that LibrIA's licence does not cover models, and waits for
+  the user to tick that they accept it. Clear messages for no network,
+  restricted access, too little disk space (with the space needed and
+  left), timeouts, rate limits (with the wait when Hugging Face says),
+  missing files, cut connections and damaged files.
+- In `libria-application`: the `SystemMemory` port (with
+  `FakeSystemMemory`); the `downloads` module, whose `DownloadQueue`
+  runs downloads one at a time and carries a pause or cancel signal to
+  the one running; use cases `request_download`, `run_download`,
+  `finish_download`, `cancel_download` and `list_local_models`. The
+  fake downloader's clones share one disk.
+- Commands `list_models`, `remove_model`, `search_models`,
+  `list_model_files`, `list_downloads`, `start_download`,
+  `pause_download`, `resume_download` and `cancel_download`; events
+  `downloads` and `library`; error codes `model_loaded`, `offline`,
+  `timed_out`, `rate_limited`, `repository_not_found`,
+  `remote_file_not_found`, `access_denied`, `catalogue_unavailable`,
+  `network_failure`, `download_storage_failure`,
+  `not_enough_disk_space` and `checksum_mismatch`, translated.
+- `ModelFile::is_split_part`, `DownloadProgress::none`,
+  `RepositoryId::name` and `HubCatalog::page_url`.
+- The desktop app reads the memory to spare with `sysinfo` (MIT), the
+  version `hf-xet` already uses.
+
 - The model catalogue in the domain: `RepositoryId` ("owner/name", whose
   owner is the author), `RemoteModel` (licence, downloads, gated),
   `ModelFile` (name, size, SHA-256), `RemoteFile`, `LocalModel` (a file
@@ -26,16 +64,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cancellation, resumed from its partial file, giving the SHA-256 of
   what it wrote) and `ModelLibrary` (list, add, remove, import a file
   where it is), with in-memory fakes.
-- Use cases `search_models`, `list_model_files`, `download_model`,
-  `remove_local_model` and `import_local_file`. A download is refused
+- Use cases `search_models`, `list_model_files`, `remove_local_model`
+  and `import_local_file`, and the download use cases above. A download is refused
   when the disk cannot hold the bytes still missing, deleted when
   cancelled or when its SHA-256 is not the catalogue's, kept when cut by
   a failure so the next download continues it, and enters the library
   only once complete. Removing a downloaded model deletes its file;
   removing an imported one never does.
 - New application errors `Catalog`, `Download`, `Library`,
-  `NotEnoughDiskSpace` and `ChecksumMismatch`. The desktop app maps them
-  to `internal` until a command can meet them.
+  `NotEnoughDiskSpace`, `ChecksumMismatch` and `ModelLoaded`.
 - `libria-hub`: the model catalogue on the Hugging Face hub, through the
   official `hf-hub` crate (version 1). Search lists GGUF repositories,
   most downloaded first, with their licence and gated status; listing a
@@ -89,18 +126,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Choosing a model file in the app imports it into the library, where it
-  is, then loads it from there: `load_model` takes the path of a model
-  of the library (`model_not_in_library` otherwise), and the use case
-  `load_model` a `LocalModel`. The model's name now comes from the
-  library, no longer from the shell. A refused import leaves the model
-  in use loaded.
+- The model picker (the empty state's button, "Change model") opens the
+  models screen: on Discover while the library is empty, else on My
+  models. `load_model` takes the path of a model of the library
+  (`model_not_in_library` otherwise), and the use case `load_model` a
+  `LocalModel`. The model's name now comes from the library, no longer
+  from the shell.
+- `list_model_files` takes the system memory and the downloader: each
+  file says whether it fits in the memory to spare and how many bytes
+  an earlier download left; the parts of split models are left out.
+  `remove_local_model` refuses the model loaded.
+- `ChatWorker` runs a third thread, for downloads, and `spawn` takes its
+  ports and its events as `WorkerPorts` and `WorkerEvents`. The desktop
+  app opens one Hugging Face client at start-up, for the catalogue and
+  the downloads; if it cannot be set up, the app ends with an error in
+  the log.
 - `ModelLibrary::import` takes the time the file is added and refuses a
   file that is not GGUF (`LibraryError::UnsupportedFormat`);
-  `import_local_file` takes the clock, and `download_model` the clock
-  and the repository's licence. `ModelOrigin::Downloaded` holds the
-  catalogue's file and the licence. `ChatWorker::spawn` takes the model
-  library.
+  `import_local_file` takes the clock. `ModelOrigin::Downloaded` holds
+  the catalogue's file and the licence. `ChatWorker::spawn` takes the
+  model library.
 - The desktop app depends on `libria-hub`. `libria-store` enables
   rusqlite's `fallible_uint` feature, to store file sizes (`u64`).
 

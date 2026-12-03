@@ -39,6 +39,13 @@ The limitations of the current release are listed in the README's
   GGUF header (`model_file.rs` already reads the header's first bytes).
   Decide how to tell an unknown architecture from a damaged file or a
   lack of memory, since llama.cpp only reports that loading failed.
+- **Download models split into several files.** Large models are
+  published as parts named `…-00001-of-00003.gguf`, which llama.cpp
+  loads from the first part once all are side by side. The catalogue's
+  file list leaves the parts out (`ModelFile::is_split_part`), since one
+  part alone cannot be loaded. Approach: list a split model as one
+  choice, its size the sum of its parts, download every part, and add
+  the first one to the library once all are complete.
 - **GPU in the desktop app.** `libria-llama` has `cuda` and `vulkan`
   features, but `libria-desktop` does not forward them, so the app runs
   on the CPU. Forward them as features of the desktop crate (Vulkan is
@@ -88,18 +95,6 @@ The limitations of the current release are listed in the README's
 
 ## Desktop app
 
-- **Error codes for the model catalogue.** The catalogue's errors
-  (`Catalog`, `Download`, `NotEnoughDiskSpace`,
-  `ChecksumMismatch`, and the domain's `InvalidRepositoryId`,
-  `EmptyFileName`, `InvalidChecksum`, `ProgressBeyondTotal`) map to
-  `internal` in `error_code.rs`, since no command runs those use cases
-  yet. Give them codes of their own, in `api.ts` and translated, along
-  with the commands that can meet them. The ports' variants each need
-  their own message: `Offline`, `TimedOut`, `RateLimited` (with the wait
-  when the hub gives one), `RepositoryNotFound` and `NotFound` ("missing
-  or private": without a token the hub does not tell them apart), and
-  `AccessDenied` for a gated repository (accept its terms on the hub;
-  tokens are not supported yet).
 - **A failed load can hide a model that is still loaded.** When the
   engine's pre-check refuses a file (`ModelNotFound`,
   `UnsupportedFormat`), the previous model stays loaded, yet the screen

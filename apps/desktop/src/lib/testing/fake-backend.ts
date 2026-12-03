@@ -1,21 +1,97 @@
-// A Backend for tests: no Tauri, no model. It plays the worker: it keeps
-// conversations, writes one reply at a time while the others wait their
-// turn, and reports each conversation's state as the worker does. Each
-// slow call (load, reply) stays pending until the test settles it, so a
-// test can look at the screen in the middle of a load or of a streamed
-// reply.
+// A Backend for tests: no Tauri, no model, no network. It plays the
+// worker: it keeps conversations, writes one reply at a time while the
+// others wait their turn, and reports each conversation's state as the
+// worker does. Each slow call (load, reply) stays pending until the test
+// settles it, so a test can look at the screen in the middle of a load or
+// of a streamed reply. It also plays the catalogue, the library and the
+// downloads, one at a time, which move on only when the test says.
 
 import type {
   ConversationSummary,
   ConversationView,
+  DownloadFailure,
+  DownloadRequest,
+  DownloadView,
   ErrorCode,
+  FileChoice,
   GenerationState,
   GenerationStateChange,
   LocalModelView,
   MessageView,
+  RemoteModelView,
+  RepositoryFiles,
+  SearchPage,
   StartupProblem,
 } from '../api'
 import type { Backend } from '../backend'
+
+/** A model imported from `path`, as the library gives it. */
+export function importedModel(path: string, sizeBytes = 400_000_000): LocalModelView {
+  return {
+    path,
+    name: path.split('/').pop() ?? path,
+    sizeBytes,
+    addedAt: 0,
+    missing: false,
+    origin: { kind: 'imported' },
+  }
+}
+
+/** A model downloaded from `repository`, as the library gives it. */
+export function downloadedModel(
+  repository: string,
+  file: string,
+  { sizeBytes = 400_000_000, licence = 'apache-2.0' as string | null } = {},
+): LocalModelView {
+  return {
+    path: `/models/${repository}/${file}`,
+    name: file,
+    sizeBytes,
+    addedAt: 0,
+    missing: false,
+    origin: { kind: 'downloaded', repository, file, licence },
+  }
+}
+
+/** A repository of the catalogue, published by its owner under Apache 2.0. */
+export function remoteModel(
+  repository: string,
+  overrides: Partial<RemoteModelView> = {},
+): RemoteModelView {
+  const [author, name] = repository.split('/')
+  return {
+    repository,
+    author,
+    name,
+    licence: 'apache-2.0',
+    downloads: 1_000,
+    gated: false,
+    pageUrl: `https://huggingface.co/${repository}`,
+    ...overrides,
+  }
+}
+
+/** A file of a repository, fitting in memory, never downloaded before. */
+export function fileChoice(
+  name: string,
+  sizeBytes: number,
+  overrides: Partial<FileChoice> = {},
+): FileChoice {
+  return {
+    name,
+    sizeBytes,
+    quantization: null,
+    sha256: 'ab'.repeat(32),
+    memoryFit: 'fits',
+    partialBytes: 0,
+    ...overrides,
+  }
+}
+
+/** Names a download in the records: "owner/name/file". */
+function keyOf(repository: string, file: string): string {
+  return `${repository}/${file}`
+}
 
 interface Pending {
   resolve: () => void
@@ -91,10 +167,44 @@ export class FakeBackend implements Backend {
   lastOnChunk: ((chunk: string) => void) | null = null
   /** The worker's conversations, oldest first. */
   readonly conversations: FakeConversation[] = []
+  /** The models of the library, in the order added. */
+  library: LocalModelView[] = []
+  /** When set, listing the library fails with this code. */
+  libraryFailure: ErrorCode | null = null
+  /** The path of each model it was asked to remove, oldest first. */
+  readonly removals: string[] = []
+  /** When set, every removal is refused with this code. */
+  removeFailure: ErrorCode | null = null
+  /** The repositories of the catalogue, most downloaded first. */
+  catalogue: RemoteModelView[] = []
+  /** How many repositories a page of results holds. */
+  pageSize = 20
+  /** When set, every search fails with this code. */
+  searchFailure: ErrorCode | null = null
+  /** Every search asked, oldest first. */
+  readonly searches: { text: string; after: string | null }[] = []
+  /** The files of each repository, by its id. */
+  readonly repositoryFiles = new Map<string, RepositoryFiles>()
+  /** When set, every listing of files fails with this code. */
+  filesFailure: ErrorCode | null = null
+  /** The repository of each listing of files asked, oldest first. */
+  readonly fileListings: string[] = []
+  /** The downloads not ended, in the order asked: the first one not paused or failed runs. */
+  downloads: DownloadView[] = []
+  /** Every download asked, oldest first. */
+  readonly downloadRequests: DownloadRequest[] = []
+  /** "owner/name/file" of each download paused, oldest first. */
+  readonly pauses: string[] = []
+  /** "owner/name/file" of each download resumed, oldest first. */
+  readonly resumes: string[] = []
+  /** "owner/name/file" of each download cancelled, oldest first. */
+  readonly cancels: string[] = []
 
   #load: Pending | null = null
   #replies: PendingReply[] = []
   #listeners = new Set<(change: GenerationStateChange) => void>()
+  #downloadListeners = new Set<(downloads: DownloadView[]) => void>()
+  #libraryListeners = new Set<() => void>()
   #lastTime = 0
   #stored = 0
 
@@ -142,8 +252,11 @@ export class FakeBackend implements Backend {
     if (this.importFailure !== null) {
       return Promise.reject(this.importFailure)
     }
-    const name = path.split('/').pop() ?? path
-    return Promise.resolve({ path, name })
+    const model = this.library.find((entry) => entry.path === path) ?? importedModel(path)
+    if (!this.library.includes(model)) {
+      this.library.push(model)
+    }
+    return Promise.resolve({ ...model })
   }
 
   loadModel(path: string): Promise<void> {
@@ -163,6 +276,199 @@ export class FakeBackend implements Backend {
   failLoading(code: ErrorCode): void {
     this.#load?.reject(code)
     this.#load = null
+  }
+
+  listModels(): Promise<LocalModelView[]> {
+    if (this.libraryFailure !== null) {
+      return Promise.reject(this.libraryFailure)
+    }
+    return Promise.resolve(this.library.map((model) => ({ ...model })))
+  }
+
+  removeModel(path: string): Promise<void> {
+    this.removals.push(path)
+    if (this.removeFailure !== null) {
+      return Promise.reject(this.removeFailure)
+    }
+    this.library = this.library.filter((model) => model.path !== path)
+    return Promise.resolve()
+  }
+
+  /** Pages of `pageSize` repositories whose id contains `text`; the cursor is a position. */
+  searchModels(text: string, after: string | null): Promise<SearchPage> {
+    this.searches.push({ text, after })
+    if (this.searchFailure !== null) {
+      return Promise.reject(this.searchFailure)
+    }
+    const found = this.catalogue.filter(({ repository }) =>
+      repository.toLowerCase().includes(text.toLowerCase()),
+    )
+    const start = after === null ? 0 : Number(after)
+    const end = start + this.pageSize
+    return Promise.resolve({
+      models: found.slice(start, end).map((model) => ({ ...model })),
+      next: end < found.length ? String(end) : null,
+    })
+  }
+
+  listModelFiles(repository: string): Promise<RepositoryFiles> {
+    this.fileListings.push(repository)
+    if (this.filesFailure !== null) {
+      return Promise.reject(this.filesFailure)
+    }
+    const listed = this.repositoryFiles.get(repository)
+    if (listed === undefined) {
+      return Promise.reject('repository_not_found')
+    }
+    return Promise.resolve(structuredClone(listed))
+  }
+
+  listDownloads(): Promise<DownloadView[]> {
+    return Promise.resolve(this.#downloadsView())
+  }
+
+  /** Queues the download, or resumes it when the worker already has it. */
+  startDownload(file: DownloadRequest): Promise<void> {
+    this.downloadRequests.push(file)
+    const known = this.#download(file.repository, file.name)
+    if (known === undefined) {
+      this.downloads.push({
+        repository: file.repository,
+        file: file.name,
+        sizeBytes: file.sizeBytes,
+        downloadedBytes: 0,
+        licence: file.licence,
+        state: 'queued',
+        failure: null,
+      })
+    } else {
+      known.state = 'queued'
+      known.failure = null
+    }
+    this.#moveOn()
+    return Promise.resolve()
+  }
+
+  pauseDownload(repository: string, file: string): Promise<void> {
+    this.pauses.push(keyOf(repository, file))
+    const download = this.#download(repository, file)
+    if (download !== undefined && ['queued', 'downloading'].includes(download.state)) {
+      download.state = 'paused'
+      this.#moveOn()
+    }
+    return Promise.resolve()
+  }
+
+  resumeDownload(repository: string, file: string): Promise<void> {
+    this.resumes.push(keyOf(repository, file))
+    const download = this.#download(repository, file)
+    if (download !== undefined && ['paused', 'failed'].includes(download.state)) {
+      download.state = 'queued'
+      download.failure = null
+      this.#moveOn()
+    }
+    return Promise.resolve()
+  }
+
+  cancelDownload(repository: string, file: string): Promise<void> {
+    this.cancels.push(keyOf(repository, file))
+    this.downloads = this.downloads.filter(
+      (download) => download.repository !== repository || download.file !== file,
+    )
+    this.#moveOn()
+    return Promise.resolve()
+  }
+
+  /** Reports `downloadedBytes` for the download running. */
+  progressDownload(downloadedBytes: number): void {
+    const running = this.#running()
+    if (running !== undefined) {
+      running.downloadedBytes = downloadedBytes
+      this.pushDownloads()
+    }
+  }
+
+  /**
+   * Ends the download running: its model enters the library, which the
+   * page is told, and the next download starts.
+   */
+  completeDownload(): void {
+    const running = this.#running()
+    if (running === undefined) {
+      return
+    }
+    this.downloads = this.downloads.filter((download) => download !== running)
+    this.library.push(
+      downloadedModel(running.repository, running.file, {
+        sizeBytes: running.sizeBytes,
+        licence: running.licence,
+      }),
+    )
+    this.#moveOn()
+    for (const listener of this.#libraryListeners) {
+      listener()
+    }
+  }
+
+  /** Stops the download running on `failure`; the next one starts. */
+  failDownload(failure: Partial<DownloadFailure> & { code: ErrorCode }): void {
+    const running = this.#running()
+    if (running !== undefined) {
+      running.state = 'failed'
+      running.failure = {
+        neededBytes: null,
+        availableBytes: null,
+        retryAfterSeconds: null,
+        ...failure,
+      }
+      this.#moveOn()
+    }
+  }
+
+  #download(repository: string, file: string): DownloadView | undefined {
+    return this.downloads.find(
+      (download) => download.repository === repository && download.file === file,
+    )
+  }
+
+  #running(): DownloadView | undefined {
+    return this.downloads.find(({ state }) => state === 'downloading')
+  }
+
+  /** Starts the first download waiting, unless one runs, then tells the page. */
+  #moveOn(): void {
+    if (this.#running() === undefined) {
+      const next = this.downloads.find(({ state }) => state === 'queued')
+      if (next !== undefined) {
+        next.state = 'downloading'
+      }
+    }
+    this.pushDownloads()
+  }
+
+  #downloadsView(): DownloadView[] {
+    return structuredClone(this.downloads)
+  }
+
+  /** Tells the page every download not ended, as the worker does after each change. */
+  pushDownloads(): void {
+    for (const listener of this.#downloadListeners) {
+      listener(this.#downloadsView())
+    }
+  }
+
+  onDownloadsChange(handler: (downloads: DownloadView[]) => void): Promise<() => void> {
+    this.#downloadListeners.add(handler)
+    return Promise.resolve(() => {
+      this.#downloadListeners.delete(handler)
+    })
+  }
+
+  onLibraryChange(handler: () => void): Promise<() => void> {
+    this.#libraryListeners.add(handler)
+    return Promise.resolve(() => {
+      this.#libraryListeners.delete(handler)
+    })
   }
 
   /** Starts a conversation, named `conversation-1`, `conversation-2`… */

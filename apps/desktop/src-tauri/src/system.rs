@@ -1,10 +1,11 @@
-//! The real time and the real random ids, behind the application's
-//! [`Clock`] and [`IdGenerator`] ports.
+//! The real time, the real random ids and the real memory, behind the
+//! application's [`Clock`], [`IdGenerator`] and [`SystemMemory`] ports.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use libria_application::ports::{Clock, IdGenerator};
+use libria_application::ports::{Clock, IdGenerator, SystemMemory};
 use libria_domain::{ConversationId, Timestamp};
+use sysinfo::{MemoryRefreshKind, System};
 use uuid::Uuid;
 
 /// Reads the operating system's clock.
@@ -25,6 +26,23 @@ pub struct RandomIds;
 impl IdGenerator for RandomIds {
     fn new_conversation_id(&mut self) -> ConversationId {
         ConversationId::from_uuid(Uuid::new_v4())
+    }
+}
+
+/// Reads how much memory the computer has to spare, through the `sysinfo`
+/// crate, which knows how to ask Linux, macOS and Windows.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MachineMemory;
+
+impl SystemMemory for MachineMemory {
+    fn available_bytes(&self) -> Option<u64> {
+        // A fresh reading each time: the port is asked rarely (when a
+        // repository's files are listed), and reading only the RAM is
+        // quick.
+        let mut system = System::new();
+        system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+        // 0 is what sysinfo gives when the system did not tell.
+        Some(system.available_memory()).filter(|&bytes| bytes > 0)
     }
 }
 
@@ -65,6 +83,13 @@ mod tests {
         let past = Timestamp::from_unix_millis(1_767_225_600_000);
 
         assert!(SystemClock.now() > past);
+    }
+
+    #[test]
+    fn the_machine_has_some_memory_to_spare() {
+        let available = MachineMemory.available_bytes();
+
+        assert!(available.is_some_and(|bytes| bytes > 0), "{available:?}");
     }
 
     #[test]

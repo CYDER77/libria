@@ -47,6 +47,29 @@ impl ModelFile {
     pub fn sha256(&self) -> &Sha256 {
         &self.sha256
     }
+
+    /// Whether the file is one part of a model split into several files,
+    /// as llama.cpp's `gguf-split` names them: "…-00001-of-00003.gguf".
+    /// Such a part cannot be loaded without the others.
+    pub fn is_split_part(&self) -> bool {
+        let file_name = self.name.rsplit('/').next().unwrap_or_default();
+        let lower = file_name.to_ascii_lowercase();
+        let Some(stem) = lower.strip_suffix(".gguf") else {
+            return false;
+        };
+        // From the end: the part count, "of", the part number.
+        let mut pieces = stem.rsplit('-');
+        let count = pieces.next();
+        let of = pieces.next();
+        let number = pieces.next();
+        matches!((number, of, count), (Some(number), Some("of"), Some(count))
+            if is_part_number(number) && is_part_number(count))
+    }
+}
+
+/// Whether `text` is a part number as `gguf-split` writes it: five digits.
+fn is_part_number(text: &str) -> bool {
+    text.len() == 5 && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// A file of the catalogue and the repository it belongs to: what to
@@ -96,6 +119,32 @@ mod tests {
         let file = ModelFile::new("model.gguf", 1, some_sha256()).unwrap();
 
         assert_eq!(file.quantization(), None);
+    }
+
+    #[test]
+    fn a_part_of_a_split_model_is_told_apart_by_its_name() {
+        let parts = [
+            "Llama-3.3-70B-Instruct-Q4_K_M-00001-of-00002.gguf",
+            "Q5_K_M/Qwen3-235B-A22B-00003-of-00004.gguf",
+            "model-00002-OF-00002.GGUF",
+        ];
+        let whole = [
+            "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+            // A folder named like a part says nothing of the file in it.
+            "model-00001-of-00002/model-q4_0.gguf",
+            "model-of-00002.gguf",
+            "model-00001-of-.gguf",
+            "model-1-of-2-q4_0.gguf",
+        ];
+
+        for name in parts {
+            let file = ModelFile::new(name, 1, some_sha256()).unwrap();
+            assert!(file.is_split_part(), "{name}");
+        }
+        for name in whole {
+            let file = ModelFile::new(name, 1, some_sha256()).unwrap();
+            assert!(!file.is_split_part(), "{name}");
+        }
     }
 
     #[test]

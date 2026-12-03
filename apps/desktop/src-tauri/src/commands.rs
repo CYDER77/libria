@@ -1,23 +1,26 @@
 //! The Tauri commands, the frontend's only way into the app. Each one reads
-//! its arguments, hands the request to the [`ChatWorker`] and returns its
-//! outcome; the logic lives in the worker, where it is tested without a
+//! its arguments, hands the request to the [`ChatWorker`] (or, for the
+//! catalogue's searches and listings, to the [`Catalogue`]) and returns
+//! its outcome; the logic lives there, where it is tested without a
 //! window. A conversation is named by its id in text form, as the views
-//! send it.
+//! send it; a download by its repository and file name.
 //!
 //! Every command that waits for the worker is `async` and does its waiting
 //! on Tauri's thread pool for blocking work: a plain command would run on
 //! the main thread and freeze the window meanwhile.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use tauri::State;
 use tauri::async_runtime::spawn_blocking;
 use tauri::ipc::Channel;
 
 use crate::startup::StartupReport;
-use crate::views::parse_id;
+use crate::views::{parse_id, parse_key};
 use crate::{
-    ChatWorker, ConversationSummaryView, ConversationView, ErrorCode, LocalModelView,
+    Catalogue, ChatWorker, ConversationSummaryView, ConversationView, DownloadRequestView,
+    DownloadView, ErrorCode, LocalModelView, RepositoryFilesView, SearchPageView,
     StartupProblemView,
 };
 
@@ -47,6 +50,101 @@ pub async fn import_model(
 pub async fn load_model(path: PathBuf, worker: State<'_, ChatWorker>) -> Result<(), ErrorCode> {
     let worker = worker.inner().clone();
     in_blocking_pool(move || worker.load_model(path)).await
+}
+
+/// Resolves with every model of the library, in the order they were added.
+#[tauri::command]
+pub async fn list_models(worker: State<'_, ChatWorker>) -> Result<Vec<LocalModelView>, ErrorCode> {
+    let worker = worker.inner().clone();
+    in_blocking_pool(move || worker.list_models()).await
+}
+
+/// Takes the model at `path` out of the library, deleting its file when it
+/// was downloaded; refused for the model loaded.
+#[tauri::command]
+pub async fn remove_model(path: PathBuf, worker: State<'_, ChatWorker>) -> Result<(), ErrorCode> {
+    let worker = worker.inner().clone();
+    in_blocking_pool(move || worker.remove_model(path)).await
+}
+
+/// Resolves with one page of the catalogue's repositories whose name
+/// contains `text`, after the cursor `after` gave by the previous page.
+/// Waits for the catalogue, over the network.
+#[tauri::command]
+pub async fn search_models(
+    text: String,
+    after: Option<String>,
+    catalogue: State<'_, Arc<Catalogue>>,
+) -> Result<SearchPageView, ErrorCode> {
+    let catalogue = Arc::clone(catalogue.inner());
+    in_blocking_pool(move || catalogue.search(&text, after)).await
+}
+
+/// Resolves with the files of `repository` ("owner/name"), smallest
+/// first, with whether each fits in memory. Waits for the catalogue, over
+/// the network.
+#[tauri::command]
+pub async fn list_model_files(
+    repository: String,
+    catalogue: State<'_, Arc<Catalogue>>,
+) -> Result<RepositoryFilesView, ErrorCode> {
+    let catalogue = Arc::clone(catalogue.inner());
+    in_blocking_pool(move || catalogue.list_files(&repository)).await
+}
+
+/// Resolves with every download not ended yet, in the order asked.
+#[tauri::command]
+pub async fn list_downloads(worker: State<'_, ChatWorker>) -> Result<Vec<DownloadView>, ErrorCode> {
+    let worker = worker.inner().clone();
+    in_blocking_pool(move || worker.list_downloads()).await
+}
+
+/// Queues the download of the catalogue's `file`, whose licence the user
+/// accepted. Resolves at once; the `downloads` event tells how it goes.
+#[tauri::command]
+pub async fn start_download(
+    file: DownloadRequestView,
+    worker: State<'_, ChatWorker>,
+) -> Result<(), ErrorCode> {
+    let remote = file.file()?;
+    let worker = worker.inner().clone();
+    in_blocking_pool(move || worker.start_download(remote, file.licence)).await
+}
+
+/// Pauses the download of `file` in `repository`, keeping what arrived.
+#[tauri::command]
+pub async fn pause_download(
+    repository: String,
+    file: String,
+    worker: State<'_, ChatWorker>,
+) -> Result<(), ErrorCode> {
+    let key = parse_key(&repository, &file)?;
+    let worker = worker.inner().clone();
+    in_blocking_pool(move || worker.pause_download(key)).await
+}
+
+/// Queues the paused or failed download of `file` in `repository` again.
+#[tauri::command]
+pub async fn resume_download(
+    repository: String,
+    file: String,
+    worker: State<'_, ChatWorker>,
+) -> Result<(), ErrorCode> {
+    let key = parse_key(&repository, &file)?;
+    let worker = worker.inner().clone();
+    in_blocking_pool(move || worker.resume_download(key)).await
+}
+
+/// Cancels the download of `file` in `repository` and deletes what arrived.
+#[tauri::command]
+pub async fn cancel_download(
+    repository: String,
+    file: String,
+    worker: State<'_, ChatWorker>,
+) -> Result<(), ErrorCode> {
+    let key = parse_key(&repository, &file)?;
+    let worker = worker.inner().clone();
+    in_blocking_pool(move || worker.cancel_download(key)).await
 }
 
 /// Starts a new, empty conversation and resolves with it.

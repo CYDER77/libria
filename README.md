@@ -65,6 +65,17 @@ For a first try, this small model is enough on any machine:
 - [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF),
   file `qwen2.5-0.5b-instruct-q4_k_m.gguf` (491 MB, Apache-2.0 licence).
 
+The easiest way is from the app: click **Choose a model…**, search for
+`qwen2.5-0.5b-instruct` in **Discover**, open
+`Qwen/Qwen2.5-0.5B-Instruct-GGUF`, and click **Download** beside the
+`Q4_K_M` file. Each file says whether it fits in your free memory.
+Before downloading, LibrIA shows the model's licence: each model has its
+own, which LibrIA's does not cover. Once downloaded, click **Use** in
+**My models**, and wait for its name to appear in the top bar.
+
+A file you already have works too: **My models**, **Import a file…**,
+then **Use**. To fetch it from the command line:
+
 ```sh
 mkdir -p ~/models
 curl -L -o ~/models/qwen2.5-0.5b-instruct-q4_k_m.gguf \
@@ -73,9 +84,8 @@ curl -L -o ~/models/qwen2.5-0.5b-instruct-q4_k_m.gguf \
 sha256sum ~/models/qwen2.5-0.5b-instruct-q4_k_m.gguf
 ```
 
-In the app, click **Choose a .gguf file…**, pick the file, and wait for
-its name to appear in the top bar. Then write a message: Enter sends,
-Shift+Enter starts a new line, and Stop (or Escape) ends a reply early.
+Then write a message: Enter sends, Shift+Enter starts a new line, and
+Stop (or Escape) ends a reply early.
 
 Your conversations are saved as you go, in
 `~/.local/share/org.libria.desktop/libria.db` on Linux (the [desktop
@@ -98,9 +108,16 @@ Version 0.2.0 is deliberately small. In particular:
   conversation is too long for this model". Start a new conversation to
   go on.
 - **The model is not reloaded at start.** The conversation open last is
-  shown again, but a model must be chosen before writing. The model
-  files you choose are remembered in a library, but no screen shows it
-  yet: choose the file again.
+  shown again, but a model must be chosen before writing: click **Use**
+  beside it in **My models**.
+- **Some models cannot be downloaded from the app.** Models published
+  in several files (`…-00001-of-00003.gguf`) are not listed, and
+  repositories with restricted access, whose terms must be accepted on
+  Hugging Face, are refused: LibrIA cannot use a Hugging Face account
+  yet. Download those yourself and import them.
+- **Downloads are not resumed by themselves after a restart.** What was
+  received is kept for three days: open the file in **Discover** again
+  and click **Resume**.
 - **A crash loses the reply being written.** If LibrIA is killed or
   crashes while the model writes, your message is kept but not the
   reply, and nothing says so; the same happens when the window is closed

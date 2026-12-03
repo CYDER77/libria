@@ -8,6 +8,7 @@ mod downloader;
 mod ids;
 mod inference;
 mod library;
+mod memory;
 mod reply;
 mod repository;
 
@@ -17,5 +18,6 @@ pub use downloader::{DownloadError, DownloadOutcome, DownloadedFile, ModelDownlo
 pub use ids::IdGenerator;
 pub use inference::{InferenceEngine, InferenceError};
 pub use library::{LibraryError, ModelLibrary};
+pub use memory::SystemMemory;
 pub use reply::ReplyListener;
 pub use repository::{ConversationRepository, ConversationSummary, RepositoryError};

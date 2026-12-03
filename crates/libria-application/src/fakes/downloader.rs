@@ -1,5 +1,6 @@
 use std::ops::ControlFlow;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use libria_domain::{DownloadProgress, RemoteFile, Sha256, Timestamp};
 
@@ -14,8 +15,19 @@ use crate::ports::{DownloadError, DownloadOutcome, DownloadedFile, ModelDownload
 /// Files are written in `/downloads/<repository>/<file name>`, with a
 /// `.part` extension while partial. It has no clock: what it writes is
 /// dated at the Unix epoch.
-#[derive(Debug)]
+///
+/// Clones share one disk and one record of calls, as two downloaders on
+/// the same folder would: one can download on a thread while the other
+/// measures or deletes partial files on another.
+#[derive(Debug, Clone)]
 pub struct FakeModelDownloader {
+    // An `Arc<Mutex<…>>` is state shared by every clone, which one thread
+    // at a time may change.
+    state: Arc<Mutex<State>>,
+}
+
+#[derive(Debug)]
+struct State {
     available_space: u64,
     step_bytes: u64,
     on_disk: Vec<OnDisk>,
@@ -46,12 +58,14 @@ impl Default for FakeModelDownloader {
     /// time and finds nothing on disk.
     fn default() -> Self {
         Self {
-            available_space: u64::MAX,
-            step_bytes: 1024 * 1024,
-            on_disk: Vec::new(),
-            served_checksums: Vec::new(),
-            connection_drop: None,
-            download_calls: Vec::new(),
+            state: Arc::new(Mutex::new(State {
+                available_space: u64::MAX,
+                step_bytes: 1024 * 1024,
+                on_disk: Vec::new(),
+                served_checksums: Vec::new(),
+                connection_drop: None,
+                download_calls: Vec::new(),
+            })),
         }
     }
 }
@@ -59,19 +73,15 @@ impl Default for FakeModelDownloader {
 impl FakeModelDownloader {
     /// The same downloader, with `bytes` free on its disk.
     pub fn with_available_space(self, bytes: u64) -> Self {
-        Self {
-            available_space: bytes,
-            ..self
-        }
+        self.lock().available_space = bytes;
+        self
     }
 
     /// The same downloader, fetching `bytes` at a time and reporting the
     /// progress after each step. A step of 0 bytes counts as 1.
     pub fn in_steps_of(self, bytes: u64) -> Self {
-        Self {
-            step_bytes: bytes.max(1),
-            ..self
-        }
+        self.lock().step_bytes = bytes.max(1);
+        self
     }
 
     /// The same downloader, where an earlier download left the first
@@ -83,19 +93,19 @@ impl FakeModelDownloader {
     /// The same downloader, where an earlier download left the first
     /// `bytes` of `file` on disk, last written at `written_at`.
     pub fn with_partial_file_written_at(
-        mut self,
+        self,
         file: &RemoteFile,
         bytes: u64,
         written_at: Timestamp,
     ) -> Self {
-        self.set_on_disk(file, bytes, written_at);
+        self.lock().set_on_disk(file, bytes, written_at);
         self
     }
 
     /// The same downloader, but the content it serves for `file` has this
     /// SHA-256 rather than the catalogue's, as a damaged file would.
-    pub fn serving_content_with(mut self, file: &RemoteFile, sha256: Sha256) -> Self {
-        self.served_checksums.push((file.clone(), sha256));
+    pub fn serving_content_with(self, file: &RemoteFile, sha256: Sha256) -> Self {
+        self.lock().served_checksums.push((file.clone(), sha256));
         self
     }
 
@@ -103,24 +113,19 @@ impl FakeModelDownloader {
     /// with `error` once its file has `at_byte` bytes on disk. Only once:
     /// the downloads after it go through.
     pub fn dropping_connection_at(self, at_byte: u64, error: DownloadError) -> Self {
-        Self {
-            connection_drop: Some((at_byte, error)),
-            ..self
-        }
+        self.lock().connection_drop = Some((at_byte, error));
+        self
     }
 
     /// How many bytes of `file` are on disk: 0 when none, its size once
     /// complete.
     pub fn bytes_on_disk(&self, file: &RemoteFile) -> u64 {
-        self.on_disk
-            .iter()
-            .find(|on_disk| on_disk.file == *file)
-            .map_or(0, |on_disk| on_disk.bytes)
+        self.lock().bytes_on_disk(file)
     }
 
-    /// Every download it was asked for, oldest first.
-    pub fn download_calls(&self) -> &[DownloadCall] {
-        &self.download_calls
+    /// Every download it or its clones were asked for, oldest first.
+    pub fn download_calls(&self) -> Vec<DownloadCall> {
+        self.lock().download_calls.clone()
     }
 
     /// Where `file` is written.
@@ -135,6 +140,31 @@ impl FakeModelDownloader {
         let mut path = Self::path_of(file).into_os_string();
         path.push(".part");
         PathBuf::from(path)
+    }
+
+    /// The shared state. A test that panicked while holding it leaves it
+    /// as it was, which is still worth reading.
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl State {
+    fn bytes_on_disk(&self, file: &RemoteFile) -> u64 {
+        self.on_disk
+            .iter()
+            .find(|on_disk| on_disk.file == *file)
+            .map_or(0, |on_disk| on_disk.bytes)
+    }
+
+    /// The bytes of `file` an unfinished download left; 0 once complete.
+    fn partial_size(&self, file: &RemoteFile) -> u64 {
+        let bytes = self.bytes_on_disk(file);
+        if bytes < file.file.size_bytes() {
+            bytes
+        } else {
+            0
+        }
     }
 
     fn set_on_disk(&mut self, file: &RemoteFile, bytes: u64, written_at: Timestamp) {
@@ -157,17 +187,11 @@ impl FakeModelDownloader {
 
 impl ModelDownloader for FakeModelDownloader {
     fn available_space(&self) -> Result<u64, DownloadError> {
-        Ok(self.available_space)
+        Ok(self.lock().available_space)
     }
 
     fn partial_size(&self, file: &RemoteFile) -> Result<u64, DownloadError> {
-        let bytes = self.bytes_on_disk(file);
-        // A complete file is not a partial one.
-        Ok(if bytes < file.file.size_bytes() {
-            bytes
-        } else {
-            0
-        })
+        Ok(self.lock().partial_size(file))
     }
 
     fn download(
@@ -176,20 +200,25 @@ impl ModelDownloader for FakeModelDownloader {
         on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
     ) -> Result<DownloadOutcome, DownloadError> {
         let total = file.file.size_bytes();
-        let mut written = self.partial_size(file)?;
-        self.download_calls.push(DownloadCall {
-            file: file.clone(),
-            from_byte: written,
-        });
-        let connection_drop = self.connection_drop.take();
+        let (mut written, step_bytes, connection_drop) = {
+            let mut state = self.lock();
+            let written = state.partial_size(file);
+            state.download_calls.push(DownloadCall {
+                file: file.clone(),
+                from_byte: written,
+            });
+            (written, state.step_bytes, state.connection_drop.take())
+        };
         let stop_at = connection_drop
             .as_ref()
             .map_or(total, |(at_byte, _)| (*at_byte).min(total));
         while written < stop_at {
-            written += self.step_bytes.min(stop_at - written);
-            self.set_on_disk(file, written, Timestamp::from_unix_millis(0));
+            written += step_bytes.min(stop_at - written);
+            self.lock()
+                .set_on_disk(file, written, Timestamp::from_unix_millis(0));
             let progress = DownloadProgress::new(written, total)
                 .map_err(|error| DownloadError::Storage(error.to_string()))?;
+            // Called without the lock, so that it may use a clone.
             if on_progress(progress).is_break() {
                 return Ok(DownloadOutcome::Cancelled);
             }
@@ -199,12 +228,12 @@ impl ModelDownloader for FakeModelDownloader {
         }
         Ok(DownloadOutcome::Complete(DownloadedFile {
             path: Self::path_of(file),
-            sha256: self.served_checksum(file),
+            sha256: self.lock().served_checksum(file),
         }))
     }
 
     fn discard(&mut self, file: &RemoteFile) -> Result<(), DownloadError> {
-        self.on_disk.retain(|on_disk| on_disk.file != *file);
+        self.lock().on_disk.retain(|on_disk| on_disk.file != *file);
         Ok(())
     }
 
@@ -215,13 +244,14 @@ impl ModelDownloader for FakeModelDownloader {
         let abandoned = |on_disk: &OnDisk| {
             on_disk.bytes < on_disk.file.file.size_bytes() && on_disk.written_at < cutoff
         };
-        let discarded = self
+        let mut state = self.lock();
+        let discarded = state
             .on_disk
             .iter()
             .filter(|on_disk| abandoned(on_disk))
             .map(|on_disk| Self::partial_path_of(&on_disk.file))
             .collect();
-        self.on_disk.retain(|on_disk| !abandoned(on_disk));
+        state.on_disk.retain(|on_disk| !abandoned(on_disk));
         Ok(discarded)
     }
 }
@@ -287,6 +317,18 @@ mod tests {
 
         assert_eq!(downloader.bytes_on_disk(&remote_file()), 4_000);
         assert_eq!(downloader.partial_size(&remote_file()), Ok(0));
+    }
+
+    #[test]
+    fn clones_share_one_disk_and_one_record_of_calls() {
+        let mut downloader = FakeModelDownloader::default();
+        let mut clone = downloader.clone();
+
+        download(&mut downloader);
+        clone.discard(&remote_file()).unwrap();
+
+        assert_eq!(downloader.bytes_on_disk(&remote_file()), 0);
+        assert_eq!(clone.download_calls().len(), 1);
     }
 
     #[test]

@@ -30,6 +30,18 @@ export const ERROR_CODES = [
   'title_too_long',
   'engine_failure',
   'engine_stopped',
+  'model_loaded',
+  'offline',
+  'timed_out',
+  'rate_limited',
+  'repository_not_found',
+  'remote_file_not_found',
+  'access_denied',
+  'catalogue_unavailable',
+  'network_failure',
+  'download_storage_failure',
+  'not_enough_disk_space',
+  'checksum_mismatch',
   'internal',
 ] as const
 
@@ -44,12 +56,117 @@ export type ErrorCode = (typeof ERROR_CODES)[number]
  */
 export const TITLE_MAX_CHARS = 80
 
+/**
+ * Where a model of the library came from: downloaded from a repository of
+ * the catalogue, with the licence it declared, or imported from a file the
+ * user had. Mirrors `ModelOriginView`.
+ */
+export type ModelOrigin =
+  | { kind: 'downloaded'; repository: string; file: string; licence: string | null }
+  | { kind: 'imported' }
+
 /** A model file of the library. Mirrors `LocalModelView`. */
 export interface LocalModelView {
-  /** Where its file is; names the model in `loadModel`. */
+  /** Where its file is; names the model in `loadModel` and `removeModel`. */
   path: string
   /** The name of its file, to show. */
   name: string
+  sizeBytes: number
+  /** When it entered the library, in milliseconds since the Unix epoch. */
+  addedAt: number
+  /** Whether its file was gone when the library last looked. */
+  missing: boolean
+  origin: ModelOrigin
+}
+
+/** A repository of the catalogue found by a search. Mirrors `RemoteModelView`. */
+export interface RemoteModelView {
+  /** "owner/name": names the repository in the other commands. */
+  repository: string
+  /** Who publishes it: the owner. */
+  author: string
+  /** The repository's own name. */
+  name: string
+  /** The licence it declared, as the catalogue names it ("apache-2.0"). */
+  licence: string | null
+  /** How many times its files were downloaded. */
+  downloads: number
+  /** Whether its publisher asks users to accept terms first. */
+  gated: boolean
+  /** Its page on Hugging Face, where its licence can be read. */
+  pageUrl: string
+}
+
+/** One page of a search. Mirrors `SearchPageView`. */
+export interface SearchPage {
+  models: RemoteModelView[]
+  /** What to send to get the next page; null on the last one. */
+  next: string | null
+}
+
+/** Whether a file is likely to fit in memory. Mirrors `MemoryFitView`. */
+export type MemoryFit = 'fits' | 'tight' | 'too_large'
+
+/** One file of a repository. Mirrors `FileChoiceView`. */
+export interface FileChoice {
+  /** Its path in the repository; names the file in the other commands. */
+  name: string
+  sizeBytes: number
+  /** Its quantization as its name says ("Q4_K_M"), if it says one. */
+  quantization: string | null
+  /** The SHA-256 its content must have, sent back to download it. */
+  sha256: string
+  /** Null when the system did not say how much memory it has. */
+  memoryFit: MemoryFit | null
+  /** The bytes an earlier download left on disk. */
+  partialBytes: number
+}
+
+/** The files of a repository. Mirrors `RepositoryFilesView`. */
+export interface RepositoryFiles {
+  /** The memory the computer had to spare, which the hints are for. */
+  availableMemory: number | null
+  /** Smallest first. */
+  files: FileChoice[]
+}
+
+/** Where a download stands. Mirrors `DownloadStateView`. */
+export type DownloadState = 'queued' | 'downloading' | 'paused' | 'failed'
+
+/** Why a download failed. Mirrors `FailureView`. */
+export interface DownloadFailure {
+  code: ErrorCode
+  /** For too little disk space: the bytes still to download. */
+  neededBytes: number | null
+  /** For too little disk space: the bytes free on the disk. */
+  availableBytes: number | null
+  /** For too many requests: how long Hugging Face asked to wait, if it said. */
+  retryAfterSeconds: number | null
+}
+
+/** A download not ended yet. Mirrors `DownloadView`. */
+export interface DownloadView {
+  repository: string
+  /** The file's path in the repository. */
+  file: string
+  sizeBytes: number
+  /** The bytes on disk so far. */
+  downloadedBytes: number
+  /** The licence the user accepted, if the repository declared one. */
+  licence: string | null
+  state: DownloadState
+  /** Why it stopped, when it failed. */
+  failure: DownloadFailure | null
+}
+
+/** A file to download, as the catalogue gave it. Mirrors `DownloadRequestView`. */
+export interface DownloadRequest {
+  repository: string
+  name: string
+  sizeBytes: number
+  sha256: string
+  /** The licence the repository declared, which the user accepted. */
+  licence: string | null
 }
 
 /** Who wrote a message. Mirrors `RoleView`. */
@@ -145,6 +262,60 @@ export function loadModel(path: string): Promise<void> {
   return invoke('load_model', { path })
 }
 
+/** Every model of the library, in the order they were added. */
+export function listModels(): Promise<LocalModelView[]> {
+  return invoke('list_models')
+}
+
+/**
+ * Takes the model at `path` out of the library, deleting its file when it
+ * was downloaded; refused with `model_loaded` for the model in use.
+ */
+export function removeModel(path: string): Promise<void> {
+  return invoke('remove_model', { path })
+}
+
+/**
+ * One page of the catalogue's GGUF repositories whose name contains
+ * `text`, the most downloaded first; `after` is the previous page's `next`.
+ */
+export function searchModels(text: string, after: string | null): Promise<SearchPage> {
+  return invoke('search_models', { text, after })
+}
+
+/** The files of `repository`, smallest first, with whether each fits in memory. */
+export function listModelFiles(repository: string): Promise<RepositoryFiles> {
+  return invoke('list_model_files', { repository })
+}
+
+/** Every download not ended yet, in the order asked. */
+export function listDownloads(): Promise<DownloadView[]> {
+  return invoke('list_downloads')
+}
+
+/**
+ * Queues the download of `file`, whose licence the user accepted, or
+ * resumes it. Resolves at once: `onDownloadsChange` tells how it goes.
+ */
+export function startDownload(file: DownloadRequest): Promise<void> {
+  return invoke('start_download', { file })
+}
+
+/** Pauses the download of `file` in `repository`, keeping what arrived. */
+export function pauseDownload(repository: string, file: string): Promise<void> {
+  return invoke('pause_download', { repository, file })
+}
+
+/** Queues the paused or failed download of `file` in `repository` again. */
+export function resumeDownload(repository: string, file: string): Promise<void> {
+  return invoke('resume_download', { repository, file })
+}
+
+/** Cancels the download of `file` in `repository` and deletes what arrived. */
+export function cancelDownload(repository: string, file: string): Promise<void> {
+  return invoke('cancel_download', { repository, file })
+}
+
 /** Starts a new, empty conversation. */
 export function createConversation(): Promise<ConversationView> {
   return invoke('create_conversation')
@@ -203,6 +374,26 @@ export function onGenerationStateChange(
   return listen<GenerationStateChange>('generation-state', (event) => handler(event.payload))
 }
 
+/**
+ * Calls `handler` with every download not ended yet, each time one starts,
+ * moves on, stops or ends. Resolves with the function that stops
+ * listening. The event's name mirrors `DOWNLOADS_EVENT` in views.rs.
+ */
+export function onDownloadsChange(
+  handler: (downloads: DownloadView[]) => void,
+): Promise<UnlistenFn> {
+  return listen<DownloadView[]>('downloads', (event) => handler(event.payload))
+}
+
+/**
+ * Calls `handler` each time a download adds a model to the library.
+ * Resolves with the function that stops listening. The event's name
+ * mirrors `LIBRARY_EVENT` in views.rs.
+ */
+export function onLibraryChange(handler: () => void): Promise<UnlistenFn> {
+  return listen('library', () => handler())
+}
+
 /** Asks the user for a GGUF file with the system's file dialog. */
 function chooseModelFile(): Promise<string | null> {
   return open({
@@ -221,6 +412,17 @@ export const tauriBackend: Backend = {
   chooseModelFile,
   importModel,
   loadModel,
+  listModels,
+  removeModel,
+  searchModels,
+  listModelFiles,
+  listDownloads,
+  startDownload,
+  pauseDownload,
+  resumeDownload,
+  cancelDownload,
+  onDownloadsChange,
+  onLibraryChange,
   createConversation,
   listConversations,
   renameConversation,

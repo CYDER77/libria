@@ -5,30 +5,38 @@
 //! reach the frontend as [`ErrorCode`]s, which the UI translates, and each
 //! conversation's state changes as [`GENERATION_STATE_EVENT`] events.
 
+mod catalogue;
 mod commands;
 mod error_code;
 mod logging;
+mod pacing;
 mod startup;
 mod system;
 mod views;
 mod worker;
 
+pub use catalogue::Catalogue;
 pub use error_code::ErrorCode;
 pub use startup::StartupError;
 pub use views::{
-    ConversationSummaryView, ConversationView, GENERATION_STATE_EVENT, GenerationStateView,
-    LocalModelView, MessageView, RoleView, StartupProblemView, StateChangeView,
+    ConversationSummaryView, ConversationView, DOWNLOADS_EVENT, DownloadRequestView,
+    DownloadStateView, DownloadView, FailureView, FileChoiceView, GENERATION_STATE_EVENT,
+    GenerationStateView, LIBRARY_EVENT, LocalModelView, MemoryFitView, MessageView,
+    ModelOriginView, RemoteModelView, RepositoryFilesView, RoleView, SearchPageView,
+    StartupProblemView, StateChangeView,
 };
-pub use worker::{ChatWorker, Shutdown};
+pub use worker::{ChatWorker, Shutdown, WorkerEvents, WorkerPorts};
 
-use libria_application::queue::StateChange;
+use std::sync::Arc;
 use std::time::Duration;
 
+use libria_application::queue::StateChange;
+use libria_hub::{HubCatalog, HubClient, HubDownloader, HubOptions};
 use libria_llama::{LlamaEngine, LlamaSettings};
-use tauri::{App, Emitter, Manager, RunEvent};
+use tauri::{App, AppHandle, Emitter, Manager, RunEvent};
 
 use crate::startup::StartupReport;
-use crate::system::{RandomIds, SystemClock};
+use crate::system::{MachineMemory, RandomIds, SystemClock};
 
 /// How long the app waits, as it closes, for the reply being written to
 /// stop and be recorded. Stopping takes a few milliseconds, except while
@@ -52,6 +60,15 @@ fn start() -> Result<(), StartupError> {
             commands::startup_problem,
             commands::import_model,
             commands::load_model,
+            commands::list_models,
+            commands::remove_model,
+            commands::search_models,
+            commands::list_model_files,
+            commands::list_downloads,
+            commands::start_download,
+            commands::pause_download,
+            commands::resume_download,
+            commands::cancel_download,
             commands::create_conversation,
             commands::list_conversations,
             commands::open_conversation,
@@ -92,28 +109,56 @@ fn start() -> Result<(), StartupError> {
 }
 
 /// Opens the conversations and the library of models, brings the library
-/// up to date with the disk, and starts the worker that keeps them and
-/// runs the model, its state changes sent to the window.
+/// up to date with the disk, sets up the model catalogue, and starts the
+/// worker that keeps them, runs the model and downloads, its changes sent
+/// to the window.
 fn start_worker(app: &App) -> Result<ChatWorker, StartupError> {
     let data_folder = app.path().app_data_dir()?;
     let mut storage = startup::open_storage(&data_folder)?;
-    startup::tidy_library(&mut storage.library, &data_folder);
-    let engine = LlamaEngine::new(LlamaSettings::default());
-    let window = app.handle().clone();
-    let on_state = move |change: StateChange| {
-        // Fails only when the window is gone, and then no one is left to
-        // tell.
-        let _ = window.emit(GENERATION_STATE_EVENT, StateChangeView::from(change));
+    // One connection to the hub for the catalogue and every downloader. It
+    // sends nothing until the user searches or downloads.
+    let client = HubClient::new(&HubOptions::default())?;
+    let models = startup::models_folder(&data_folder, cfg!(debug_assertions));
+    // Several downloaders on the same folder: one fetches files on the
+    // worker's transfer thread while the others measure or delete what
+    // downloads left.
+    let downloader = || HubDownloader::new(client.clone(), &models);
+    startup::tidy_library(&mut storage.library, &mut downloader());
+    let pages = HubCatalog::new(client.clone());
+    app.manage(Arc::new(Catalogue::new(
+        HubCatalog::new(client.clone()),
+        MachineMemory,
+        downloader(),
+        move |repository| pages.page_url(repository),
+    )));
+    let ports = WorkerPorts {
+        engine: Box::new(LlamaEngine::new(LlamaSettings::default())),
+        repository: Box::new(storage.conversations),
+        library: Box::new(storage.library),
+        clock: Box::new(SystemClock),
+        ids: Box::new(RandomIds),
+        transfers: Box::new(downloader()),
+        downloads: Box::new(downloader()),
     };
-    ChatWorker::spawn(
-        engine,
-        storage.conversations,
-        storage.library,
-        SystemClock,
-        RandomIds,
-        on_state,
-    )
-    .map_err(StartupError::Worker)
+    ChatWorker::spawn(ports, window_events(app.handle())).map_err(StartupError::Worker)
+}
+
+/// The worker's events, each sent to the window as the event the page
+/// listens to. Sending fails only when the window is gone, and then no one
+/// is left to tell.
+fn window_events(app: &AppHandle) -> WorkerEvents {
+    let (states, downloads, library) = (app.clone(), app.clone(), app.clone());
+    WorkerEvents {
+        on_state: Box::new(move |change: StateChange| {
+            let _ = states.emit(GENERATION_STATE_EVENT, StateChangeView::from(change));
+        }),
+        on_downloads: Box::new(move |list: Vec<DownloadView>| {
+            let _ = downloads.emit(DOWNLOADS_EVENT, list);
+        }),
+        on_library: Box::new(move || {
+            let _ = library.emit(LIBRARY_EVENT, ());
+        }),
+    }
 }
 
 /// Has the worker record the reply being written and close the

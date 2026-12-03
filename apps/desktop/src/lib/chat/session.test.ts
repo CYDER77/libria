@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { readStored } from '../storage'
-import { CONVERSATION_ID, FakeBackend } from '../testing/fake-backend'
+import { CONVERSATION_ID, FakeBackend, importedModel } from '../testing/fake-backend'
 import { ChatSession, LAST_CONVERSATION_KEY } from './session.svelte'
 
 /** Lets pending promise callbacks run. */
@@ -15,8 +15,12 @@ beforeEach(() => {
   session = new ChatSession(backend)
 })
 
+/** A model of the library, imported from the user's files. */
+const MODEL = importedModel('/home/user/models/qwen2.5-0.5b-instruct-q4_k_m.gguf')
+const OTHER_MODEL = importedModel('/home/user/models/llama-3.2-1b-instruct-q4_k_m.gguf')
+
 async function loadAModel() {
-  const loading = session.chooseModel()
+  const loading = session.useModel(MODEL)
   await flush()
   backend.finishLoading()
   await loading
@@ -32,64 +36,38 @@ async function startSending(text: string): Promise<{ sending: Promise<void> }> {
   return { sending }
 }
 
-describe('choosing a model', () => {
+describe('using a model', () => {
   it('starts with no model, no message and no error', () => {
     expect(session.model).toEqual({ status: 'none' })
     expect(session.messages).toEqual([])
     expect(session.error).toBeNull()
   })
 
-  it('imports the chosen file into the library, then loads it from there', async () => {
-    const loading = session.chooseModel()
+  it('loads the model of the library, without importing it again', async () => {
+    const loading = session.useModel(MODEL)
     await flush()
 
-    expect(backend.imports).toEqual([backend.dialogAnswer])
-    expect(backend.loads).toEqual([backend.dialogAnswer])
+    expect(backend.imports).toEqual([])
+    expect(backend.loads).toEqual([MODEL.path])
 
     backend.finishLoading()
     await loading
   })
 
   it('shows the file name while loading, then the model as ready', async () => {
-    const loading = session.chooseModel()
+    const loading = session.useModel(MODEL)
     await flush()
 
-    expect(backend.loads).toEqual([backend.dialogAnswer])
-    expect(session.model).toEqual({
-      status: 'loading',
-      file: 'qwen2.5-0.5b-instruct-q4_k_m.gguf',
-    })
+    expect(session.model).toEqual({ status: 'loading', file: MODEL.name, path: MODEL.path })
 
     backend.finishLoading()
     await loading
 
-    expect(session.model).toEqual({ status: 'ready', file: 'qwen2.5-0.5b-instruct-q4_k_m.gguf' })
-  })
-
-  it('does nothing when the dialog is cancelled', async () => {
-    backend.dialogAnswer = null
-
-    await session.chooseModel()
-
-    expect(backend.imports).toEqual([])
-    expect(backend.loads).toEqual([])
-    expect(session.model).toEqual({ status: 'none' })
-  })
-
-  it('reports a refused import, loads nothing and keeps the model in use', async () => {
-    await loadAModel()
-    backend.dialogAnswer = '/home/user/notes.txt'
-    backend.importFailure = 'unsupported_format'
-
-    await session.chooseModel()
-
-    expect(session.error).toBe('unsupported_format')
-    expect(backend.loads).toHaveLength(1)
-    expect(session.model).toEqual({ status: 'ready', file: 'qwen2.5-0.5b-instruct-q4_k_m.gguf' })
+    expect(session.model).toEqual({ status: 'ready', file: MODEL.name, path: MODEL.path })
   })
 
   it('reports a failed load and leaves no model', async () => {
-    const loading = session.chooseModel()
+    const loading = session.useModel(MODEL)
     await flush()
     backend.failLoading('unsupported_format')
     await loading
@@ -101,7 +79,7 @@ describe('choosing a model', () => {
   it('cannot choose another model while one is loading or a reply is being written', async () => {
     expect(session.canChooseModel).toBe(true)
 
-    const loading = session.chooseModel()
+    const loading = session.useModel(MODEL)
     await flush()
     expect(session.canChooseModel).toBe(false)
 
@@ -112,31 +90,31 @@ describe('choosing a model', () => {
   })
 
   it('ignores a second choice while a model is loading', async () => {
-    void session.chooseModel()
+    void session.useModel(MODEL)
     await flush()
 
-    void session.chooseModel()
+    void session.useModel(OTHER_MODEL)
     await flush()
 
-    expect(backend.loads).toHaveLength(1)
+    expect(backend.loads).toEqual([MODEL.path])
   })
 
   it('ignores a new choice while a reply is being written, keeping the model', async () => {
     await loadAModel()
     void session.send('Bonjour')
 
-    void session.chooseModel()
+    void session.useModel(OTHER_MODEL)
     await flush()
 
-    expect(backend.loads).toHaveLength(1)
-    expect(session.model).toEqual({ status: 'ready', file: 'qwen2.5-0.5b-instruct-q4_k_m.gguf' })
+    expect(backend.loads).toEqual([MODEL.path])
+    expect(session.model).toEqual({ status: 'ready', file: MODEL.name, path: MODEL.path })
   })
 
   it('reports an unexpected failure as internal', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {})
-    backend.chooseModelFile = () => Promise.reject(new Error('IPC down'))
+    backend.loadModel = () => Promise.reject(new Error('IPC down'))
 
-    await session.chooseModel()
+    await session.useModel(MODEL)
 
     expect(session.error).toBe('internal')
   })
@@ -336,7 +314,7 @@ describe('when the worker cannot answer', () => {
 
 describe('the error banner', () => {
   it('can be dismissed', async () => {
-    const loading = session.chooseModel()
+    const loading = session.useModel(MODEL)
     await flush()
     backend.failLoading('model_not_found')
     await loading

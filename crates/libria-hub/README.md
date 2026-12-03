@@ -8,8 +8,10 @@ hf-hub, reqwest or tokio appears in its public API: callers only see
 `HubClient`, `HubOptions`, `HubCatalog`, `HubDownloader`, `HubError` and
 the ports' own types.
 
-The desktop app only uses its downloader at start-up so far, to delete
-abandoned partial downloads.
+The desktop app searches with `HubCatalog`, downloads with
+`HubDownloader` on a thread of its own, and deletes abandoned partial
+downloads at start-up; `HubCatalog::page_url` gives the address of a
+repository's page, where the user reads its licence.
 
 ## What it does
 

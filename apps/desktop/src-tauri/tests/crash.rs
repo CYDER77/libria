@@ -20,9 +20,11 @@ use std::sync::mpsc;
 use std::time::Duration;
 use std::{env, thread};
 
-use libria_application::fakes::{FakeClock, FakeEngine, FakeIdGenerator, FakeModelLibrary};
+use libria_application::fakes::{
+    FakeClock, FakeEngine, FakeIdGenerator, FakeModelDownloader, FakeModelLibrary,
+};
 use libria_application::ports::{InferenceEngine, InferenceError};
-use libria_desktop::{ChatWorker, MessageView, RoleView};
+use libria_desktop::{ChatWorker, MessageView, RoleView, WorkerEvents, WorkerPorts};
 use libria_domain::{ConversationId, GenerationParams, Message, ModelDescriptor};
 use libria_store::SqliteConversationRepository;
 use tempfile::TempDir;
@@ -64,15 +66,17 @@ impl InferenceEngine for EndlessEngine {
 }
 
 fn worker(engine: impl InferenceEngine + Send + 'static, database: &Path) -> ChatWorker {
-    ChatWorker::spawn(
-        engine,
-        SqliteConversationRepository::open(database).unwrap(),
-        FakeModelLibrary::default(),
-        FakeClock::default(),
-        FakeIdGenerator::default(),
-        |_| {},
-    )
-    .unwrap()
+    let downloader = FakeModelDownloader::default();
+    let ports = WorkerPorts {
+        engine: Box::new(engine),
+        repository: Box::new(SqliteConversationRepository::open(database).unwrap()),
+        library: Box::new(FakeModelLibrary::default()),
+        clock: Box::new(FakeClock::default()),
+        ids: Box::new(FakeIdGenerator::default()),
+        transfers: Box::new(downloader.clone()),
+        downloads: Box::new(downloader),
+    };
+    ChatWorker::spawn(ports, WorkerEvents::default()).unwrap()
 }
 
 fn user(text: &str) -> MessageView {

@@ -1,4 +1,4 @@
-//! The [`ChatWorker`]: the two threads behind the commands.
+//! The [`ChatWorker`]: the three threads behind the commands.
 //!
 //! The *coordinator* thread owns the conversations (repository, clock, id
 //! generator), the library of model files and the [`GenerationQueue`],
@@ -6,26 +6,33 @@
 //! inference engine and only does the slow work: loading a model, writing
 //! a reply. While the engine reads a long conversation or loads a model,
 //! the coordinator keeps listing, opening, renaming, importing and
-//! queueing. The two talk over channels, and each
-//! thread is the only one to touch what it owns, so nothing needs a lock.
+//! queueing. The *transfer* thread owns the downloader that fetches model
+//! files, one at a time, from the [`DownloadQueue`] the coordinator keeps
+//! with the library. The threads talk over channels, and each thread is
+//! the only one to touch what it owns, so nothing needs a lock.
 
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use libria_application::ApplicationError;
+use libria_application::downloads::{
+    DownloadId, DownloadJob, DownloadKey, DownloadQueue, FinishedDownload,
+};
 use libria_application::ports::{
-    Clock, ConversationRepository, IdGenerator, InferenceEngine, InferenceError, LibraryError,
-    ModelLibrary, ReplyListener, RepositoryError,
+    Clock, ConversationRepository, IdGenerator, InferenceEngine, ModelDownloader, ModelLibrary,
+    ReplyListener,
 };
 use libria_application::queue::{GenerationQueue, StateChange};
 use libria_application::use_cases::{self, ReplyJob, WrittenReply};
-use libria_domain::{ConversationId, GenerationParams, LocalModel};
+use libria_domain::{ConversationId, DownloadProgress, GenerationParams, LocalModel, RemoteFile};
 
-use crate::{ConversationSummaryView, ConversationView, ErrorCode, LocalModelView};
+use crate::error_code::code_of;
+use crate::pacing::{PROGRESS_INTERVAL, ProgressPacer};
+use crate::{ConversationSummaryView, ConversationView, DownloadView, ErrorCode, LocalModelView};
 
 /// A handle to the threads that own the inference engine and the
 /// conversations, so that no slow work runs on the thread that draws the
@@ -60,8 +67,8 @@ pub enum Shutdown {
 }
 
 /// What the coordinator is asked: by a handle, each request carrying the
-/// sender on which to post its answer, or by the engine thread, which
-/// reports the end of its work.
+/// sender on which to post its answer, or by the engine and transfer
+/// threads, which report how their work goes.
 enum Request {
     ImportModel {
         path: PathBuf,
@@ -70,6 +77,21 @@ enum Request {
     LoadModel {
         path: PathBuf,
         answer: Answer<()>,
+    },
+    ListModels {
+        answer: Answer<Vec<LocalModelView>>,
+    },
+    RemoveModel {
+        path: PathBuf,
+        answer: Answer<()>,
+    },
+    /// A request about the downloads, answered at once.
+    Download {
+        action: DownloadAction,
+        answer: Answer<()>,
+    },
+    ListDownloads {
+        answer: Answer<Vec<DownloadView>>,
     },
     CreateConversation {
         answer: Answer<ConversationView>,
@@ -112,6 +134,24 @@ enum Request {
     ReplyWritten(WrittenReply<Waiter>),
     /// From the engine thread: it panicked and has stopped.
     EngineStopped,
+    /// From the transfer thread: how far a download has gone.
+    DownloadProgress {
+        id: DownloadId,
+        progress: DownloadProgress,
+    },
+    /// From the transfer thread: a download has stopped.
+    DownloadFinished(FinishedDownload),
+}
+
+/// What the user asks of the downloads.
+enum DownloadAction {
+    Start {
+        file: RemoteFile,
+        licence: Option<String>,
+    },
+    Pause(DownloadKey),
+    Resume(DownloadKey),
+    Cancel(DownloadKey),
 }
 
 /// What the engine thread is asked to do.
@@ -137,39 +177,96 @@ impl ReplyListener for Waiter {
 
     fn on_end(self, outcome: Result<(), ApplicationError>) {
         // Fails only when the handle no longer waits; no one is left to tell.
-        let _ = self.answer.send(outcome.map_err(error_code));
+        let _ = self.answer.send(outcome.map_err(code_of));
+    }
+}
+
+/// The ports the worker's threads own: the engine, on the engine thread;
+/// the downloader that fetches files, on the transfer thread; the others,
+/// on the coordinator thread.
+///
+/// The fields are public because it is plain data. The ports are boxed
+/// trait objects (`Box<dyn …>`) rather than generic parameters: the use
+/// cases take them as `dyn` anyway, and the struct stays readable.
+pub struct WorkerPorts {
+    /// Loads models and writes replies.
+    pub engine: Box<dyn InferenceEngine + Send>,
+    /// Keeps the conversations.
+    pub repository: Box<dyn ConversationRepository + Send>,
+    /// Keeps the list of model files.
+    pub library: Box<dyn ModelLibrary + Send>,
+    /// Tells the time.
+    pub clock: Box<dyn Clock + Send>,
+    /// Makes the conversations' ids.
+    pub ids: Box<dyn IdGenerator + Send>,
+    /// Downloads model files, one at a time.
+    pub transfers: Box<dyn ModelDownloader + Send>,
+    /// Measures and deletes what downloads left on disk while `transfers`
+    /// downloads: it works on the same folder.
+    pub downloads: Box<dyn ModelDownloader + Send>,
+}
+
+/// Where the worker tells the window what changed, each on the
+/// coordinator thread. [`WorkerEvents::default`] tells no one.
+pub struct WorkerEvents {
+    /// Hears every change of a conversation's generation state.
+    pub on_state: Box<dyn FnMut(StateChange) + Send>,
+    /// Hears the whole list of downloads each time one of them changes.
+    pub on_downloads: Box<dyn FnMut(Vec<DownloadView>) + Send>,
+    /// Hears that a download added a model to the library.
+    pub on_library: Box<dyn FnMut() + Send>,
+}
+
+impl Default for WorkerEvents {
+    fn default() -> Self {
+        Self {
+            on_state: Box::new(|_| {}),
+            on_downloads: Box::new(|_| {}),
+            on_library: Box::new(|| {}),
+        }
     }
 }
 
 impl ChatWorker {
-    /// Starts the coordinator thread, which takes the repository, clock
-    /// and id generator that keep the conversations, and the library of
-    /// model files, and the engine thread, which takes the engine.
-    /// `on_state` hears every change of a conversation's generation state,
-    /// on the coordinator thread. Fails only when the operating system
-    /// cannot start a thread.
-    pub fn spawn(
-        engine: impl InferenceEngine + Send + 'static,
-        repository: impl ConversationRepository + Send + 'static,
-        library: impl ModelLibrary + Send + 'static,
-        clock: impl Clock + Send + 'static,
-        ids: impl IdGenerator + Send + 'static,
-        on_state: impl FnMut(StateChange) + Send + 'static,
-    ) -> io::Result<Self> {
+    /// Starts the coordinator thread, which takes the ports that keep the
+    /// conversations, the library of model files and what downloads left;
+    /// the engine thread, which takes the engine; and the transfer thread,
+    /// which takes the downloader that fetches files. `events` hears what
+    /// changes, on the coordinator thread. Fails only when the operating
+    /// system cannot start a thread.
+    pub fn spawn(ports: WorkerPorts, events: WorkerEvents) -> io::Result<Self> {
+        let WorkerPorts {
+            engine,
+            repository,
+            library,
+            clock,
+            ids,
+            transfers,
+            downloads,
+        } = ports;
         let (requests, inbox) = mpsc::channel();
         let (jobs, engine_inbox) = mpsc::channel();
         let reports = requests.clone();
         thread::Builder::new()
             .name("libria-engine".to_owned())
-            .spawn(move || run_engine(Box::new(engine), engine_inbox, reports))?;
+            .spawn(move || run_engine(engine, engine_inbox, reports))?;
+        let (transfer_jobs, transfer_inbox) = mpsc::channel();
+        let reports = requests.clone();
+        thread::Builder::new()
+            .name("libria-download".to_owned())
+            .spawn(move || run_transfers(transfers, transfer_inbox, reports))?;
         let coordinator = Coordinator {
-            repository: Box::new(repository),
-            library: Box::new(library),
-            clock: Box::new(clock),
-            ids: Box::new(ids),
+            repository,
+            library,
+            clock,
+            ids,
             queue: GenerationQueue::new(),
             engine: jobs,
-            on_state: Box::new(on_state),
+            model_path: None,
+            downloads: DownloadQueue::new(),
+            downloader: downloads,
+            transfers: transfer_jobs,
+            events,
             closing: None,
         };
         thread::Builder::new()
@@ -192,6 +289,55 @@ impl ChatWorker {
     /// queued or being written.
     pub fn load_model(&self, path: PathBuf) -> Result<(), ErrorCode> {
         self.ask(|answer| Request::LoadModel { path, answer })
+    }
+
+    /// Every model of the library, in the order they were added, those
+    /// whose file was missing included.
+    pub fn list_models(&self) -> Result<Vec<LocalModelView>, ErrorCode> {
+        self.ask(|answer| Request::ListModels { answer })
+    }
+
+    /// Takes the model at `path` out of the library, deleting its file
+    /// when it was downloaded. Refused with [`ErrorCode::ModelLoaded`] for
+    /// the model loaded, or being loaded.
+    pub fn remove_model(&self, path: PathBuf) -> Result<(), ErrorCode> {
+        self.ask(|answer| Request::RemoveModel { path, answer })
+    }
+
+    /// Every download not ended yet, in the order they were asked.
+    pub fn list_downloads(&self) -> Result<Vec<DownloadView>, ErrorCode> {
+        self.ask(|answer| Request::ListDownloads { answer })
+    }
+
+    /// Queues the download of `file`, of a repository published under
+    /// `licence`, which the user accepted; or resumes it when it is paused
+    /// or failed. Returns at once: the file is fetched on the transfer
+    /// thread, one at a time, and enters the library once complete.
+    pub fn start_download(
+        &self,
+        file: RemoteFile,
+        licence: Option<String>,
+    ) -> Result<(), ErrorCode> {
+        self.download(DownloadAction::Start { file, licence })
+    }
+
+    /// Pauses the download of `key`, keeping what arrived.
+    pub fn pause_download(&self, key: DownloadKey) -> Result<(), ErrorCode> {
+        self.download(DownloadAction::Pause(key))
+    }
+
+    /// Queues the paused or failed download of `key` again.
+    pub fn resume_download(&self, key: DownloadKey) -> Result<(), ErrorCode> {
+        self.download(DownloadAction::Resume(key))
+    }
+
+    /// Cancels the download of `key` and deletes what arrived.
+    pub fn cancel_download(&self, key: DownloadKey) -> Result<(), ErrorCode> {
+        self.download(DownloadAction::Cancel(key))
+    }
+
+    fn download(&self, action: DownloadAction) -> Result<(), ErrorCode> {
+        self.ask(|answer| Request::Download { action, answer })
     }
 
     /// Starts a new, empty conversation and returns it.
@@ -282,10 +428,6 @@ impl ChatWorker {
 }
 
 /// What lives on the coordinator thread.
-///
-/// The ports are boxed trait objects (`Box<dyn …>`) rather than generic
-/// parameters: the use cases take them as `dyn` anyway, and the struct
-/// stays readable with all of them.
 struct Coordinator {
     repository: Box<dyn ConversationRepository + Send>,
     library: Box<dyn ModelLibrary + Send>,
@@ -294,14 +436,22 @@ struct Coordinator {
     queue: GenerationQueue<Waiter>,
     /// Where jobs for the engine thread are posted.
     engine: Sender<EngineJob>,
-    on_state: Box<dyn FnMut(StateChange) + Send>,
+    /// The path of the model loaded, or being loaded: it may not leave the
+    /// library meanwhile.
+    model_path: Option<PathBuf>,
+    downloads: DownloadQueue,
+    /// Measures and deletes what downloads left, here.
+    downloader: Box<dyn ModelDownloader + Send>,
+    /// Where downloads are posted for the transfer thread.
+    transfers: Sender<DownloadJob>,
+    events: WorkerEvents,
     /// Set once the app closes: who waits for the worker to be done.
     closing: Option<Sender<()>>,
 }
 
 impl Coordinator {
-    /// Handles requests one at a time, starting the next reply and pushing
-    /// the state changes after each, until the engine thread has stopped or
+    /// Handles requests one at a time, starting the next reply and the next
+    /// download and pushing what changed after each, until the engine thread has stopped or
     /// the app closes and no reply is being written any more. Leaving drops
     /// every waiting handle, which then hears [`ErrorCode::EngineStopped`],
     /// and closes the repository.
@@ -311,12 +461,17 @@ impl Coordinator {
                 break;
             }
             self.handle(request);
-            // Once closing, no new reply starts.
+            // Once closing, no new reply nor download starts.
             if self.closing.is_none() {
                 self.start_next_reply();
+                self.start_next_download();
             }
             for change in self.queue.take_state_changes() {
-                (self.on_state)(change);
+                (self.events.on_state)(change);
+            }
+            if self.downloads.take_changed() {
+                let views = self.download_views();
+                (self.events.on_downloads)(views);
             }
             if self.closing.is_some() && !self.queue.is_writing() {
                 break;
@@ -342,8 +497,33 @@ impl Coordinator {
             Request::LoadModel { path, answer } => self.load_model(&path, answer),
             Request::ModelLoaded { outcome, answer } => {
                 self.queue.end_model_load();
-                let _ = answer.send(outcome.map_err(error_code));
+                if outcome.is_err() {
+                    // A failed load may have freed the model before it.
+                    self.model_path = None;
+                }
+                let _ = answer.send(outcome.map_err(code_of));
             }
+            Request::ListModels { answer } => {
+                let _ = answer.send(self.list_models());
+            }
+            Request::RemoveModel { path, answer } => {
+                let removed = use_cases::remove_local_model(
+                    self.library.as_mut(),
+                    &path,
+                    self.model_path.as_deref(),
+                );
+                let _ = answer.send(removed.map_err(code_of));
+            }
+            Request::Download { action, answer } => {
+                let _ = answer.send(self.act_on_download(action));
+            }
+            Request::ListDownloads { answer } => {
+                let _ = answer.send(Ok(self.download_views()));
+            }
+            Request::DownloadProgress { id, progress } => {
+                self.downloads.report_progress(id, progress);
+            }
+            Request::DownloadFinished(finished) => self.finish_download(finished),
             Request::CreateConversation { answer } => {
                 let _ = answer.send(self.create_conversation());
             }
@@ -355,12 +535,12 @@ impl Coordinator {
             }
             Request::RenameConversation { id, title, answer } => {
                 let renamed = use_cases::rename_conversation(self.repository.as_mut(), id, &title);
-                let _ = answer.send(renamed.map_err(error_code));
+                let _ = answer.send(renamed.map_err(code_of));
             }
             Request::DeleteConversation { id, answer } => {
                 let deleted =
                     use_cases::delete_conversation(self.repository.as_mut(), &mut self.queue, id);
-                let _ = answer.send(deleted.map_err(error_code));
+                let _ = answer.send(deleted.map_err(code_of));
             }
             Request::SendMessage { id, text, waiter } => use_cases::submit_message(
                 &mut self.queue,
@@ -391,7 +571,7 @@ impl Coordinator {
 
     fn import_model(&mut self, path: &Path) -> Result<LocalModelView, ErrorCode> {
         let model = use_cases::import_local_file(self.library.as_mut(), self.clock.as_ref(), path)
-            .map_err(error_code)?;
+            .map_err(code_of)?;
         Ok(LocalModelView::from(&model))
     }
 
@@ -401,7 +581,7 @@ impl Coordinator {
         match self.model_to_load(path) {
             Ok(model) => self.to_engine(EngineJob::Load { model, answer }),
             Err(refused) => {
-                let _ = answer.send(Err(error_code(refused)));
+                let _ = answer.send(Err(code_of(refused)));
             }
         }
     }
@@ -412,6 +592,7 @@ impl Coordinator {
     fn model_to_load(&mut self, path: &Path) -> Result<LocalModel, ApplicationError> {
         let model = use_cases::find_local_model(self.library.as_ref(), path)?;
         self.queue.begin_model_load()?;
+        self.model_path = Some(path.to_owned());
         Ok(model)
     }
 
@@ -434,13 +615,70 @@ impl Coordinator {
         let _ = self.engine.send(job);
     }
 
+    fn list_models(&self) -> Result<Vec<LocalModelView>, ErrorCode> {
+        let models = use_cases::list_local_models(self.library.as_ref()).map_err(code_of)?;
+        Ok(models.iter().map(LocalModelView::from).collect())
+    }
+
+    fn act_on_download(&mut self, action: DownloadAction) -> Result<(), ErrorCode> {
+        match action {
+            DownloadAction::Start { file, licence } => {
+                use_cases::request_download(
+                    &mut self.downloads,
+                    self.downloader.as_ref(),
+                    file,
+                    licence,
+                );
+            }
+            DownloadAction::Pause(key) => self.downloads.pause(&key),
+            DownloadAction::Resume(key) => self.downloads.resume(&key),
+            DownloadAction::Cancel(key) => {
+                use_cases::cancel_download(&mut self.downloads, self.downloader.as_mut(), &key)
+                    .map_err(code_of)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Hands the next download to the transfer thread, when it is free and
+    /// one waits.
+    fn start_next_download(&mut self) {
+        if let Some(job) = self.downloads.start_next() {
+            // Fails only when the transfer thread has stopped, which it
+            // does only once this coordinator is gone.
+            let _ = self.transfers.send(job);
+        }
+    }
+
+    /// Records how a download ended; a complete one has entered the
+    /// library, which the window is told.
+    fn finish_download(&mut self, finished: FinishedDownload) {
+        if let Some(error) = finished.error() {
+            // Logs the details its code drops.
+            code_of(error.clone());
+        }
+        let added = use_cases::finish_download(
+            &mut self.downloads,
+            self.library.as_mut(),
+            self.clock.as_ref(),
+            finished,
+        );
+        if added.is_some() {
+            (self.events.on_library)();
+        }
+    }
+
+    fn download_views(&self) -> Vec<DownloadView> {
+        self.downloads.downloads().map(DownloadView::from).collect()
+    }
+
     fn create_conversation(&mut self) -> Result<ConversationView, ErrorCode> {
         let conversation = use_cases::create_conversation(
             self.repository.as_mut(),
             self.clock.as_ref(),
             self.ids.as_mut(),
         )
-        .map_err(error_code)?;
+        .map_err(code_of)?;
         Ok(ConversationView::new(
             &conversation,
             self.queue.state(conversation.id()),
@@ -448,8 +686,7 @@ impl Coordinator {
     }
 
     fn list_conversations(&self) -> Result<Vec<ConversationSummaryView>, ErrorCode> {
-        let summaries =
-            use_cases::list_conversations(self.repository.as_ref()).map_err(error_code)?;
+        let summaries = use_cases::list_conversations(self.repository.as_ref()).map_err(code_of)?;
         Ok(summaries
             .iter()
             .map(|summary| ConversationSummaryView::new(summary, self.queue.state(summary.id)))
@@ -458,8 +695,40 @@ impl Coordinator {
 
     fn open_conversation(&self, id: ConversationId) -> Result<ConversationView, ErrorCode> {
         let conversation =
-            use_cases::open_conversation(self.repository.as_ref(), id).map_err(error_code)?;
+            use_cases::open_conversation(self.repository.as_ref(), id).map_err(code_of)?;
         Ok(ConversationView::new(&conversation, self.queue.state(id)))
+    }
+}
+
+/// The transfer thread: runs each download in turn and reports its
+/// progress and its end to the coordinator.
+fn run_transfers(
+    mut downloader: Box<dyn ModelDownloader + Send>,
+    jobs: Receiver<DownloadJob>,
+    coordinator: Sender<Request>,
+) {
+    for job in jobs {
+        let id = job.id();
+        let mut pacer = ProgressPacer::every(PROGRESS_INTERVAL);
+        // Reporting fails only when the coordinator has stopped; the
+        // download ends all the same, and the next send says so.
+        let report = |progress| {
+            let _ = coordinator.send(Request::DownloadProgress { id, progress });
+        };
+        let finished = use_cases::run_download(downloader.as_mut(), job, &mut |progress| {
+            if let Some(due) = pacer.offer(progress, Instant::now()) {
+                report(due);
+            }
+        });
+        if let Some(last) = pacer.take_held() {
+            report(last);
+        }
+        if coordinator
+            .send(Request::DownloadFinished(finished))
+            .is_err()
+        {
+            return;
+        }
     }
 }
 
@@ -498,46 +767,36 @@ fn do_job(engine: &mut dyn InferenceEngine, job: EngineJob) -> Request {
     }
 }
 
-/// The code of a failed use case. A failure of the engine or of the
-/// storage carries details that the code drops, so they are written to the
-/// log first.
-fn error_code(error: ApplicationError) -> ErrorCode {
-    match &error {
-        ApplicationError::Inference(InferenceError::EngineFailure(details)) => {
-            tracing::error!("inference engine failure: {details}");
-        }
-        ApplicationError::Repository(RepositoryError::StorageFailure(details)) => {
-            tracing::error!("conversation storage failure: {details}");
-        }
-        ApplicationError::Library(LibraryError::Storage(details)) => {
-            tracing::error!("model library failure: {details}");
-        }
-        _ => {}
-    }
-    error.into()
-}
-
 #[cfg(test)]
 mod tests {
     use std::ops::ControlFlow;
+    use std::sync::Arc;
+    use std::sync::Mutex;
     use std::sync::mpsc::{Receiver, RecvTimeoutError};
     use std::thread;
     use std::time::Duration;
 
+    use libria_application::downloads::DownloadKey;
     use libria_application::fakes::{
-        FakeClock, FakeConversationRepository, FakeEngine, FakeIdGenerator, FakeModelLibrary,
+        FakeClock, FakeConversationRepository, FakeEngine, FakeIdGenerator, FakeModelDownloader,
+        FakeModelLibrary,
     };
-    use libria_application::ports::ModelLibrary;
+    use libria_application::ports::{
+        DownloadError, DownloadOutcome, InferenceError, ModelLibrary, RepositoryError,
+    };
     use libria_application::queue::GenerationState;
-    use libria_domain::{GenerationParams, Message, ModelDescriptor, Timestamp};
+    use libria_domain::{
+        DownloadProgress, GenerationParams, Message, ModelDescriptor, ModelFile, RemoteFile,
+        RepositoryId, Sha256, Timestamp,
+    };
     use libria_store::{SqliteConversationRepository, SqliteModelLibrary};
     use tempfile::TempDir;
     use uuid::Uuid;
 
     use super::*;
-    use crate::logging::capture::log_of;
+    use crate::views::ModelOriginView;
     use crate::views::parse_id;
-    use crate::{GenerationStateView, MessageView, RoleView};
+    use crate::{DownloadStateView, GenerationStateView, MessageView, RoleView};
 
     /// How long a test waits for a request that should be answered at once.
     const TIME_LIMIT: Duration = Duration::from_secs(5);
@@ -575,19 +834,45 @@ mod tests {
         repository: FakeConversationRepository,
     ) -> (ChatWorker, Receiver<StateChange>) {
         let (sender, states) = mpsc::channel();
-        let worker = ChatWorker::spawn(
-            engine,
-            repository,
-            library(),
-            FakeClock::default(),
-            FakeIdGenerator::default(),
-            move |change| {
+        let events = WorkerEvents {
+            on_state: Box::new(move |change| {
                 // The test may have stopped listening; that is its choice.
                 let _ = sender.send(change);
-            },
-        )
-        .unwrap();
+            }),
+            ..WorkerEvents::default()
+        };
+        let worker = ChatWorker::spawn(ports(engine, repository, library()), events).unwrap();
         (worker, states)
+    }
+
+    /// The ports of a worker driving `engine`, `repository` and `library`,
+    /// with fake time and ids, and a fake downloader with all the space it
+    /// needs.
+    fn ports(
+        engine: impl InferenceEngine + Send + 'static,
+        repository: impl ConversationRepository + Send + 'static,
+        library: impl ModelLibrary + Send + 'static,
+    ) -> WorkerPorts {
+        ports_downloading_with(engine, repository, library, FakeModelDownloader::default())
+    }
+
+    /// The same, with `downloader` and a clone of it, on the same fake
+    /// disk, for downloads.
+    fn ports_downloading_with(
+        engine: impl InferenceEngine + Send + 'static,
+        repository: impl ConversationRepository + Send + 'static,
+        library: impl ModelLibrary + Send + 'static,
+        downloader: impl ModelDownloader + Clone + Send + 'static,
+    ) -> WorkerPorts {
+        WorkerPorts {
+            engine: Box::new(engine),
+            repository: Box::new(repository),
+            library: Box::new(library),
+            clock: Box::new(FakeClock::default()),
+            ids: Box::new(FakeIdGenerator::default()),
+            transfers: Box::new(downloader.clone()),
+            downloads: Box::new(downloader),
+        }
     }
 
     fn worker_with(engine: FakeEngine, repository: FakeConversationRepository) -> ChatWorker {
@@ -1118,6 +1403,10 @@ mod tests {
             LocalModelView {
                 path: "/home/me/Downloads/llama.gguf".to_owned(),
                 name: "llama.gguf".to_owned(),
+                size_bytes: 64,
+                added_at: 0,
+                missing: false,
+                origin: ModelOriginView::Imported,
             }
         );
         assert_eq!(worker.load_model(file_to_import()), Ok(()));
@@ -1161,39 +1450,6 @@ mod tests {
         });
 
         assert!(matches!(imported, Ok(Ok(_))), "{imported:?}");
-    }
-
-    #[test]
-    fn the_details_of_an_engine_failure_are_logged_and_the_code_is_returned() {
-        let failure = InferenceError::EngineFailure("out of memory".to_owned());
-        let mut code = None;
-
-        let log = log_of(|| code = Some(error_code(failure.into())));
-
-        assert_eq!(code, Some(ErrorCode::EngineFailure));
-        assert!(log.contains("out of memory"), "log: {log:?}");
-    }
-
-    #[test]
-    fn the_details_of_a_storage_failure_are_logged_and_the_code_is_returned() {
-        let failure = RepositoryError::StorageFailure("disk full".to_owned());
-        let mut code = None;
-
-        let log = log_of(|| code = Some(error_code(failure.into())));
-
-        assert_eq!(code, Some(ErrorCode::StorageFailure));
-        assert!(log.contains("disk full"), "log: {log:?}");
-    }
-
-    #[test]
-    fn the_details_of_a_library_failure_are_logged_and_the_code_is_returned() {
-        let failure = LibraryError::Storage("database is locked".to_owned());
-        let mut code = None;
-
-        let log = log_of(|| code = Some(error_code(failure.into())));
-
-        assert_eq!(code, Some(ErrorCode::LibraryFailure));
-        assert!(log.contains("database is locked"), "log: {log:?}");
     }
 
     #[test]
@@ -1317,15 +1573,12 @@ mod tests {
     /// A worker driving `engine` and keeping its conversations and its
     /// library in the SQLite file at `path`, as the app does.
     fn worker_on_file(engine: impl InferenceEngine + Send + 'static, path: &Path) -> ChatWorker {
-        ChatWorker::spawn(
+        let ports = ports(
             engine,
             SqliteConversationRepository::open(path).unwrap(),
             SqliteModelLibrary::open(path).unwrap(),
-            FakeClock::default(),
-            FakeIdGenerator::default(),
-            |_| {},
-        )
-        .unwrap()
+        );
+        ChatWorker::spawn(ports, WorkerEvents::default()).unwrap()
     }
 
     /// Sends a message in `conversation` from a thread of its own, and
@@ -1434,5 +1687,325 @@ mod tests {
             worker.list_conversations().map(|_| ()),
             Err(ErrorCode::EngineStopped)
         );
+    }
+
+    // The library and the downloads.
+
+    fn licence() -> Option<String> {
+        Some("apache-2.0".to_owned())
+    }
+
+    /// A 4,000-byte file of the catalogue.
+    fn remote_file() -> RemoteFile {
+        RemoteFile {
+            repository: RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct-GGUF").unwrap(),
+            file: ModelFile::new(
+                "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+                4_000,
+                Sha256::from_hex(&"ab".repeat(32)).unwrap(),
+            )
+            .unwrap(),
+        }
+    }
+
+    fn key() -> DownloadKey {
+        DownloadKey::of(&remote_file())
+    }
+
+    /// A fake downloader fetching 1,000 bytes at a time.
+    fn fake_downloader() -> FakeModelDownloader {
+        FakeModelDownloader::default().in_steps_of(1_000)
+    }
+
+    /// A downloader that waits, after writing each piece of a file and
+    /// before reporting it, until the test lets it through: a download
+    /// stays in progress as long as the test wants. Once the test drops
+    /// its end of the gate, every piece goes through.
+    #[derive(Clone)]
+    struct GatedDownloader {
+        inner: FakeModelDownloader,
+        gate: Arc<Mutex<Receiver<()>>>,
+    }
+
+    impl GatedDownloader {
+        /// The downloader, and the end through which the test lets each
+        /// piece through.
+        fn new(inner: FakeModelDownloader) -> (Self, Sender<()>) {
+            let (open, gate) = mpsc::channel();
+            let downloader = Self {
+                inner,
+                gate: Arc::new(Mutex::new(gate)),
+            };
+            (downloader, open)
+        }
+    }
+
+    impl ModelDownloader for GatedDownloader {
+        fn available_space(&self) -> Result<u64, DownloadError> {
+            self.inner.available_space()
+        }
+
+        fn partial_size(&self, file: &RemoteFile) -> Result<u64, DownloadError> {
+            self.inner.partial_size(file)
+        }
+
+        fn download(
+            &mut self,
+            file: &RemoteFile,
+            on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
+        ) -> Result<DownloadOutcome, DownloadError> {
+            let gate = Arc::clone(&self.gate);
+            self.inner.download(file, &mut |progress| {
+                // A gate left shut for too long ends the wait: the test has
+                // failed, and should not hang.
+                let _ = gate.lock().unwrap().recv_timeout(TIME_LIMIT);
+                on_progress(progress)
+            })
+        }
+
+        fn discard(&mut self, file: &RemoteFile) -> Result<(), DownloadError> {
+            self.inner.discard(file)
+        }
+
+        fn discard_partials_written_before(
+            &mut self,
+            cutoff: Timestamp,
+        ) -> Result<Vec<PathBuf>, DownloadError> {
+            self.inner.discard_partials_written_before(cutoff)
+        }
+    }
+
+    /// What a downloading worker tells the test.
+    struct Heard {
+        /// Each list of downloads pushed.
+        downloads: Receiver<Vec<DownloadView>>,
+        /// Each time a download added a model to the library.
+        library: Receiver<()>,
+    }
+
+    /// A worker, loaded with [`some_model_path`], that downloads through
+    /// `downloader`, and what it tells the test.
+    fn downloading_worker(
+        downloader: impl ModelDownloader + Clone + Send + 'static,
+    ) -> (ChatWorker, Heard) {
+        let (downloads_sender, downloads) = mpsc::channel();
+        let (library_sender, library_changes) = mpsc::channel();
+        let events = WorkerEvents {
+            on_downloads: Box::new(move |list| {
+                let _ = downloads_sender.send(list);
+            }),
+            on_library: Box::new(move || {
+                let _ = library_sender.send(());
+            }),
+            ..WorkerEvents::default()
+        };
+        let ports = ports_downloading_with(
+            FakeEngine::replying(&["Hi"]),
+            FakeConversationRepository::default(),
+            library(),
+            downloader,
+        );
+        let worker = ChatWorker::spawn(ports, events).unwrap();
+        worker.load_model(some_model_path()).unwrap();
+        let heard = Heard {
+            downloads,
+            library: library_changes,
+        };
+        (worker, heard)
+    }
+
+    /// Waits until a list of downloads pushed meets `wanted`, at most
+    /// [`TIME_LIMIT`], and gives it.
+    fn wait_for_downloads(
+        heard: &Heard,
+        wanted: impl Fn(&[DownloadView]) -> bool,
+    ) -> Vec<DownloadView> {
+        loop {
+            match heard.downloads.recv_timeout(TIME_LIMIT) {
+                Ok(list) if wanted(&list) => return list,
+                Ok(_) => {}
+                Err(error) => panic!("the downloads never got there: {error}"),
+            }
+        }
+    }
+
+    /// Whether `list` holds only the download of [`remote_file`], in
+    /// `state`, with `bytes` downloaded when given.
+    fn only(list: &[DownloadView], state: DownloadStateView, bytes: Option<u64>) -> bool {
+        matches!(list, [download] if download.state == state
+            && bytes.is_none_or(|bytes| download.downloaded_bytes == bytes))
+    }
+
+    /// Waits until `condition` holds, at most [`TIME_LIMIT`].
+    fn eventually(condition: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while !condition() {
+            assert!(start.elapsed() < TIME_LIMIT, "the condition never held");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn start_download(worker: &ChatWorker) {
+        worker.start_download(remote_file(), licence()).unwrap();
+    }
+
+    #[test]
+    fn the_library_is_listed_with_each_model() {
+        let (worker, _) = downloading_worker(fake_downloader());
+
+        let models = worker.list_models().unwrap();
+
+        let paths: Vec<_> = models.iter().map(|model| model.path.as_str()).collect();
+        assert_eq!(paths, ["/models/tiny.gguf"]);
+    }
+
+    #[test]
+    fn a_model_leaves_the_library_unless_it_is_the_one_loaded() {
+        let (worker, _) = downloading_worker(fake_downloader());
+        worker.import_model(file_to_import()).unwrap();
+
+        let loaded = worker.remove_model(some_model_path());
+        let other = worker.remove_model(file_to_import());
+
+        assert_eq!(loaded, Err(ErrorCode::ModelLoaded));
+        assert_eq!(other, Ok(()));
+        let paths: Vec<_> = worker
+            .list_models()
+            .unwrap()
+            .into_iter()
+            .map(|model| model.path)
+            .collect();
+        assert_eq!(paths, ["/models/tiny.gguf"]);
+    }
+
+    #[test]
+    fn a_download_runs_beside_the_chat_and_its_model_enters_the_library() {
+        let (worker, heard) = downloading_worker(fake_downloader());
+
+        start_download(&worker);
+
+        heard.library.recv_timeout(TIME_LIMIT).unwrap();
+        let models = worker.list_models().unwrap();
+        assert_eq!(models.len(), 2, "{models:?}");
+        assert_eq!(
+            models[1].origin,
+            ModelOriginView::Downloaded {
+                repository: "Qwen/Qwen2.5-0.5B-Instruct-GGUF".to_owned(),
+                file: "qwen2.5-0.5b-instruct-q4_k_m.gguf".to_owned(),
+                licence: licence(),
+            }
+        );
+        assert_eq!(worker.list_downloads(), Ok(vec![]));
+        wait_for_downloads(&heard, <[DownloadView]>::is_empty);
+    }
+
+    #[test]
+    fn the_downloads_are_pushed_with_their_progress_and_answered_meanwhile() {
+        let (downloader, open) = GatedDownloader::new(fake_downloader());
+        let (worker, heard) = downloading_worker(downloader);
+
+        start_download(&worker);
+        open.send(()).unwrap();
+
+        let list = wait_for_downloads(&heard, |list| {
+            only(list, DownloadStateView::Downloading, Some(1_000))
+        });
+        assert_eq!(list[0].size_bytes, 4_000);
+        assert_eq!(list[0].licence, licence());
+        let listed = within_time_limit({
+            let worker = worker.clone();
+            move || worker.list_downloads()
+        });
+        assert_eq!(listed.unwrap().map(|list| list.len()), Ok(1));
+        drop(open);
+        heard.library.recv_timeout(TIME_LIMIT).unwrap();
+    }
+
+    #[test]
+    fn a_paused_download_keeps_its_bytes_and_continues_from_them_once_resumed() {
+        let disk = fake_downloader();
+        let (downloader, open) = GatedDownloader::new(disk.clone());
+        let (worker, heard) = downloading_worker(downloader);
+        start_download(&worker);
+        open.send(()).unwrap();
+        wait_for_downloads(&heard, |list| {
+            only(list, DownloadStateView::Downloading, Some(1_000))
+        });
+
+        worker.pause_download(key()).unwrap();
+        open.send(()).unwrap();
+        wait_for_downloads(&heard, |list| {
+            only(list, DownloadStateView::Paused, Some(2_000))
+        });
+        assert_eq!(disk.bytes_on_disk(&remote_file()), 2_000);
+
+        worker.resume_download(key()).unwrap();
+        drop(open);
+        heard.library.recv_timeout(TIME_LIMIT).unwrap();
+        assert_eq!(disk.download_calls()[1].from_byte, 2_000);
+    }
+
+    #[test]
+    fn a_cancelled_download_leaves_the_list_and_its_bytes_are_deleted() {
+        let disk = fake_downloader();
+        let (downloader, open) = GatedDownloader::new(disk.clone());
+        let (worker, heard) = downloading_worker(downloader);
+        start_download(&worker);
+        open.send(()).unwrap();
+        wait_for_downloads(&heard, |list| {
+            only(list, DownloadStateView::Downloading, Some(1_000))
+        });
+
+        worker.cancel_download(key()).unwrap();
+        drop(open);
+
+        wait_for_downloads(&heard, <[DownloadView]>::is_empty);
+        eventually(|| disk.bytes_on_disk(&remote_file()) == 0);
+        assert!(heard.library.try_recv().is_err());
+    }
+
+    #[test]
+    fn cancelling_a_paused_download_deletes_its_bytes_at_once() {
+        let disk = fake_downloader();
+        let (downloader, open) = GatedDownloader::new(disk.clone());
+        let (worker, heard) = downloading_worker(downloader);
+        start_download(&worker);
+        open.send(()).unwrap();
+        wait_for_downloads(&heard, |list| {
+            only(list, DownloadStateView::Downloading, Some(1_000))
+        });
+        worker.pause_download(key()).unwrap();
+        open.send(()).unwrap();
+        wait_for_downloads(&heard, |list| {
+            only(list, DownloadStateView::Paused, Some(2_000))
+        });
+
+        worker.cancel_download(key()).unwrap();
+
+        assert_eq!(disk.bytes_on_disk(&remote_file()), 0);
+        assert_eq!(worker.list_downloads(), Ok(vec![]));
+    }
+
+    #[test]
+    fn a_download_without_room_on_disk_fails_with_the_numbers_to_show() {
+        let (worker, heard) = downloading_worker(fake_downloader().with_available_space(1_000));
+
+        start_download(&worker);
+
+        let list = wait_for_downloads(&heard, |list| only(list, DownloadStateView::Failed, None));
+        let failure = list[0].failure.clone().unwrap();
+        assert_eq!(failure.code, ErrorCode::NotEnoughDiskSpace);
+        assert_eq!(failure.needed_bytes, Some(4_000));
+        assert_eq!(failure.available_bytes, Some(1_000));
+    }
+
+    #[test]
+    fn pausing_resuming_or_cancelling_a_download_not_asked_for_does_nothing() {
+        let (worker, _) = downloading_worker(fake_downloader());
+
+        assert_eq!(worker.pause_download(key()), Ok(()));
+        assert_eq!(worker.resume_download(key()), Ok(()));
+        assert_eq!(worker.cancel_download(key()), Ok(()));
+        assert_eq!(worker.list_downloads(), Ok(vec![]));
     }
 }

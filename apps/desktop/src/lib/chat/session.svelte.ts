@@ -25,11 +25,14 @@ import { readStored, store } from '../storage'
 /** Where the conversation open when the app last closed is remembered. */
 export const LAST_CONVERSATION_KEY = 'libria.lastConversation'
 
-/** Where the model stands, as the screen shows it. */
+/**
+ * Where the model stands, as the screen shows it: its file's name, and the
+ * path that names it in the library.
+ */
 export type ModelState =
   | { status: 'none' }
-  | { status: 'loading'; file: string }
-  | { status: 'ready'; file: string }
+  | { status: 'loading'; file: string; path: string }
+  | { status: 'ready'; file: string; path: string }
 
 /** A message as the screen shows it. */
 export interface ChatMessage extends MessageView {
@@ -219,38 +222,18 @@ export class ChatSession {
     }
   }
 
-  /** Asks the user for a model file and loads it, unless that cannot be done now. */
-  async chooseModel(): Promise<void> {
+  /** Loads `model`, from the library, unless another cannot be chosen now. */
+  async useModel(model: LocalModelView): Promise<void> {
     // The worker would refuse it as busy, and the failed load would then
     // claim that no model is loaded while one is still running.
     if (!this.canChooseModel) {
       return
     }
-    try {
-      const path = await this.#backend.chooseModelFile()
-      if (path !== null) {
-        await this.#load(path)
-      }
-    } catch (rejection) {
-      this.#error = errorCode(rejection)
-    }
-  }
-
-  /** Adds the file at `path` to the library, then loads it from there. */
-  async #load(path: string): Promise<void> {
     this.#error = null
-    let model: LocalModelView
-    try {
-      model = await this.#backend.importModel(path)
-    } catch (rejection) {
-      // Nothing was loaded: the model in use, if any, stays.
-      this.#error = errorCode(rejection)
-      return
-    }
-    this.#model = { status: 'loading', file: model.name }
+    this.#model = { status: 'loading', file: model.name, path: model.path }
     try {
       await this.#backend.loadModel(model.path)
-      this.#model = { status: 'ready', file: model.name }
+      this.#model = { status: 'ready', file: model.name, path: model.path }
     } catch (rejection) {
       // A failed load may have freed the previous model: claim none.
       this.#model = { status: 'none' }

@@ -15,6 +15,7 @@ use crate::ports::{LibraryError, ModelLibrary};
 pub struct FakeModelLibrary {
     models: Vec<LocalModel>,
     files: Vec<(PathBuf, Vec<u8>)>,
+    add_failure: Option<LibraryError>,
 }
 
 impl FakeModelLibrary {
@@ -31,6 +32,15 @@ impl FakeModelLibrary {
         let mut content = b"GGUF".to_vec();
         content.resize(size_bytes.max(content.len()), 0);
         self.with_file(path, &content)
+    }
+
+    /// The same library, but every model added is refused with `error`,
+    /// as when its storage cannot be written.
+    pub fn refusing_additions_with(self, error: LibraryError) -> Self {
+        Self {
+            add_failure: Some(error),
+            ..self
+        }
     }
 
     fn position(&self, path: &Path) -> Option<usize> {
@@ -63,6 +73,9 @@ impl ModelLibrary for FakeModelLibrary {
     }
 
     fn add(&mut self, model: &LocalModel) -> Result<(), LibraryError> {
+        if let Some(error) = &self.add_failure {
+            return Err(error.clone());
+        }
         self.store(model);
         Ok(())
     }

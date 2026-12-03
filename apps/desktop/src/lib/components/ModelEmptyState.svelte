@@ -1,6 +1,6 @@
 <!--
-  What the window shows before any model is loaded: an invitation to pick
-  a GGUF file, then the load in progress.
+  What the window shows before any model is loaded: an invitation to
+  choose one, which opens the models screen, then the load in progress.
 -->
 <script lang="ts">
   import type { ModelState } from '../chat/session.svelte'
@@ -9,7 +9,7 @@
   interface Props {
     /** Where the model stands: none yet, or loading. */
     model: ModelState
-    /** Asks for a model file and loads it. */
+    /** Opens the models screen, to download or choose a model. */
     onChooseModel: () => void
   }
 

@@ -22,6 +22,12 @@ impl HubCatalog {
         Self { client }
     }
 
+    /// The address of `repository`'s page on the hub's site, where its
+    /// publisher describes it and states its licence and terms.
+    pub fn page_url(&self, repository: &RepositoryId) -> String {
+        format!("{}/{}", self.client.endpoint(), repository.as_str())
+    }
+
     /// The models of the hub's search, from its first result to the one
     /// at `limit`, most downloaded first.
     fn fetch_models(&self, text: &str, limit: usize) -> Result<Vec<ModelInfo>, Failure> {
@@ -255,6 +261,22 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::HubOptions;
+
+    #[test]
+    fn a_repository_s_page_is_on_the_hub_s_site() {
+        let options = HubOptions {
+            endpoint: "https://huggingface.co/".to_owned(),
+            ..HubOptions::default()
+        };
+        let catalog = HubCatalog::new(HubClient::new(&options).unwrap());
+        let repository = RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct-GGUF").unwrap();
+
+        assert_eq!(
+            catalog.page_url(&repository),
+            "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF"
+        );
+    }
 
     #[test]
     fn the_licence_is_the_tag_that_names_one() {

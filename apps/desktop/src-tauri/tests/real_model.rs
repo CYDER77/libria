@@ -10,8 +10,10 @@
 use std::path::PathBuf;
 use std::sync::mpsc;
 
-use libria_application::fakes::{FakeClock, FakeConversationRepository, FakeIdGenerator};
-use libria_desktop::{ChatWorker, MessageView, RoleView};
+use libria_application::fakes::{
+    FakeClock, FakeConversationRepository, FakeIdGenerator, FakeModelDownloader,
+};
+use libria_desktop::{ChatWorker, MessageView, RoleView, WorkerEvents, WorkerPorts};
 use libria_domain::ConversationId;
 use libria_llama::{LlamaEngine, LlamaSettings};
 use libria_store::SqliteModelLibrary;
@@ -28,15 +30,17 @@ fn loaded_worker() -> (ChatWorker, ConversationId, TempDir) {
     let folder = TempDir::new().unwrap();
     let library = SqliteModelLibrary::open(&folder.path().join("libria.db")).unwrap();
     let engine = LlamaEngine::new(LlamaSettings::default());
-    let worker = ChatWorker::spawn(
-        engine,
-        FakeConversationRepository::default(),
-        library,
-        FakeClock::default(),
-        FakeIdGenerator::default(),
-        |_| {},
-    )
-    .unwrap();
+    let downloader = FakeModelDownloader::default();
+    let ports = WorkerPorts {
+        engine: Box::new(engine),
+        repository: Box::new(FakeConversationRepository::default()),
+        library: Box::new(library),
+        clock: Box::new(FakeClock::default()),
+        ids: Box::new(FakeIdGenerator::default()),
+        transfers: Box::new(downloader.clone()),
+        downloads: Box::new(downloader),
+    };
+    let worker = ChatWorker::spawn(ports, WorkerEvents::default()).unwrap();
     worker.import_model(path.clone()).unwrap();
     worker.load_model(path).unwrap();
     let created = worker.create_conversation().unwrap();

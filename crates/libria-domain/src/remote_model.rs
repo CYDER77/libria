@@ -31,6 +31,12 @@ impl RepositoryId {
         // `new` made sure there is a slash; the fallback is never used.
         self.0.split_once('/').map_or("", |(owner, _)| owner)
     }
+
+    /// The repository's own name: the part after the slash.
+    pub fn name(&self) -> &str {
+        // `new` made sure there is a slash; the fallback is never used.
+        self.0.split_once('/').map_or("", |(_, name)| name)
+    }
 }
 
 /// Whether `part` can be the owner or the name of a repository id: not
@@ -70,11 +76,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_repository_id_keeps_its_text_and_gives_its_owner() {
+    fn a_repository_id_keeps_its_text_and_gives_its_owner_and_name() {
         let id = RepositoryId::new("Qwen/Qwen2.5-7B-Instruct-GGUF").unwrap();
 
         assert_eq!(id.as_str(), "Qwen/Qwen2.5-7B-Instruct-GGUF");
         assert_eq!(id.owner(), "Qwen");
+        assert_eq!(id.name(), "Qwen2.5-7B-Instruct-GGUF");
     }
 
     #[test]

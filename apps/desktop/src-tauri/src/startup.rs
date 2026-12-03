@@ -8,7 +8,7 @@ use libria_application::ports::{
     Clock, LibraryError, ModelDownloader, ModelLibrary, RepositoryError,
 };
 use libria_application::use_cases;
-use libria_hub::{HubClient, HubDownloader, HubOptions};
+use libria_hub::HubError;
 use libria_store::{SqliteConversationRepository, SqliteModelLibrary};
 
 use crate::StartupProblemView;
@@ -46,6 +46,10 @@ pub enum StartupError {
         /// What the store answered.
         source: LibraryError,
     },
+    /// The connection to the model catalogue could not be set up: its
+    /// runtime's thread could not start, or its TLS library failed.
+    #[error(transparent)]
+    Hub(#[from] HubError),
     /// The operating system could not start one of the worker's threads.
     #[error("could not start a worker thread: {0}")]
     Worker(io::Error),
@@ -71,7 +75,7 @@ impl StartupError {
                     path: path.display().to_string(),
                 })
             }
-            Self::Tauri(_) | Self::Worker(_) => None,
+            Self::Tauri(_) | Self::Hub(_) | Self::Worker(_) => None,
         }
     }
 }
@@ -128,20 +132,12 @@ pub(crate) fn open_storage(data_folder: &Path) -> Result<Storage, StartupError> 
 }
 
 /// Brings the library up to date with the disk before the window opens:
-/// marks the models whose file is gone, and deletes the downloads left
-/// unfinished in the models folder of `data_folder` for too long. The app
-/// works without either, so a failure is only logged.
-pub(crate) fn tidy_library(library: &mut dyn ModelLibrary, data_folder: &Path) {
+/// marks the models whose file is gone, and has `downloader` delete the
+/// downloads left unfinished in its folder for too long. The app works
+/// without either, so a failure is only logged.
+pub(crate) fn tidy_library(library: &mut dyn ModelLibrary, downloader: &mut dyn ModelDownloader) {
     check_library(library);
-    // The hub client sends nothing here: the downloader only looks at its
-    // own folder. It is dropped once done.
-    match HubClient::new(&HubOptions::default()) {
-        Ok(client) => {
-            let folder = models_folder(data_folder, cfg!(debug_assertions));
-            discard_abandoned_downloads(&mut HubDownloader::new(client, folder), &SystemClock);
-        }
-        Err(error) => tracing::warn!("could not look for abandoned downloads: {error}"),
-    }
+    discard_abandoned_downloads(downloader, &SystemClock);
 }
 
 /// Marks the models of `library` whose file is gone, and logs each one.
@@ -377,9 +373,11 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_that_cannot_start_is_no_problem_for_the_window_to_show() {
-        let error = StartupError::Worker(io::Error::from(io::ErrorKind::OutOfMemory));
+    fn a_worker_or_a_catalogue_that_cannot_start_is_no_problem_for_the_window_to_show() {
+        let worker = StartupError::Worker(io::Error::from(io::ErrorKind::OutOfMemory));
+        let hub = StartupError::Hub(HubError::Setup("no TLS".to_owned()));
 
-        assert_eq!(error.problem(), None);
+        assert_eq!(worker.problem(), None);
+        assert_eq!(hub.problem(), None);
     }
 }

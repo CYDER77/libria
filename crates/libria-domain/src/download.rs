@@ -22,6 +22,14 @@ impl DownloadProgress {
         })
     }
 
+    /// No byte yet of a file of `total_bytes` bytes.
+    pub fn none(total_bytes: u64) -> Self {
+        Self {
+            downloaded_bytes: 0,
+            total_bytes,
+        }
+    }
+
     /// The bytes on disk so far.
     pub fn downloaded_bytes(self) -> u64 {
         self.downloaded_bytes
@@ -42,6 +50,14 @@ mod tests {
         let progress = DownloadProgress::new(250, 1_000).unwrap();
 
         assert_eq!(progress.downloaded_bytes(), 250);
+        assert_eq!(progress.total_bytes(), 1_000);
+    }
+
+    #[test]
+    fn a_download_not_started_has_no_byte_of_its_file() {
+        let progress = DownloadProgress::none(1_000);
+
+        assert_eq!(progress.downloaded_bytes(), 0);
         assert_eq!(progress.total_bytes(), 1_000);
     }
 

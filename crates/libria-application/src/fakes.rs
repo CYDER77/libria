@@ -8,6 +8,7 @@ mod engine;
 mod ids;
 mod library;
 mod listener;
+mod memory;
 mod repository;
 
 pub use catalog::FakeModelCatalog;
@@ -17,4 +18,5 @@ pub use engine::{FakeEngine, GenerateCall};
 pub use ids::FakeIdGenerator;
 pub use library::FakeModelLibrary;
 pub use listener::FakeReplyListener;
+pub use memory::FakeSystemMemory;
 pub use repository::FakeConversationRepository;

@@ -11,7 +11,7 @@ resolver = "3"
 members = ["crates/*", "apps/desktop/src-tauri"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 # These crates make up one application and are not meant for crates.io.
@@ -24,6 +24,7 @@ libria-domain = { path = "crates/libria-domain" }
 libria-application = { path = "crates/libria-application" }
 libria-llama = { path = "crates/libria-llama" }
 libria-store = { path = "crates/libria-store" }
+libria-hub = { path = "crates/libria-hub" }
 
 # External crates shared by several members, pinned here once.
 # Derives std::error::Error for the typed error enum of each crate.
@@ -37,7 +38,8 @@ uuid = "1.29.3"
 # runs clippy with `-D warnings`, so every "warn" below fails the build.
 [workspace.lints.rust]
 # Unsafe is allowed only in adapter crates, one justified block at a time,
-# through a local `#[allow(unsafe_code)]`. "deny" (not "forbid") keeps that
+# through a local `#[allow(unsafe_code)]`; the one exception is the desktop's
+# `main.rs`, which sets the environment before any thread starts. "deny" (not "forbid") keeps that
 # escape hatch open; domain and application forbid it in their lib.rs.
 unsafe_code = "deny"
 # Every public item needs a doc comment.
@@ -53,3 +55,9 @@ todo = "warn"
 unimplemented = "warn"
 # Each unsafe block must carry a `// SAFETY:` comment saying why it is sound.
 undocumented_unsafe_blocks = "warn"
+
+# SHA-256 is about 40 times slower unoptimised (51 MiB/s against 2 GiB/s):
+# in a development build (`just dev`), finishing or checking a model file
+# of several gigabytes took minutes.
+[profile.dev.package.sha2]
+opt-level = 3

@@ -1,0 +1,201 @@
+// The Discover tab's state and actions: searching the catalogue as the
+// user types, and opening a repository to choose one of its files. Kept
+// out of the components so that it can be tested without rendering.
+//
+// Each search and each listing goes over the network and may answer late:
+// only the answer to the latest request is kept, so an old answer never
+// replaces a newer one.
+
+import { errorCode, type ErrorCode, type FileChoice, type RemoteModelView } from '../api'
+import type { Backend } from '../backend'
+
+/**
+ * How long the user must stop typing before the text is searched: a
+ * search per key would make Hugging Face limit the app's requests.
+ */
+export const SEARCH_DELAY_MS = 300
+
+/** A repository opened to choose a file, while its files are listed and after. */
+export interface OpenedRepository {
+  model: RemoteModelView
+  /** Null until listed, or when the listing failed. */
+  files: FileChoice[] | null
+  /** The memory the hints are for; null until listed, or when the system did not say. */
+  availableMemory: number | null
+  /** Why the listing failed. */
+  error: ErrorCode | null
+}
+
+/** The catalogue as the Discover tab sees it. */
+export class CatalogueSearch {
+  #backend: Backend
+  #text = $state('')
+  /** The text of the results shown; null before the first answer. */
+  #searchedText = $state<string | null>(null)
+  #results = $state<RemoteModelView[]>([])
+  #next = $state<string | null>(null)
+  #searching = $state(false)
+  #error = $state<ErrorCode | null>(null)
+  #opened = $state<OpenedRepository | null>(null)
+  #timer: ReturnType<typeof setTimeout> | undefined
+  /** The text of the latest search asked, to ask it only once. */
+  #requestedText: string | null = null
+  /** Counts the searches, so that only the latest answer is kept. */
+  #searches = 0
+  /** Counts the listings, so that only the latest answer is kept. */
+  #listings = 0
+
+  constructor(backend: Backend) {
+    this.#backend = backend
+  }
+
+  /** The text in the search field, as typed. */
+  get text(): string {
+    return this.#text
+  }
+
+  /** The repositories found, in the catalogue's order: the most downloaded first. */
+  get results(): readonly RemoteModelView[] {
+    return this.#results
+  }
+
+  /** The text the results are for ("" for the most downloaded); null before any. */
+  get searchedText(): string | null {
+    return this.#searchedText
+  }
+
+  /** Whether a search, or the next page, is on its way. */
+  get searching(): boolean {
+    return this.#searching
+  }
+
+  /** Whether the catalogue has more results to give. */
+  get canLoadMore(): boolean {
+    return this.#next !== null && !this.#searching
+  }
+
+  /** Why the last search failed. */
+  get error(): ErrorCode | null {
+    return this.#error
+  }
+
+  /** The repository opened, if any. */
+  get opened(): OpenedRepository | null {
+    return this.#opened
+  }
+
+  /** Shows the most downloaded repositories, unless a search was already made. */
+  async start(): Promise<void> {
+    if (this.#requestedText === null) {
+      await this.#search(this.#text.trim())
+    }
+  }
+
+  /** Takes `text` as typed; it is searched once the user stops typing. */
+  type(text: string): void {
+    this.#text = text
+    clearTimeout(this.#timer)
+    this.#timer = setTimeout(() => {
+      const wanted = text.trim()
+      if (wanted !== this.#requestedText || this.#error !== null) {
+        void this.#search(wanted)
+      }
+    }, SEARCH_DELAY_MS)
+  }
+
+  /** Searches the text typed again, at once. */
+  async retry(): Promise<void> {
+    clearTimeout(this.#timer)
+    await this.#search(this.#text.trim())
+  }
+
+  async #search(text: string): Promise<void> {
+    this.#searches += 1
+    const search = this.#searches
+    this.#requestedText = text
+    this.#searching = true
+    this.#error = null
+    try {
+      const page = await this.#backend.searchModels(text, null)
+      if (search === this.#searches) {
+        this.#results = page.models
+        this.#next = page.next
+      }
+    } catch (rejection) {
+      if (search === this.#searches) {
+        this.#results = []
+        this.#next = null
+        this.#error = errorCode(rejection)
+      }
+    } finally {
+      if (search === this.#searches) {
+        this.#searchedText = text
+        this.#searching = false
+      }
+    }
+  }
+
+  /** Adds the next page of results. */
+  async loadMore(): Promise<void> {
+    const after = this.#next
+    const text = this.#searchedText
+    if (after === null || text === null || this.#searching) {
+      return
+    }
+    this.#searches += 1
+    const search = this.#searches
+    this.#searching = true
+    this.#error = null
+    try {
+      const page = await this.#backend.searchModels(text, after)
+      if (search === this.#searches) {
+        this.#results = [...this.#results, ...page.models]
+        this.#next = page.next
+      }
+    } catch (rejection) {
+      // The results already shown stay; the next page can be asked again.
+      if (search === this.#searches) {
+        this.#error = errorCode(rejection)
+      }
+    } finally {
+      if (search === this.#searches) {
+        this.#searching = false
+      }
+    }
+  }
+
+  /** Opens `model` and lists its files. */
+  async open(model: RemoteModelView): Promise<void> {
+    this.#listings += 1
+    const listing = this.#listings
+    this.#opened = { model, files: null, availableMemory: null, error: null }
+    try {
+      const listed = await this.#backend.listModelFiles(model.repository)
+      if (listing === this.#listings) {
+        this.#opened = { model, ...listed, error: null }
+      }
+    } catch (rejection) {
+      if (listing === this.#listings) {
+        this.#opened = { model, files: null, availableMemory: null, error: errorCode(rejection) }
+      }
+    }
+  }
+
+  /** Lists the files of the repository opened again. */
+  async retryFiles(): Promise<void> {
+    if (this.#opened !== null) {
+      await this.open(this.#opened.model)
+    }
+  }
+
+  /** Goes back to the results. */
+  close(): void {
+    this.#listings += 1
+    this.#opened = null
+  }
+
+  /** Drops the search waiting for the user to stop typing. */
+  dispose(): void {
+    clearTimeout(this.#timer)
+  }
+}

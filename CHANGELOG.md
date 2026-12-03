@@ -7,6 +7,231 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-03
+
+Models from Hugging Face: search, download and a library of the models
+on the computer, all from the app, which goes online only when asked.
+
+### Added
+
+- The models screen, in place of the conversations, with two tabs.
+  **Discover** searches Hugging Face once the user stops typing (the
+  most downloaded GGUF repositories while the field is empty), shows each
+  repository's author, downloads, licence and restricted access, and
+  lists its files with their quantization, size and whether they fit in
+  the free memory (fits, tight, too large). **My models** lists the
+  downloads and the models on the computer (size, origin, licence, in
+  use, file missing), loads one, removes one after a confirmation that
+  says whether its file is deleted, and imports a file without loading
+  it.
+- Downloads from the app, one at a time, with progress, speed and time
+  left, pause, resume, retry and cancel; they go on while the user
+  chats, and the top bar shows how far they have gone. Every download
+  first shows the repository's licence, with a link to its page and the
+  reminder that LibrIA's licence does not cover models, and waits for
+  the user to tick that they accept it. Clear messages for no network,
+  restricted access, too little disk space (with the space needed and
+  left), timeouts, rate limits (with the wait when Hugging Face says),
+  missing files, cut connections and damaged files.
+- In `libria-application`: the `SystemMemory` port (with
+  `FakeSystemMemory`); the `downloads` module, whose `DownloadQueue`
+  runs downloads one at a time and carries a pause or cancel signal to
+  the one running; use cases `request_download`, `run_download`,
+  `finish_download`, `cancel_download` and `list_local_models`. The
+  fake downloader's clones share one disk.
+- Commands `list_models`, `remove_model`, `search_models`,
+  `list_model_files`, `list_downloads`, `start_download`,
+  `pause_download`, `resume_download` and `cancel_download`; events
+  `downloads` and `library`; error codes `model_loaded`, `offline`,
+  `timed_out`, `rate_limited`, `repository_not_found`,
+  `remote_file_not_found`, `access_denied`, `catalogue_unavailable`,
+  `network_failure`, `download_storage_failure`,
+  `not_enough_disk_space` and `checksum_mismatch`, translated.
+- `ModelFile::is_split_part`, `DownloadProgress::none`,
+  `RepositoryId::name` and `HubCatalog::page_url`.
+- The desktop app reads the memory to spare with `sysinfo` (MIT), the
+  version `hf-xet` already uses.
+
+- The model catalogue in the domain: `RepositoryId` ("owner/name", whose
+  owner is the author), `RemoteModel` (licence, downloads, gated),
+  `ModelFile` (name, size, SHA-256), `RemoteFile`, `LocalModel` (a file
+  on disk, downloaded from a `RemoteFile` or imported), and
+  `DownloadProgress`. `Quantization` reads the quantization from a file
+  name ("Q4_K_M", "IQ3_XXS", "Q8_0", "BF16"...), folders and split-file
+  part numbers included. New errors `InvalidRepositoryId`,
+  `EmptyFileName`, `InvalidChecksum` and `ProgressBeyondTotal`.
+- `estimate_memory_fit` tells whether a model file fits in an amount of
+  memory (fits, tight or too large), counting a fifth more than the file
+  for the context's cache and the computation; its documentation says
+  what this estimate does not know.
+- Ports `ModelCatalog` (search paged by an opaque cursor, list a
+  repository's files), `ModelDownloader` (one file, progress and
+  cancellation, resumed from its partial file, giving the SHA-256 of
+  what it wrote) and `ModelLibrary` (list, add, remove, import a file
+  where it is), with in-memory fakes.
+- Use cases `search_models`, `list_model_files`, `remove_local_model`
+  and `import_local_file`, and the download use cases above. A download is refused
+  when the disk cannot hold the bytes still missing, deleted when
+  cancelled or when its SHA-256 is not the catalogue's, kept when cut by
+  a failure so the next download continues it, and enters the library
+  only once complete. Removing a downloaded model deletes its file;
+  removing an imported one never does.
+- New application errors `Catalog`, `Download`, `Library`,
+  `NotEnoughDiskSpace`, `ChecksumMismatch` and `ModelLoaded`.
+- `libria-hub`: the model catalogue on the Hugging Face hub, through the
+  official `hf-hub` crate (version 1). Search lists GGUF repositories,
+  most downloaded first, with their licence and gated status; listing a
+  repository gives its GGUF files with the size and SHA-256 the hub
+  publishes. Downloads go to a models folder the caller chooses
+  (`<owner>/<name>/<path>`, never the shared Hugging Face cache), report
+  their progress, stop at once when cancelled, keep a `.part` file that
+  the next download resumes with a byte range, and give the SHA-256 of
+  the whole file. A file name that would lead out of the models folder
+  (`..`, an absolute path) is refused before anything is asked, written
+  or deleted. Gated, missing or
+  private files, no network, timeouts and rate limits are typed errors.
+  `just test-hub` runs its tests against the real hub.
+- Contract test suites of `ModelCatalog` and `ModelDownloader` in
+  `libria-application` (`test-support` feature), run against the
+  in-memory fakes and against `libria-hub` on a fake hub.
+- `CatalogError` gains `Offline`, `TimedOut` and `RateLimited`;
+  `DownloadError` gains `NotFound`, `Offline`, `TimedOut` and
+  `RateLimited`. `RepositoryNotFound` also covers a private repository.
+- The library of model files is kept on disk: `libria-store`'s
+  `SqliteModelLibrary`, in the same database file as the conversations
+  (migration 3, table `models`: path, size, time added, whether the file
+  was missing, and for a download its repository, file name, SHA-256 and
+  licence). An import reads the file's first bytes and refuses a file
+  that does not start like GGUF, whatever its extension; removing a
+  model deletes a downloaded file, never an imported one, and keeps the
+  model when its file cannot be deleted.
+- Reconciling the library with the disk (`ModelLibrary::reconcile`,
+  use case `reconcile_library`) marks a model whose file is gone as
+  missing, and keeps it, so that it comes back with its file.
+- Abandoned downloads: `ModelDownloader::discard_partials_written_before`
+  deletes the partial files no one wrote to since a cutoff;
+  `discard_abandoned_downloads` sets it three days back
+  (`ABANDONED_AFTER`). `libria-hub` looks for `.part` files at any depth
+  of its models folder, by their modification time, and follows no
+  link.
+- At start-up, before the window opens, the desktop app reconciles the
+  library (a model that lost its file is logged as a warning) and
+  deletes the downloads abandoned in its models folder (`models/` in the
+  data folder, `models-dev/` for development builds). A failure is only
+  logged.
+- Command `import_model`, and error codes `model_not_in_library` and
+  `library_failure`, translated.
+- The `ModelLibrary` contract suite (`contract::model_library`, which
+  reaches the library's disk through `LibraryDisk`), run against the
+  in-memory fake and the SQLite library; new rules in the
+  `ModelDownloader` suite for abandoned downloads.
+- Use case `find_local_model`. In the domain, `ModelFormat::from_signature`
+  tells a file's format by its first bytes, `Timestamp::earlier_by` goes
+  back in time, and a `LocalModel` knows when it was added, its licence
+  (downloaded models), whether its file is missing, its file name, and
+  the descriptor to load it with.
+- Downloads outlive the app: closing it, even in the middle of a
+  download, keeps what arrived, and the download comes back paused in
+  My models at the next start, to resume or cancel. None restarts by
+  itself. Port `DownloadList` (with `FakeDownloadList` and a contract
+  suite), `SqliteDownloadList` in `libria-store` (migration 4, table
+  `downloads`: what the user asked for, in order, with the licence they
+  accepted), and use cases `keep_downloads` and `restore_downloads`.
+  `discard_abandoned_downloads` forgets the downloads whose bytes it
+  deletes, and a download whose model is in the library already is
+  forgotten as the app starts.
+- A file that a download left complete, the app closing before its
+  model entered the library, is checked again rather than fetched again
+  (a new rule of the `ModelDownloader` contract).
+- Pause and cancel take effect at once, even while Hugging Face is slow
+  or silent, or while a resumed download reads back what it kept.
+  `libria-hub` saves the SHA-256 computation of the kept bytes beside
+  the partial file (`<file>.part.state`), so resuming a large download
+  no longer reads back gigabytes first; a saved state that does not fit
+  is ignored, and the whole file decides before a download is ever
+  deleted for its checksum. Development builds compile `sha2` optimised:
+  unoptimised, it read back 7.7 GB in two and a half minutes.
+- LibrIA goes online only when asked: nothing is sent at start-up, and
+  the models screen opens on My models, so only the user opens
+  Discover. The desktop app tells `hf-hub` and `hf-xet` to send no
+  telemetry and no token of a Hugging Face login made with other tools
+  (`libria_hub::PRIVATE_ENVIRONMENT`, set first thing in `main`). The
+  file listing follows the hub's next page only on the hub's own site.
+- A download whose transfer panics fails with the `internal` code (new
+  application error `TransferStopped`) and keeps what arrived; the
+  downloads after it go on.
+
+### Changed
+
+- The model picker (the empty state's button, "Change model") opens the
+  models screen, on My models even while the library is empty: Discover
+  goes online as it opens. `load_model` takes the path of a model of the library
+  (`model_not_in_library` otherwise), and the use case `load_model` a
+  `LocalModel`. The model's name now comes from the library, no longer
+  from the shell.
+- `list_model_files` takes the system memory and the downloader: each
+  file says whether it fits in the memory to spare and how many bytes
+  an earlier download left; the parts of split models are left out.
+  `remove_local_model` refuses the model loaded.
+- `ChatWorker` runs a third thread, for downloads, and `spawn` takes its
+  ports and its events as `WorkerPorts` and `WorkerEvents`; it keeps the
+  downloads through `WorkerPorts::download_list`. The desktop
+  app opens one Hugging Face client at start-up, for the catalogue and
+  the downloads; if it cannot be set up, the app ends with an error in
+  the log.
+- `ModelLibrary::import` takes the time the file is added and refuses a
+  file that is not GGUF (`LibraryError::UnsupportedFormat`);
+  `import_local_file` takes the clock. `ModelOrigin::Downloaded` holds
+  the catalogue's file and the licence. `ChatWorker::spawn` takes the
+  model library.
+- The desktop app depends on `libria-hub`. `libria-store` enables
+  rusqlite's `fallible_uint` feature, to store file sizes (`u64`).
+- The model runs on one thread per physical core, instead of llama.cpp's
+  4: on a 12-core processor, a 10 GB model reads the conversation and
+  writes its reply about twice as fast (`LlamaSettings::threads`, set by
+  the desktop app from `sysinfo`).
+
+### Fixed
+
+- While a reply was written, scrolling past the end of the conversation
+  scrolled the whole page, with a second scrollbar, and the message
+  field moved up out of place. The words "Writing…" kept for screen
+  readers sat at the bottom of the conversation, out of the list that
+  should hold them; `.visually-hidden` now pins them to its top corner.
+- A slow scroll up while a reply was written, as with a touchpad, was
+  pulled back to the bottom at each new word: the list followed the
+  reply while the user was within 48 px of its bottom. Now the first
+  move up, however small, stops the following; coming back down near
+  the bottom starts it again.
+- A file holding only part of a model, such as Unsloth's multi-token
+  prediction heads (`MTP/mtp-….gguf`), crashed the app at the first
+  question: the bundled llama.cpp loads it, then reads layers it does
+  not have. Loading now reads the file's header and refuses a file
+  missing some of its model's layers, with the new error code
+  `incomplete_model` (`InferenceError::IncompleteModel`), and Discover
+  no longer lists these heads (`ModelFile::is_multi_token_prediction_head`).
+
+### Known limitations
+
+- Models published in several files (`…-00001-of-00003.gguf`) are not
+  listed, and repositories with restricted access are refused: LibrIA
+  uses no Hugging Face account. Download those yourself and import them.
+- A partial download no one wrote to for three days is deleted at the
+  next start, and its download forgotten.
+- The model is not reloaded at start: the conversation open last is
+  shown again, but a model must be chosen before writing.
+- A crash, or a kill, loses the reply being written (the user's message
+  is kept), and so does closing the window while the model still reads
+  a long conversation before its first word.
+- A full context window still ends a conversation, and a reply cut
+  short by a limit is recorded as complete.
+- Models of an architecture unknown to the bundled llama.cpp, such as
+  LFM3, and chat formats its built-in template engine does not
+  recognise, such as Gemma 4, are refused.
+- The desktop app runs the model on the CPU only; generation settings
+  cannot be changed.
+- No installer; tested on Arch Linux only.
+
 ## [0.2.0] - 2026-12-02
 
 Several conversations with one model, kept on disk and listed in a
@@ -260,6 +485,7 @@ The first release: chat with a local GGUF model in a desktop window.
 - Generation settings use their defaults and cannot be changed.
 - No installer; tested on Arch Linux only.
 
-[Unreleased]: https://github.com/CYDER77/libria/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/CYDER77/libria/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/CYDER77/libria/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/CYDER77/libria/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/CYDER77/libria/releases/tag/v0.1.0

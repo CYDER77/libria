@@ -4,10 +4,12 @@ LibrIA is an open-source desktop app to chat with large language models
 running locally. You pick a model file (GGUF first), open one or more
 conversations, and everything runs on your machine.
 
-**Status:** version 0.2.0 loads a GGUF chat model and holds several
-conversations with it, kept on your disk and listed in a sidebar, in
-English or French, on the CPU (see the [changelog](CHANGELOG.md)). Read
-the [known limitations](#known-limitations) before you start.
+**Status:** version 0.3.0 finds and downloads GGUF chat models from
+Hugging Face, keeps a library of the models on your computer, and holds
+several conversations with one of them, kept on your disk and listed in
+a sidebar, in English or French, on the CPU (see the
+[changelog](CHANGELOG.md)). Read the [known
+limitations](#known-limitations) before you start.
 
 ## Quick start
 
@@ -65,6 +67,22 @@ For a first try, this small model is enough on any machine:
 - [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF),
   file `qwen2.5-0.5b-instruct-q4_k_m.gguf` (491 MB, Apache-2.0 licence).
 
+The easiest way is from the app: click **Choose a model…**, which opens
+**My models**, then the **Discover** tab, which searches Hugging Face.
+Search for `qwen2.5-0.5b-instruct`, open
+`Qwen/Qwen2.5-0.5B-Instruct-GGUF`, and click **Download** beside the
+`Q4_K_M` file. Each file says whether it fits in your free memory.
+Before downloading, LibrIA shows the model's licence: each model has its
+own, which LibrIA's does not cover. Once downloaded, click **Use** in
+**My models**, and wait for its name to appear in the top bar.
+Downloaded files go to `~/.local/share/org.libria.desktop/models/` on
+Linux. A download goes on while you chat, can be paused, and survives
+closing the app: it waits, paused, in **My models** until you resume
+it.
+
+A file you already have works too: **My models**, **Import a file…**,
+then **Use**. To fetch it from the command line:
+
 ```sh
 mkdir -p ~/models
 curl -L -o ~/models/qwen2.5-0.5b-instruct-q4_k_m.gguf \
@@ -73,13 +91,12 @@ curl -L -o ~/models/qwen2.5-0.5b-instruct-q4_k_m.gguf \
 sha256sum ~/models/qwen2.5-0.5b-instruct-q4_k_m.gguf
 ```
 
-In the app, click **Choose a .gguf file…**, pick the file, and wait for
-its name to appear in the top bar. Then write a message: Enter sends,
-Shift+Enter starts a new line, and Stop (or Escape) ends a reply early.
+Then write a message: Enter sends, Shift+Enter starts a new line, and
+Stop (or Escape) ends a reply early.
 
 Your conversations are saved as you go, in
 `~/.local/share/org.libria.desktop/libria.db` on Linux (the [desktop
-README](apps/desktop/README.md#where-conversations-are-kept) gives the
+README](apps/desktop/README.md#where-conversations-and-models-are-kept) gives the
 other systems, and how to copy the file). Closing the window while the
 model writes keeps the reply so far, marked as stopped before the end.
 
@@ -90,7 +107,7 @@ are a good balance between size and quality.
 
 ## Known limitations
 
-Version 0.2.0 is deliberately small. In particular:
+Version 0.3.0 is deliberately small. In particular:
 
 - **A full context window ends a conversation.** The model reads at
   most 4096 tokens (the whole conversation plus its reply). Once the
@@ -98,7 +115,18 @@ Version 0.2.0 is deliberately small. In particular:
   conversation is too long for this model". Start a new conversation to
   go on.
 - **The model is not reloaded at start.** The conversation open last is
-  shown again, but a model must be chosen before writing.
+  shown again, but a model must be chosen before writing: click **Use**
+  beside it in **My models**.
+- **Some models cannot be downloaded from the app.** Models published
+  in several files (`…-00001-of-00003.gguf`) are not listed, and
+  repositories with restricted access, whose terms must be accepted on
+  Hugging Face, are refused: LibrIA uses no Hugging Face account, not
+  even one you logged in to with other tools. Download those yourself
+  and import them.
+- **An unfinished download is kept for three days.** A download left
+  paused (or failed) after a restart waits for you to resume it; once no
+  byte was written to it for three days, LibrIA deletes what arrived and
+  forgets it at the next start.
 - **A crash loses the reply being written.** If LibrIA is killed or
   crashes while the model writes, your message is kept but not the
   reply, and nothing says so; the same happens when the window is closed
@@ -127,34 +155,68 @@ Version 0.2.0 is deliberately small. In particular:
 
 What is planned to lift these limits is listed in [ROADMAP.md](ROADMAP.md).
 
+## Network and privacy
+
+LibrIA runs your models and keeps your conversations on your computer.
+It goes online only when you ask it to, and only to Hugging Face:
+
+- **Nothing is sent at start-up.** The models screen opens on **My
+  models**; an unfinished download comes back paused. Opening
+  **Discover**, searching, opening a repository, and downloading or
+  resuming a file are the only actions that reach the network.
+- **What Hugging Face receives**: your search text, the repositories you
+  open, the files you download, and the names and versions of LibrIA
+  and of the libraries it downloads with, as their user agent. Like any
+  web server, it also sees your IP address. Most files come from its
+  Xet storage service, also run by Hugging Face.
+- **No account, no telemetry.** LibrIA sends no token, even when you
+  logged in to Hugging Face with other tools (`HF_TOKEN`, or
+  `~/.cache/huggingface/token`), and tells the transfer library
+  (`hf-xet`) not to report statistics.
+- **The window loads nothing from the internet**: its Content Security
+  Policy allows only the app's own files. A model's page opens in your
+  browser.
+
 ## Layout
 
 The code follows a hexagonal (ports and adapters) architecture:
 
 - `crates/libria-domain`: entities and business rules, no I/O:
   conversations (turn-taking rules, title, creation and update times,
-  last model used), messages, generation settings and model descriptors.
+  last model used), messages, generation settings, model descriptors,
+  the model catalogue's repositories and files (quantization read from
+  the file name, SHA-256), the models on disk, and an estimate of
+  whether a model fits in memory.
 - `crates/libria-application`: use cases (load a model; create, list,
   open, rename and delete a conversation; send a message and stream the
-  reply), the generation queue that lets several conversations share
-  one model (one reply at a time, first asked first written), and ports
-  (traits: inference engine, conversation repository, clock, id
-  generator, reply listener), depends on the domain only. In-memory
+  reply; search the model catalogue, list a repository's files, download
+  a model file, keep and restore the downloads, import and remove a
+  model on disk, reconcile the library with the disk, delete abandoned
+  downloads), the generation queue that lets several conversations
+  share one model (one reply at a time, first asked first written), the
+  download queue (one file at a time, first asked first fetched), and
+  ports (traits: inference engine, conversation repository, clock, id
+  generator, reply listener, model catalogue, model downloader, model
+  library, list of downloads, system memory), depends on the domain
+  only. In-memory
   fakes of the ports, and contract test suites that every implementation
   of a port runs, sit behind the `test-support` feature.
 - `crates/libria-llama`: inference adapter that runs GGUF models with
   llama.cpp, on the CPU or, with the `cuda` or `vulkan` feature, on the
   GPU. See its [README](crates/libria-llama/README.md).
-- `crates/libria-store`: storage adapter that keeps conversations in a
-  SQLite file, with versioned schema migrations. See its
-  [README](crates/libria-store/README.md).
-- `apps/desktop`: the Tauri desktop app. One thread owns the conversations
-  (stored by `libria-store`) and the generation queue and always
-  answers; another owns the engine. Thin Tauri commands pass them
-  requests, and a Svelte chat screen, with its list of conversations,
-  drives them. See its [README](apps/desktop/README.md).
-
-Another adapter crate (model hub) will be added later.
+- `crates/libria-store`: storage adapter that keeps conversations, the
+  library of model files and the unfinished downloads in a SQLite file,
+  with versioned schema migrations. See its [README](crates/libria-store/README.md).
+- `crates/libria-hub`: model catalogue adapter that searches the Hugging
+  Face hub for GGUF models and downloads their files into a models
+  folder, resuming an interrupted download and checking its SHA-256. See
+  its [README](crates/libria-hub/README.md).
+- `apps/desktop`: the Tauri desktop app. One thread owns the
+  conversations, the library of models and the downloads (stored by
+  `libria-store`), the generation and download queues, and always
+  answers; another owns the engine, and a third fetches files. Thin
+  Tauri commands pass them requests, and a Svelte chat screen, with its
+  list of conversations, and a models screen drive them. See its [README](apps/desktop/README.md).
 
 ## Development
 
@@ -170,6 +232,7 @@ just dev          # start the desktop app, reloading on save
 just build        # build the release app into target/release/libria
 just ci           # format, clippy, tests, frontend checks and cargo-deny
 just test-model   # tests with a real model, read from LIBRIA_TEST_MODEL
+just test-hub     # tests against the real Hugging Face hub (network)
 ```
 
 `just dev` loads the frontend from Vite's development server, so the

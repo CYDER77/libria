@@ -1,26 +1,34 @@
 <!--
-  The chat screen: the top bar; below it, the list of conversations beside
-  the conversation (over it on a narrow window); then the conversation, or
-  the invitation to choose a model, and the field to write in. When the app
-  opened without its conversations, the reason instead. Every action goes
-  through a ChatSession; the Backend it uses is passed in, so tests can
-  fake it.
+  The app's window: the top bar; below it, the list of conversations
+  beside the conversation (over it on a narrow window), then the
+  conversation, or the invitation to choose a model, and the field to write
+  in; or, in their place, the models screen. When the app opened without
+  its conversations, the reason instead. Every action goes through a
+  ChatSession, a ModelsSession or a CatalogueSearch; the Backend they use
+  is passed in, so tests can fake it. The confirmations are asked here,
+  over a window made inert meanwhile.
 -->
 <script lang="ts">
   import { onMount } from 'svelte'
 
+  import type { FileChoice, LocalModelView, RemoteModelView } from './lib/api'
   import type { Backend } from './lib/backend'
   import { ChatSession } from './lib/chat/session.svelte'
   import Composer from './lib/components/Composer.svelte'
   import ConfirmDialog from './lib/components/ConfirmDialog.svelte'
   import ErrorBanner from './lib/components/ErrorBanner.svelte'
+  import LicenceDialog from './lib/components/LicenceDialog.svelte'
   import MessageList from './lib/components/MessageList.svelte'
   import ModelEmptyState from './lib/components/ModelEmptyState.svelte'
+  import ModelsView from './lib/components/ModelsView.svelte'
   import Sidebar from './lib/components/Sidebar.svelte'
   import StartupProblem from './lib/components/StartupProblem.svelte'
   import TopBar from './lib/components/TopBar.svelte'
   import { i18n } from './lib/i18n'
   import { SidebarLayout } from './lib/layout.svelte'
+  import { CatalogueSearch } from './lib/models/catalogue.svelte'
+  import { formatBytes } from './lib/models/format'
+  import { ModelsSession, type ModelsTab } from './lib/models/models.svelte'
   import { isApple, isNewConversationShortcut } from './lib/shortcuts'
 
   interface Props {
@@ -33,14 +41,27 @@
   // The backend is fixed for the life of the screen: reading it once is intended.
   // svelte-ignore state_referenced_locally
   const session = new ChatSession(backend)
+  // svelte-ignore state_referenced_locally
+  const models = new ModelsSession(backend)
+  // svelte-ignore state_referenced_locally
+  const catalogue = new CatalogueSearch(backend)
   const layout = new SidebarLayout()
   const apple = isApple(navigator.userAgent)
 
   /** The field to write in, to give it the focus. */
   let composer = $state<ReturnType<typeof Composer>>()
+  /** What fills the window under the top bar. */
+  let screen = $state<'chat' | 'models'>('chat')
+  /** The tab of the models screen. */
+  let tab = $state<ModelsTab>('mine')
   /** The conversation the user asked to delete, until they confirm or cancel. */
   let deletingId = $state<string | null>(null)
   const deleting = $derived(session.conversations.find(({ id }) => id === deletingId) ?? null)
+  /** The model the user asked to remove, until they confirm or cancel. */
+  let removing = $state<LocalModelView | null>(null)
+  /** The file the user asked to download, until they accept its licence or cancel. */
+  let confirming = $state<{ model: RemoteModelView; file: FileChoice } | null>(null)
+  const asking = $derived(deleting !== null || removing !== null || confirming !== null)
   // Taken again each time the list changes, so that "today" follows the date.
   const now = $derived.by(() => {
     void session.conversations
@@ -53,11 +74,62 @@
 
   // Not an `$effect`: what `start` reads must not make it run again.
   onMount(() => {
-    void session.start()
-    return () => session.dispose()
+    void start()
+    return () => {
+      session.dispose()
+      models.dispose()
+      catalogue.dispose()
+    }
   })
 
+  /** Without its conversations, the app has no library either: nothing to read. */
+  async function start(): Promise<void> {
+    await session.start()
+    if (session.startupProblem === null) {
+      await models.start()
+    }
+  }
+
+  /**
+   * Shows the models screen, on the tab `wanted`, My models by default:
+   * Discover goes online as it opens, so only the user opens it.
+   */
+  function openModels(wanted: ModelsTab = 'mine'): void {
+    tab = wanted
+    screen = 'models'
+  }
+
+  /** Loads `model` and goes back to the conversations, where the load shows. */
+  function useModel(model: LocalModelView): void {
+    screen = 'chat'
+    void session.useModel(model)
+  }
+
+  function confirmRemoval(): void {
+    const model = removing
+    removing = null
+    if (model !== null) {
+      void models.remove(model)
+    }
+  }
+
+  function confirmDownload(): void {
+    const choice = confirming
+    confirming = null
+    if (choice !== null) {
+      void models.download(choice.model, choice.file)
+    }
+  }
+
+  /** What removing `model` does to its file. */
+  function removalDetail(model: LocalModelView): string {
+    return model.origin.kind === 'downloaded'
+      ? i18n.m.models.removeDeletes(formatBytes(model.sizeBytes, i18n.locale))
+      : i18n.m.models.removeForgets
+  }
+
   function newConversation(): void {
+    screen = 'chat'
     session.newConversation()
     layout.dismiss()
     composer?.focus()
@@ -83,12 +155,15 @@
   function onkeydown(event: KeyboardEvent): void {
     // A field or the dialog that handled the key (Escape) keeps it; and
     // without its conversations, the app has nothing to start.
-    if (deleting !== null || event.defaultPrevented || session.startupProblem !== null) {
+    if (asking || event.defaultPrevented || session.startupProblem !== null) {
       return
     }
     if (isNewConversationShortcut(event, apple)) {
       event.preventDefault()
       newConversation()
+    } else if (event.key === 'Escape' && screen === 'models') {
+      event.preventDefault()
+      screen = 'chat'
     } else if (event.key === 'Escape' && layout.narrow && layout.open) {
       event.preventDefault()
       layout.dismiss()
@@ -102,72 +177,90 @@
   <StartupProblem problem={session.startupProblem} />
 {:else}
   <!-- `inert`: while the dialog asks, nothing else can be clicked or focused. -->
-  <div class="app" inert={deleting !== null}>
+  <div class="app" inert={asking}>
     <TopBar
       sidebarOpen={layout.open}
       onToggleSidebar={() => layout.toggle()}
       model={session.model}
       showModel={!showEmptyState}
-      canChooseModel={session.canChooseModel}
-      onChooseModel={() => session.chooseModel()}
+      onChooseModel={() => openModels()}
+      indicator={models.indicator}
+      onOpenDownloads={() => openModels()}
+      onOpenModels={() => openModels()}
     />
 
-    <div class="body" class:narrow={layout.narrow}>
-      {#if layout.open}
-        {#if layout.narrow}
-          <!-- A click beside the sidebar closes it; the keyboard has Escape. -->
-          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-          <div class="scrim" onclick={() => layout.dismiss()}></div>
-        {/if}
-        <div class="side">
-          <Sidebar
-            conversations={session.conversations}
-            openId={session.openId}
-            {now}
-            {apple}
-            grabFocus={layout.narrow}
-            onNew={newConversation}
-            onOpen={openConversation}
-            onRename={(id, title) => session.renameConversation(id, title)}
-            onDelete={(conversation) => (deletingId = conversation.id)}
-          />
-        </div>
-      {/if}
-
-      <!-- Covered by the sidebar on a narrow window: out of reach meanwhile. -->
-      <div class="chat" inert={layout.narrow && layout.open}>
-        <main class="main">
-          {#if showEmptyState}
-            <ModelEmptyState model={session.model} onChooseModel={() => session.chooseModel()} />
-          {:else if session.messages.length === 0}
-            <p class="ready">{i18n.m.model.ready}</p>
-          {:else}
-            <MessageList
-              conversation={session.openId}
-              messages={session.messages}
-              waiting={session.waiting}
-              onOpenLink={(url) => backend.openLink(url)}
-              onCopy={(text) => backend.copyText(text)}
+    {#if screen === 'models'}
+      <ModelsView
+        {models}
+        {catalogue}
+        {tab}
+        model={session.model}
+        canChooseModel={session.canChooseModel}
+        onTab={(wanted) => (tab = wanted)}
+        onBack={() => (screen = 'chat')}
+        onUse={useModel}
+        onRemove={(model) => (removing = model)}
+        onDownload={(model, file) => (confirming = { model, file })}
+        onOpenLink={(url) => backend.openLink(url)}
+      />
+    {:else}
+      <div class="body" class:narrow={layout.narrow}>
+        {#if layout.open}
+          {#if layout.narrow}
+            <!-- A click beside the sidebar closes it; the keyboard has Escape. -->
+            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+            <div class="scrim" onclick={() => layout.dismiss()}></div>
+          {/if}
+          <div class="side">
+            <Sidebar
+              conversations={session.conversations}
+              openId={session.openId}
+              {now}
+              {apple}
+              grabFocus={layout.narrow}
+              onNew={newConversation}
+              onOpen={openConversation}
+              onRename={(id, title) => session.renameConversation(id, title)}
+              onDelete={(conversation) => (deletingId = conversation.id)}
             />
-          {/if}
-        </main>
+          </div>
+        {/if}
 
-        <footer class="footer">
-          {#if session.error !== null}
-            <div class="error">
-              <ErrorBanner code={session.error} onDismiss={() => session.dismissError()} />
-            </div>
-          {/if}
-          <Composer
-            bind:this={composer}
-            enabled={session.model.status === 'ready'}
-            generating={session.replying}
-            onSend={(text) => session.send(text)}
-            onStop={() => session.stop()}
-          />
-        </footer>
+        <!-- Covered by the sidebar on a narrow window: out of reach meanwhile. -->
+        <div class="chat" inert={layout.narrow && layout.open}>
+          <main class="main">
+            {#if showEmptyState}
+              <ModelEmptyState model={session.model} onChooseModel={() => openModels()} />
+            {:else if session.messages.length === 0}
+              <p class="ready">{i18n.m.model.ready}</p>
+            {:else}
+              <MessageList
+                conversation={session.openId}
+                messages={session.messages}
+                waiting={session.waiting}
+                onOpenLink={(url) => backend.openLink(url)}
+                onCopy={(text) => backend.copyText(text)}
+              />
+            {/if}
+          </main>
+
+          <footer class="footer">
+            {#if session.error !== null}
+              <div class="error">
+                <ErrorBanner code={session.error} onDismiss={() => session.dismissError()} />
+              </div>
+            {/if}
+            <Composer
+              bind:this={composer}
+              enabled={session.model.status === 'ready'}
+              generating={session.replying}
+              onSend={(text) => session.send(text)}
+              onStop={() => session.stop()}
+            />
+          </footer>
+        </div>
       </div>
-    </div>
+    {/if}
   </div>
 
   {#if deleting !== null}
@@ -181,6 +274,27 @@
       cancel={i18n.m.conversations.cancel}
       onConfirm={confirmDeletion}
       onCancel={() => (deletingId = null)}
+    />
+  {/if}
+
+  {#if removing !== null}
+    <ConfirmDialog
+      question={i18n.m.models.removeQuestion(removing.name)}
+      details={[removalDetail(removing)]}
+      confirm={i18n.m.models.remove}
+      cancel={i18n.m.models.cancel}
+      onConfirm={confirmRemoval}
+      onCancel={() => (removing = null)}
+    />
+  {/if}
+
+  {#if confirming !== null}
+    <LicenceDialog
+      model={confirming.model}
+      file={confirming.file}
+      onConfirm={confirmDownload}
+      onCancel={() => (confirming = null)}
+      onOpenLink={(url) => backend.openLink(url)}
     />
   {/if}
 {/if}

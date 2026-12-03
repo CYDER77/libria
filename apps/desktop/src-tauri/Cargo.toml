@@ -16,10 +16,19 @@ path = "src/main.rs"
 [dependencies]
 libria-application.workspace = true
 libria-domain.workspace = true
+# The model catalogue (search, files) and the downloads, on the Hugging
+# Face hub; at start-up, deletes the downloads abandoned in the models
+# folder.
+libria-hub.workspace = true
 libria-llama.workspace = true
 libria-store.workspace = true
 # Derives the serialization of what the commands send to the frontend.
 serde = { version = "1.0.229", features = ["derive"] }
+# Reads how much memory the computer has to spare, on Linux, macOS and
+# Windows, to tell whether a model file is likely to fit before it is
+# downloaded. Only its `system` part. Version 0.39, the one hf-hub (through
+# hf-xet) already uses, rather than 0.40: one copy is built, not two.
+sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
 # Derives the error type of the app's start-up.
 thiserror.workspace = true
 # The desktop shell: window, webview and the commands the frontend calls.

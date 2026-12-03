@@ -12,6 +12,8 @@ mod error;
 
 pub use error::ApplicationError;
 
+pub mod downloads;
+
 // Compiled for this crate's own tests, and for other crates only when they
 // enable the `test-support` feature, so fakes never ship in the app.
 #[cfg(any(test, feature = "test-support"))]

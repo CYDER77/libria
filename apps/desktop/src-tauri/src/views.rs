@@ -3,10 +3,16 @@
 //! know about serialization. Multi-word fields cross in camelCase, as
 //! JavaScript writes them.
 
-use libria_application::ports::ConversationSummary;
+use libria_application::ApplicationError;
+use libria_application::downloads::{Download, DownloadKey, DownloadState};
+use libria_application::ports::{CatalogError, ConversationSummary, DownloadError, Page};
 use libria_application::queue::{GenerationState, StateChange};
-use libria_domain::{Conversation, ConversationId, Message, Role};
-use serde::Serialize;
+use libria_application::use_cases::{FileChoice, RepositoryFiles};
+use libria_domain::{
+    Conversation, ConversationId, LocalModel, MemoryFit, Message, ModelFile, ModelOrigin,
+    RemoteFile, RemoteModel, RepositoryId, Role, Sha256,
+};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::ErrorCode;
@@ -15,6 +21,16 @@ use crate::ErrorCode;
 /// [`GenerationState`]; its payload is a [`StateChangeView`]. Mirrored in
 /// src/lib/api.ts.
 pub const GENERATION_STATE_EVENT: &str = "generation-state";
+
+/// The name of the event that gives the frontend the list of downloads
+/// each time one changes; its payload is a list of [`DownloadView`].
+/// Mirrored in src/lib/api.ts.
+pub const DOWNLOADS_EVENT: &str = "downloads";
+
+/// The name of the event that tells the frontend a download added a model
+/// to the library, to read it again; it has no payload. Mirrored in
+/// src/lib/api.ts.
+pub const LIBRARY_EVENT: &str = "library";
 
 /// A conversation as the frontend receives it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -41,6 +57,186 @@ pub struct ConversationSummaryView {
     pub updated_at: i64,
     /// Whether a reply is queued or being written for it.
     pub state: GenerationStateView,
+}
+
+/// A model of the library as the frontend receives it: the path that names
+/// it in later commands, the name it is shown by, and what the list of
+/// models shows about it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalModelView {
+    /// Where its file is; it names the model in `load_model`.
+    pub path: String,
+    /// The name of its file.
+    pub name: String,
+    /// The file's size, in bytes.
+    pub size_bytes: u64,
+    /// When it entered the library, in milliseconds since the Unix epoch.
+    pub added_at: i64,
+    /// Whether its file was gone when the library last looked.
+    pub missing: bool,
+    /// Where it came from.
+    pub origin: ModelOriginView,
+}
+
+/// Where a model of the library came from, sent as
+/// `{"kind": "downloaded", "repository", "file", "licence"}` or
+/// `{"kind": "imported"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ModelOriginView {
+    /// Downloaded from the catalogue.
+    Downloaded {
+        /// The repository, "owner/name".
+        repository: String,
+        /// The file's path in the repository.
+        file: String,
+        /// The licence the repository declared, if any.
+        licence: Option<String>,
+    },
+    /// Imported from a file the user already had.
+    Imported,
+}
+
+/// A repository found by a search, as the frontend receives it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteModelView {
+    /// Its id, "owner/name", which names it in later commands.
+    pub repository: String,
+    /// Who publishes it: the owner.
+    pub author: String,
+    /// The repository's own name.
+    pub name: String,
+    /// The licence it declared, as the catalogue names it, if any.
+    pub licence: Option<String>,
+    /// How many times its files were downloaded.
+    pub downloads: u64,
+    /// Whether its publisher asks users to accept terms first.
+    pub gated: bool,
+    /// Its page on the catalogue's site, where its licence can be read.
+    pub page_url: String,
+}
+
+/// One page of a search, and the cursor that asks for the next one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SearchPageView {
+    /// The repositories found, in the catalogue's order.
+    pub models: Vec<RemoteModelView>,
+    /// What to send to get the next page, or `None` on the last one.
+    pub next: Option<String>,
+}
+
+/// The files of a repository, as the frontend receives them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepositoryFilesView {
+    /// The memory the computer had to spare, in bytes, which the hints are
+    /// for; `None` when the system did not say.
+    pub available_memory: Option<u64>,
+    /// The files, smallest first.
+    pub files: Vec<FileChoiceView>,
+}
+
+/// One file of a repository, with what helps the user choose it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileChoiceView {
+    /// The file's path in the repository; it names the file in later
+    /// commands.
+    pub name: String,
+    /// Its size, in bytes.
+    pub size_bytes: u64,
+    /// Its quantization, as its name says ("Q4_K_M"), if it says one.
+    pub quantization: Option<String>,
+    /// The SHA-256 its content must have, in hexadecimal, which the page
+    /// sends back to download it.
+    pub sha256: String,
+    /// Whether it is likely to fit in memory, or `None` when the system did
+    /// not say how much there is.
+    pub memory_fit: Option<MemoryFitView>,
+    /// The bytes an earlier download left on disk.
+    pub partial_bytes: u64,
+}
+
+/// Whether a file is likely to fit in memory, sent as `"fits"`, `"tight"`
+/// or `"too_large"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryFitView {
+    /// The weights and the working memory fit.
+    Fits,
+    /// The weights fit, with little room left.
+    Tight,
+    /// The weights alone are larger than the memory.
+    TooLarge,
+}
+
+/// A download as the frontend receives it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadView {
+    /// The file's repository, "owner/name".
+    pub repository: String,
+    /// The file's path in the repository.
+    pub file: String,
+    /// The file's size, in bytes.
+    pub size_bytes: u64,
+    /// The bytes on disk so far.
+    pub downloaded_bytes: u64,
+    /// The licence the user accepted, if the repository declared one.
+    pub licence: Option<String>,
+    /// Where it stands.
+    pub state: DownloadStateView,
+    /// Why it stopped, when it failed.
+    pub failure: Option<FailureView>,
+}
+
+/// Where a download stands, sent as `"queued"`, `"downloading"`,
+/// `"paused"` or `"failed"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DownloadStateView {
+    /// It waits its turn.
+    Queued,
+    /// Its bytes are arriving.
+    Downloading,
+    /// The user paused it.
+    Paused,
+    /// It stopped on an error.
+    Failed,
+}
+
+/// Why a download failed: its code, and the numbers some messages need.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailureView {
+    /// The failure's code, which the page translates.
+    pub code: ErrorCode,
+    /// For too little disk space: the bytes still to download.
+    pub needed_bytes: Option<u64>,
+    /// For too little disk space: the bytes free on the disk.
+    pub available_bytes: Option<u64>,
+    /// For too many requests: how long the catalogue asked to wait, in
+    /// whole seconds, when it said.
+    pub retry_after_seconds: Option<u64>,
+}
+
+/// A file the page asks to download: what the catalogue said of it, sent
+/// back, and the licence the user accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadRequestView {
+    /// The repository, "owner/name".
+    pub repository: String,
+    /// The file's path in the repository.
+    pub name: String,
+    /// The file's size, in bytes.
+    pub size_bytes: u64,
+    /// The SHA-256 its content must have, in hexadecimal.
+    pub sha256: String,
+    /// The licence the repository declared, as the user accepted it.
+    pub licence: Option<String>,
 }
 
 /// One message as the frontend receives it.
@@ -125,6 +321,169 @@ impl ConversationView {
     }
 }
 
+impl From<&LocalModel> for LocalModelView {
+    fn from(model: &LocalModel) -> Self {
+        Self {
+            // The paths the app meets come from the window, in UTF-8, so
+            // nothing is lost here.
+            path: model.path().to_string_lossy().into_owned(),
+            name: model.file_name(),
+            size_bytes: model.size_bytes(),
+            added_at: model.added_at().as_unix_millis(),
+            missing: model.is_missing(),
+            origin: model.origin().into(),
+        }
+    }
+}
+
+impl From<&ModelOrigin> for ModelOriginView {
+    fn from(origin: &ModelOrigin) -> Self {
+        match origin {
+            ModelOrigin::Downloaded { file, licence } => Self::Downloaded {
+                repository: file.repository.as_str().to_owned(),
+                file: file.file.name().to_owned(),
+                licence: licence.clone(),
+            },
+            ModelOrigin::Imported => Self::Imported,
+        }
+    }
+}
+
+impl RemoteModelView {
+    /// The view of `model`, whose page is at `page_url`.
+    pub fn new(model: &RemoteModel, page_url: String) -> Self {
+        Self {
+            repository: model.repository.as_str().to_owned(),
+            author: model.author().to_owned(),
+            name: model.repository.name().to_owned(),
+            licence: model.licence.clone(),
+            downloads: model.downloads,
+            gated: model.gated,
+            page_url,
+        }
+    }
+}
+
+impl SearchPageView {
+    /// The view of `page`, each repository's page address given by
+    /// `page_url`.
+    pub fn new(page: Page<RemoteModel>, page_url: impl Fn(&RepositoryId) -> String) -> Self {
+        Self {
+            models: page
+                .items
+                .iter()
+                .map(|model| RemoteModelView::new(model, page_url(&model.repository)))
+                .collect(),
+            next: page.next.map(|cursor| cursor.as_str().to_owned()),
+        }
+    }
+}
+
+impl From<&RepositoryFiles> for RepositoryFilesView {
+    fn from(files: &RepositoryFiles) -> Self {
+        Self {
+            available_memory: files.available_memory,
+            files: files.files.iter().map(FileChoiceView::from).collect(),
+        }
+    }
+}
+
+impl From<&FileChoice> for FileChoiceView {
+    fn from(choice: &FileChoice) -> Self {
+        Self {
+            name: choice.file.name().to_owned(),
+            size_bytes: choice.file.size_bytes(),
+            quantization: choice
+                .file
+                .quantization()
+                .map(|quantization| quantization.label().to_owned()),
+            sha256: choice.file.sha256().as_hex().to_owned(),
+            memory_fit: choice.memory_fit.map(MemoryFitView::from),
+            partial_bytes: choice.partial_bytes,
+        }
+    }
+}
+
+impl From<MemoryFit> for MemoryFitView {
+    fn from(fit: MemoryFit) -> Self {
+        match fit {
+            MemoryFit::Fits => Self::Fits,
+            MemoryFit::Tight => Self::Tight,
+            MemoryFit::TooLarge => Self::TooLarge,
+        }
+    }
+}
+
+impl From<&Download> for DownloadView {
+    fn from(download: &Download) -> Self {
+        let (state, failure) = match download.state() {
+            DownloadState::Queued => (DownloadStateView::Queued, None),
+            DownloadState::Downloading => (DownloadStateView::Downloading, None),
+            DownloadState::Paused => (DownloadStateView::Paused, None),
+            DownloadState::Failed(error) => {
+                (DownloadStateView::Failed, Some(FailureView::from(error)))
+            }
+        };
+        let progress = download.progress();
+        Self {
+            repository: download.file().repository.as_str().to_owned(),
+            file: download.file().file.name().to_owned(),
+            size_bytes: progress.total_bytes(),
+            downloaded_bytes: progress.downloaded_bytes(),
+            licence: download.licence().map(str::to_owned),
+            state,
+            failure,
+        }
+    }
+}
+
+impl From<&ApplicationError> for FailureView {
+    fn from(error: &ApplicationError) -> Self {
+        let (needed_bytes, available_bytes) = match error {
+            ApplicationError::NotEnoughDiskSpace {
+                needed_bytes,
+                available_bytes,
+            } => (Some(*needed_bytes), Some(*available_bytes)),
+            _ => (None, None),
+        };
+        let retry_after = match error {
+            ApplicationError::Download(DownloadError::RateLimited { retry_after })
+            | ApplicationError::Catalog(CatalogError::RateLimited { retry_after }) => *retry_after,
+            _ => None,
+        };
+        Self {
+            code: error.clone().into(),
+            needed_bytes,
+            available_bytes,
+            // Rounded up: waiting a little longer is better than too little.
+            retry_after_seconds: retry_after
+                .map(|wait| wait.as_secs() + u64::from(wait.subsec_nanos() > 0)),
+        }
+    }
+}
+
+impl DownloadRequestView {
+    /// The catalogue's file the page names. Refused with the code of the
+    /// first part that names nothing: [`ErrorCode::RepositoryNotFound`],
+    /// [`ErrorCode::RemoteFileNotFound`], or [`ErrorCode::Internal`] for a
+    /// checksum the catalogue never gave.
+    pub fn file(&self) -> Result<RemoteFile, ErrorCode> {
+        let repository = RepositoryId::new(&self.repository).map_err(ErrorCode::from)?;
+        let sha256 = Sha256::from_hex(&self.sha256).map_err(ErrorCode::from)?;
+        let file = ModelFile::new(&self.name, self.size_bytes, sha256).map_err(ErrorCode::from)?;
+        Ok(RemoteFile { repository, file })
+    }
+}
+
+/// The download the page names by its repository and file name. Text that
+/// is no repository id names no repository.
+pub fn parse_key(repository: &str, file_name: &str) -> Result<DownloadKey, ErrorCode> {
+    Ok(DownloadKey {
+        repository: RepositoryId::new(repository).map_err(ErrorCode::from)?,
+        file_name: file_name.to_owned(),
+    })
+}
+
 impl ConversationSummaryView {
     /// The view of `summary`, whose conversation stands in `state`.
     pub fn new(summary: &ConversationSummary, state: GenerationState) -> Self {
@@ -194,9 +553,352 @@ pub fn parse_id(text: &str) -> Result<ConversationId, ErrorCode> {
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::{Timestamp, Title};
+    use std::time::Duration;
+
+    use libria_application::downloads::{DownloadKey, DownloadQueue};
+    use libria_application::fakes::FakeModelDownloader;
+    use libria_application::ports::{DownloadError, Page, PageCursor};
+    use libria_application::use_cases::{self, FileChoice, RepositoryFiles};
+    use libria_domain::{
+        LocalModel, MemoryFit, ModelFile, RemoteFile, RemoteModel, RepositoryId, Sha256, Timestamp,
+        Title,
+    };
 
     use super::*;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    fn some_sha256() -> Sha256 {
+        Sha256::from_hex(&"ab".repeat(32)).unwrap()
+    }
+
+    fn remote_file() -> RemoteFile {
+        RemoteFile {
+            repository: RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct-GGUF").unwrap(),
+            file: ModelFile::new("qwen2.5-0.5b-instruct-q4_k_m.gguf", 4_000, some_sha256())
+                .unwrap(),
+        }
+    }
+
+    #[test]
+    fn an_imported_model_crosses_with_its_path_name_size_time_and_origin() {
+        let model = LocalModel::imported(
+            "/home/me/models/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+            64,
+            Timestamp::from_unix_millis(7_000),
+        )
+        .unwrap();
+
+        let json = serde_json::to_value(LocalModelView::from(&model)).unwrap();
+
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "path": "/home/me/models/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+                "name": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+                "sizeBytes": 64,
+                "addedAt": 7_000,
+                "missing": false,
+                "origin": { "kind": "imported" },
+            })
+        );
+    }
+
+    #[test]
+    fn a_downloaded_model_crosses_with_its_repository_file_and_licence() {
+        let mut model = LocalModel::downloaded(
+            "/data/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+            remote_file(),
+            Some("apache-2.0".to_owned()),
+            Timestamp::from_unix_millis(9_000),
+        )
+        .unwrap();
+        model.set_missing(true);
+
+        let json = serde_json::to_value(LocalModelView::from(&model)).unwrap();
+
+        assert_eq!(json["sizeBytes"], 4_000);
+        assert_eq!(json["missing"], true);
+        assert_eq!(
+            json["origin"],
+            serde_json::json!({
+                "kind": "downloaded",
+                "repository": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+                "file": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+                "licence": "apache-2.0",
+            })
+        );
+    }
+
+    #[test]
+    fn a_search_result_crosses_with_its_author_name_licence_downloads_gating_and_page() {
+        let model = RemoteModel {
+            repository: RepositoryId::new("bartowski/Llama-3.2-3B-Instruct-GGUF").unwrap(),
+            licence: Some("llama3.2".to_owned()),
+            downloads: 120_000,
+            gated: true,
+        };
+        let page = Page {
+            items: vec![model],
+            next: Some(PageCursor::new("20")),
+        };
+
+        let view = SearchPageView::new(page, |repository| {
+            format!("https://hub.example/{}", repository.as_str())
+        });
+
+        assert_eq!(
+            serde_json::to_value(view).unwrap(),
+            serde_json::json!({
+                "models": [{
+                    "repository": "bartowski/Llama-3.2-3B-Instruct-GGUF",
+                    "author": "bartowski",
+                    "name": "Llama-3.2-3B-Instruct-GGUF",
+                    "licence": "llama3.2",
+                    "downloads": 120_000,
+                    "gated": true,
+                    "pageUrl": "https://hub.example/bartowski/Llama-3.2-3B-Instruct-GGUF",
+                }],
+                "next": "20",
+            })
+        );
+    }
+
+    #[test]
+    fn the_last_page_of_results_has_no_next_cursor() {
+        let page = Page {
+            items: Vec::new(),
+            next: None,
+        };
+
+        let json = serde_json::to_value(SearchPageView::new(page, |_| String::new())).unwrap();
+
+        assert_eq!(json, serde_json::json!({ "models": [], "next": null }));
+    }
+
+    #[test]
+    fn a_repository_s_files_cross_with_their_size_quantization_checksum_fit_and_partial_bytes() {
+        let files = RepositoryFiles {
+            available_memory: Some(16 * GIB),
+            files: vec![
+                FileChoice {
+                    file: ModelFile::new("model-Q4_K_M.gguf", 4 * GIB, some_sha256()).unwrap(),
+                    memory_fit: Some(MemoryFit::Fits),
+                    partial_bytes: 1_000,
+                },
+                FileChoice {
+                    file: ModelFile::new("model.gguf", 14 * GIB, some_sha256()).unwrap(),
+                    memory_fit: Some(MemoryFit::Tight),
+                    partial_bytes: 0,
+                },
+            ],
+        };
+
+        let json = serde_json::to_value(RepositoryFilesView::from(&files)).unwrap();
+
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "availableMemory": 16 * GIB,
+                "files": [
+                    {
+                        "name": "model-Q4_K_M.gguf",
+                        "sizeBytes": 4 * GIB,
+                        "quantization": "Q4_K_M",
+                        "sha256": "ab".repeat(32),
+                        "memoryFit": "fits",
+                        "partialBytes": 1_000,
+                    },
+                    {
+                        "name": "model.gguf",
+                        "sizeBytes": 14 * GIB,
+                        "quantization": null,
+                        "sha256": "ab".repeat(32),
+                        "memoryFit": "tight",
+                        "partialBytes": 0,
+                    },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn each_memory_fit_crosses_as_its_snake_case_name_and_an_unknown_one_as_null() {
+        let cases = [
+            (Some(MemoryFit::Fits), serde_json::json!("fits")),
+            (Some(MemoryFit::Tight), serde_json::json!("tight")),
+            (Some(MemoryFit::TooLarge), serde_json::json!("too_large")),
+            (None, serde_json::Value::Null),
+        ];
+
+        for (fit, json) in cases {
+            let view = FileChoiceView::from(&FileChoice {
+                file: ModelFile::new("model.gguf", 1, some_sha256()).unwrap(),
+                memory_fit: fit,
+                partial_bytes: 0,
+            });
+            assert_eq!(serde_json::to_value(view).unwrap()["memoryFit"], json);
+        }
+    }
+
+    /// The downloads of a queue where [`remote_file`] was asked for with
+    /// 1,500 bytes on disk, after `change` was made to it.
+    fn download_views(change: impl FnOnce(&mut DownloadQueue)) -> Vec<serde_json::Value> {
+        let downloader = FakeModelDownloader::default().with_partial_file(&remote_file(), 1_500);
+        let mut queue = DownloadQueue::new();
+        use_cases::request_download(
+            &mut queue,
+            &downloader,
+            remote_file(),
+            Some("apache-2.0".to_owned()),
+        );
+        change(&mut queue);
+        queue
+            .downloads()
+            .map(|download| serde_json::to_value(DownloadView::from(download)).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_download_crosses_with_its_file_progress_licence_and_state() {
+        let views = download_views(|_| {});
+
+        assert_eq!(
+            views,
+            [serde_json::json!({
+                "repository": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+                "file": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+                "sizeBytes": 4_000,
+                "downloadedBytes": 1_500,
+                "licence": "apache-2.0",
+                "state": "queued",
+                "failure": null,
+            })]
+        );
+    }
+
+    #[test]
+    fn each_download_state_crosses_as_its_lowercase_name() {
+        let key = DownloadKey::of(&remote_file());
+        let downloading = download_views(|queue| {
+            queue.start_next();
+        });
+        let paused = download_views(|queue| queue.pause(&key));
+
+        assert_eq!(downloading[0]["state"], "downloading");
+        assert_eq!(paused[0]["state"], "paused");
+    }
+
+    #[test]
+    fn a_failure_crosses_as_its_code_with_the_numbers_its_message_needs() {
+        let cases = [
+            (
+                ApplicationError::NotEnoughDiskSpace {
+                    needed_bytes: 4_000,
+                    available_bytes: 1_000,
+                },
+                serde_json::json!({
+                    "code": "not_enough_disk_space",
+                    "neededBytes": 4_000,
+                    "availableBytes": 1_000,
+                    "retryAfterSeconds": null,
+                }),
+            ),
+            (
+                DownloadError::RateLimited {
+                    retry_after: Some(Duration::from_millis(90_500)),
+                }
+                .into(),
+                serde_json::json!({
+                    "code": "rate_limited",
+                    "neededBytes": null,
+                    "availableBytes": null,
+                    "retryAfterSeconds": 91,
+                }),
+            ),
+            (
+                DownloadError::AccessDenied.into(),
+                serde_json::json!({
+                    "code": "access_denied",
+                    "neededBytes": null,
+                    "availableBytes": null,
+                    "retryAfterSeconds": null,
+                }),
+            ),
+        ];
+
+        for (error, json) in cases {
+            assert_eq!(
+                serde_json::to_value(FailureView::from(&error)).unwrap(),
+                json,
+                "{error:?}"
+            );
+        }
+    }
+
+    fn download_request(repository: &str, name: &str, sha256: &str) -> DownloadRequestView {
+        DownloadRequestView {
+            repository: repository.to_owned(),
+            name: name.to_owned(),
+            size_bytes: 4_000,
+            sha256: sha256.to_owned(),
+            licence: Some("apache-2.0".to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_download_request_from_the_page_names_the_catalogue_s_file() {
+        let json = serde_json::json!({
+            "repository": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+            "name": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+            "sizeBytes": 4_000,
+            "sha256": "ab".repeat(32),
+            "licence": "apache-2.0",
+        });
+
+        let request: DownloadRequestView = serde_json::from_value(json).unwrap();
+
+        assert_eq!(request.file(), Ok(remote_file()));
+        assert_eq!(request.licence.as_deref(), Some("apache-2.0"));
+    }
+
+    #[test]
+    fn a_download_request_naming_nothing_valid_is_refused_with_its_code() {
+        let sha256 = "ab".repeat(32);
+        let cases = [
+            (
+                download_request("no-slash", "model.gguf", &sha256),
+                ErrorCode::RepositoryNotFound,
+            ),
+            (
+                download_request("Qwen/Qwen", "  ", &sha256),
+                ErrorCode::RemoteFileNotFound,
+            ),
+            (
+                download_request("Qwen/Qwen", "model.gguf", "not hex"),
+                ErrorCode::Internal,
+            ),
+        ];
+
+        for (request, code) in cases {
+            assert_eq!(request.file(), Err(code));
+        }
+    }
+
+    #[test]
+    fn a_download_key_from_the_page_names_a_repository_s_file() {
+        assert_eq!(
+            parse_key(
+                "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+                "qwen2.5-0.5b-instruct-q4_k_m.gguf"
+            ),
+            Ok(DownloadKey::of(&remote_file()))
+        );
+        assert_eq!(
+            parse_key("no-slash", "model.gguf"),
+            Err(ErrorCode::RepositoryNotFound)
+        );
+    }
 
     fn some_id() -> ConversationId {
         ConversationId::from_uuid(Uuid::from_u128(0x67e5_5044_10b1_426f_9247_bb68_0e5f_e0c8))
@@ -380,6 +1082,19 @@ mod tests {
             api.contains(&declaration),
             "src/lib/api.ts must declare `{declaration}`"
         );
+    }
+
+    #[test]
+    fn the_frontend_listens_to_the_download_and_library_events_under_the_same_names() {
+        // Read at compile time, so this test is rebuilt when api.ts changes.
+        let api = include_str!("../../src/lib/api.ts");
+
+        for event in [DOWNLOADS_EVENT, LIBRARY_EVENT] {
+            assert!(
+                api.contains(&format!("'{event}'")),
+                "src/lib/api.ts must listen to '{event}'"
+            );
+        }
     }
 
     #[test]

@@ -7,18 +7,32 @@
 // The domain must never need unsafe code; `forbid` cannot be overridden.
 #![forbid(unsafe_code)]
 
+mod checksum;
 mod conversation;
+mod download;
 mod error;
 mod generation;
+mod local_model;
+mod memory_fit;
 mod message;
 mod model;
+mod model_file;
+mod quantization;
+mod remote_model;
 mod time;
 mod title;
 
+pub use checksum::Sha256;
 pub use conversation::{Conversation, ConversationId, ConversationParts};
+pub use download::DownloadProgress;
 pub use error::DomainError;
 pub use generation::{GenerationParams, MaxTokens, Seed, Temperature, TopP};
+pub use local_model::{LocalModel, ModelOrigin};
+pub use memory_fit::{MemoryFit, estimate_memory_fit};
 pub use message::{Message, Role};
 pub use model::{ModelDescriptor, ModelFormat};
+pub use model_file::{ModelFile, RemoteFile};
+pub use quantization::Quantization;
+pub use remote_model::{RemoteModel, RepositoryId};
 pub use time::Timestamp;
 pub use title::Title;

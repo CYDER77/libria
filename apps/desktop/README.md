@@ -4,9 +4,11 @@ The Tauri v2 shell that puts the use cases in a window. The frontend is
 Svelte 5 + TypeScript built by Vite (no SvelteKit); the Rust side lives in
 `src-tauri/` (crate `libria-desktop`, executable `libria`).
 
-The window holds one chat screen: choose a GGUF model, then hold several
-conversations with it, listed in a sidebar; stop a reply, rename or
-delete a conversation. Replies are rendered as Markdown; the UI speaks
+The window holds the chat screen: hold several conversations with a
+GGUF model, listed in a sidebar; stop a reply, rename or delete a
+conversation. In its place, the models screen finds models on Hugging
+Face, downloads them (the chat goes on meanwhile), and lists, loads,
+imports and removes the models on the computer. Replies are rendered as Markdown; the UI speaks
 English and French and follows the system's light or dark theme.
 
 ## Running it
@@ -40,19 +42,31 @@ sudo pacman -S --needed nodejs npm webkit2gtk-4.1 base-devel curl wget file \
 ```
 Svelte page ──invoke──▶ Tauri command ──request──▶ coordinator thread ──job──▶ engine thread
      ▲                  (commands.rs)   (channel)  (conversations,     (channel) (inference
-     │                                              generation queue)            engine)
-     ├──── Channel<String>: the reply's chunks, in order, to the message that asked ◀──┘
-     └──── "generation-state" events: each conversation's state ◀── coordinator
+     │                        │                     library, queues)             engine)
+     │                        │                          │ job ▲ progress, end
+     │                        │                          ▼     │
+     │                        │                     transfer thread (downloader)
+     │                        └──▶ Catalogue, on the blocking pool (search, list files)
+     ├──── Channel<String>: the reply's chunks, in order, to the message that asked ◀── engine
+     └──── events: "generation-state", "downloads", "library" ◀── coordinator
 ```
 
-- **Two threads** (`ChatWorker`, in `worker.rs`). The *coordinator*
+- **Three threads** (`ChatWorker`, in `worker.rs`). The *coordinator*
   thread owns the conversations (a repository, a clock and an id
-  generator, through which the use cases create, load and save them) and
-  the generation queue of `libria-application`. The *engine* thread owns
-  the inference engine and only loads models and writes replies. The
-  repository is the SQLite store of `libria-store` (see [Where
-  conversations are kept](#where-conversations-are-kept)), the clock and
-  ids are real (`system.rs`). Commands post requests to the coordinator
+  generator, through which the use cases create, load and save them),
+  the library of model files, the list of downloads kept for the next
+  start, the generation queue and the download queue of
+  `libria-application`. The *engine* thread owns the inference
+  engine and only loads models and writes replies. The *transfer*
+  thread owns a downloader and only fetches files, one at a time; the
+  coordinator keeps a second downloader on the same folder, to measure
+  and delete partial files. The repository and the
+  library are the SQLite store of `libria-store` (see [Where
+  conversations and models are
+  kept](#where-conversations-and-models-are-kept)), the clock and ids
+  are real (`system.rs`), and the engine runs on one thread per
+  physical core of the computer (`engine_settings`, read by `sysinfo`):
+  llama.cpp, left to itself, uses 4. Commands post requests to the coordinator
   over a channel and wait for its answer on Tauri's thread pool for
   blocking work, so the window never freezes.
 - **The coordinator always answers.** Listing, opening, renaming,
@@ -69,6 +83,43 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
   message stays, with no reply), or asks the one being written to stop:
   the engine checks between two chunks, and the text so far is kept as
   an interrupted reply. Neither touches the other conversations.
+- **The catalogue** (`Catalogue`, in `catalogue.rs`) searches Hugging
+  Face and lists a repository's files on Tauri's thread pool for
+  blocking work, never on the coordinator: the network may take seconds.
+  Each file says whether it fits in the memory the computer has to spare
+  when the list is made (`sysinfo`, in `system.rs`), and how many bytes
+  an earlier download left of it.
+- **Online only when asked.** One Hugging Face client (`HubClient`),
+  shared by the catalogue and the downloaders, is set up at start-up but
+  sends nothing until the user opens Discover or resumes a download.
+  `main.rs` first sets `libria_hub::PRIVATE_ENVIRONMENT`, so that
+  `hf-hub` sends no token of a Hugging Face login made with other tools
+  and `hf-xet` reports no statistics: they read these settings only from
+  the environment, which can be changed safely only before any thread
+  starts.
+- **Downloads** go one at a time, first asked first fetched; each one is
+  `queued`, `downloading`, `paused` or `failed`. The transfer thread
+  reports the progress at most four times a second (`pacing.rs`), and
+  the coordinator pushes the whole list to the page as the `downloads`
+  event after each change. Pausing keeps the partial file, which
+  resuming continues; cancelling deletes it. A complete file whose
+  SHA-256 is the catalogue's enters the library, with its repository's
+  licence, and the page hears the `library` event. The list is kept in
+  `libria.db` (table `downloads`) each time a download is asked for or
+  leaves it; at the next start the coordinator puts every download back,
+  `paused`, with the bytes its partial file holds, before it answers any
+  request. None restarts by itself: only the user's Resume goes online.
+  Closing the app does not wait for a download; what arrived stays in
+  its `.part` file. A panic in the transfer fails only its download, as
+  `internal`.
+- **Choosing a model.** `load_model` loads a model of the library, named
+  by its path; a path that is not in the library is refused as
+  `model_not_in_library`. A file the user picks is first imported into
+  the library (`import_model`): it stays where it is, once checked to
+  start like a GGUF file (`unsupported_format` otherwise).
+- **Removing a model** (`remove_model`) deletes a downloaded model's
+  file, never an imported one's, and is refused as `model_loaded` for
+  the model loaded or loading.
 - **Changing model.** `load_model` is refused as `model_in_use` while a
   reply is queued or being written, and as `busy` while another model
   loads. A message sent during a load waits for it.
@@ -93,12 +144,16 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
   middle of a reply would load back without it, ready for the next
   message. `tests/crash.rs` kills the app in the middle of a reply and
   starts it again on the same file.
-- **The logic is tested without a window**: `worker.rs`, `error_code.rs`,
-  `views.rs`, `logging.rs`, `startup.rs` and `system.rs` are
-  plain Rust; the worker is tested with the application's fakes
-  (`FakeEngine`, `FakeConversationRepository`, `FakeClock`,
-  `FakeIdGenerator`), and the log with a damaged GGUF file read by the
-  real engine.
+- **The logic is tested without a window**: `worker.rs`, `catalogue.rs`,
+  `pacing.rs`, `error_code.rs`, `views.rs`, `logging.rs`, `startup.rs`
+  and `system.rs` are plain Rust; the worker is tested with the
+  application's fakes (`FakeEngine`, `FakeConversationRepository`,
+  `FakeModelLibrary`, `FakeModelDownloader`, `FakeClock`,
+  `FakeIdGenerator`), its downloads held piece by piece by the test, the
+  catalogue with `FakeModelCatalog` and `FakeSystemMemory`, the
+  start-up's tidying with
+  `FakeModelLibrary` and `FakeModelDownloader`, and the log with a
+  damaged GGUF file read by the real engine.
   `tests/real_model.rs` runs the worker with the real engine
   (`just test-model`); `tests/crash.rs` kills a copy of the test
   executable playing the app; `tests/window_security.rs` and
@@ -106,12 +161,23 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
 
 ### Commands
 
-A conversation is named by its id, a UUID in text form (`conversationId`).
+A conversation is named by its id, a UUID in text form (`conversationId`);
+a download by its `repository` ("owner/name") and its `file`.
 
 | Command               | Arguments                                             | Resolves with                   |
 |-----------------------|-------------------------------------------------------|---------------------------------|
 | `startup_problem`     | none                                                  | `null`, or why the app opened without its conversations |
-| `load_model`          | `path`: string                                        | nothing, once loaded            |
+| `import_model`        | `path`: string, a file chosen by the user             | a model of the library          |
+| `load_model`          | `path`: string, of a model of the library             | nothing, once loaded            |
+| `list_models`         | none                                                  | the models of the library       |
+| `remove_model`        | `path`: string, of a model of the library             | nothing                         |
+| `search_models`       | `text`: string, `after`: the previous page's `next`   | a page of repositories          |
+| `list_model_files`    | `repository`: string                                  | the repository's files          |
+| `list_downloads`      | none                                                  | the downloads not ended         |
+| `start_download`      | `file`: `{ repository, name, sizeBytes, sha256, licence }` | nothing, at once           |
+| `pause_download`      | `repository`, `file`                                  | nothing, at once                |
+| `resume_download`     | `repository`, `file`                                  | nothing, at once                |
+| `cancel_download`     | `repository`, `file`                                  | nothing, at once                |
 | `create_conversation` | none                                                  | a conversation                  |
 | `list_conversations`  | none                                                  | summaries, most recent first    |
 | `open_conversation`   | `conversationId`                                      | a conversation                  |
@@ -123,7 +189,18 @@ A conversation is named by its id, a UUID in text form (`conversationId`).
 A conversation is `{ id, title, state, messages: [{ role, text,
 interrupted }] }` and a summary `{ id, title, updatedAt, state }`, where
 `title` is null until there is one, `updatedAt` counts milliseconds since
-the Unix epoch, and `state` is `idle`, `queued` or `generating`.
+the Unix epoch, and `state` is `idle`, `queued` or `generating`. A
+model of the library is `{ path, name, sizeBytes, addedAt, missing,
+origin }`, `name` being its file's and `origin` either `{ kind:
+"downloaded", repository, file, licence }` or `{ kind: "imported" }`. A
+page of repositories is `{ models: [{ repository, author, name, licence,
+downloads, gated, pageUrl }], next }`; a repository's files are `{
+availableMemory, files: [{ name, sizeBytes, quantization, sha256,
+memoryFit, partialBytes }] }`, `memoryFit` being `fits`, `tight`,
+`too_large` or null when the memory is unknown. A download is `{
+repository, file, sizeBytes, downloadedBytes, licence, state, failure
+}`, `failure` being `{ code, neededBytes, availableBytes,
+retryAfterSeconds }` once it failed.
 A start-up problem is `{ problem, path }`, where `problem` is
 `data_folder` or `database` and `path` the folder or file concerned; no
 other command works then. `src/lib/api.ts` wraps the commands with
@@ -132,8 +209,11 @@ types.
 ### Events
 
 `generation-state`, with the payload `{ conversationId, state }`, is sent
-each time a conversation's state changes. `onGenerationStateChange` in
-`src/lib/api.ts` listens to it.
+each time a conversation's state changes; `downloads`, with every
+download not ended, each time one starts, moves on, stops or ends;
+`library`, with no payload, each time a download adds a model to the
+library. `onGenerationStateChange`, `onDownloadsChange` and
+`onLibraryChange` in `src/lib/api.ts` listen to them.
 
 ### Errors
 
@@ -141,14 +221,22 @@ A failed command rejects with a stable code, never a text: `empty_message`,
 `invalid_model_path`, `model_not_found`, `unsupported_format`,
 `no_model_loaded`, `context_too_long`, `missing_chat_template`,
 `unsupported_chat_template`, `empty_reply`, `busy`, `model_in_use`,
-`conversation_not_found`, `storage_failure`, `empty_title`,
-`title_too_long`, `engine_failure`, `engine_stopped`, `internal`. The UI
-translates each one. The list lives in `src-tauri/src/error_code.rs` and
-is mirrored by hand in `src/lib/api.ts`; a test in `error_code.rs` fails
-when the two lists differ. Details of an `engine_failure` and of a
-`storage_failure` are written to the log.
+`conversation_not_found`, `storage_failure`, `model_not_in_library`,
+`library_failure`, `empty_title`, `title_too_long`, `engine_failure`,
+`engine_stopped`, `model_loaded`, `offline`, `timed_out`,
+`rate_limited`, `repository_not_found`, `remote_file_not_found`,
+`access_denied`, `catalogue_unavailable`, `network_failure`,
+`download_storage_failure`, `not_enough_disk_space`,
+`checksum_mismatch`, `internal`. The UI translates each one. The list
+lives in `src-tauri/src/error_code.rs` and is mirrored by hand in
+`src/lib/api.ts`; a test in `error_code.rs` fails when the two lists
+differ. Details of an `engine_failure`, a `storage_failure`, a
+`library_failure`, a `catalogue_unavailable`, a `network_failure` and a
+`download_storage_failure` are written to the log. A failed download
+carries the numbers some messages need: the space needed and left, and
+how long Hugging Face asked to wait.
 
-### Where conversations are kept
+### Where conversations and models are kept
 
 In `libria.db`, a SQLite file in the user's data folder, which Tauri
 finds from the app's identifier (`org.libria.desktop`):
@@ -170,6 +258,18 @@ the same and says what could not be opened, where, and what to do; the
 log says why. Only a failure of Tauri itself leaves no window, and then
 only the log.
 
+The library of model files lives in the same file, table `models`: the
+files the user imported, where they are, and those LibrIA downloaded,
+into `models/` in the same folder (`models-dev/` for development
+builds). The downloads not ended are kept there too, table `downloads`.
+Before the window opens, `startup.rs` also tidies the library: a model
+whose file is gone (deleted, moved, on a drive not plugged in) is marked
+missing, and kept; a partial download (`.part`) of the models folder not
+written to for three days is deleted, and its download forgotten. A failure there is only
+logged, at the warning level; each deleted download is logged at the
+info level. Removing a model deletes a downloaded model's file, never
+an imported one's.
+
 While the app runs, recent changes sit in `libria.db-wal` beside the
 file (SQLite's write-ahead log); closing the app writes them back. To
 copy the conversations, copy the file with the app closed, or the three
@@ -190,7 +290,8 @@ architecture"…). Only warnings and errors are kept by default;
 
 ```
 src/
-  App.svelte               the screen: top bar, sidebar, conversation, field
+  App.svelte               the window: top bar, then the chat or the models
+                           screen, and the confirmation dialogs
   main.ts                  mounts App with the real backend
   styles/theme.css         colours (light and dark), fonts, focus ring
   lib/
@@ -198,6 +299,11 @@ src/
     backend.ts             Backend: what the screen asks of the system
     chat/session.svelte.ts ChatSession: the screen's state and actions
     chat/grouping.ts       the list cut into today, yesterday, earlier
+    models/models.svelte.ts    ModelsSession: the library and the downloads
+    models/catalogue.svelte.ts CatalogueSearch: Discover's search and repository
+    models/format.ts       sizes, speeds, durations, counts, per language
+    models/rate.ts         a download's speed and time left
+    models/failure.ts      why a download failed, with its numbers
     layout.svelte.ts       whether the sidebar shows, on any width
     shortcuts.ts           the keyboard shortcuts
     storage.ts             what the page remembers between two runs
@@ -208,7 +314,9 @@ src/
                            ConversationItem, ConfirmDialog,
                            ModelEmptyState, MessageList, MessageItem,
                            Markdown, ErrorBanner, Composer,
-                           StartupProblem
+                           StartupProblem, ModelsView, MyModels,
+                           DownloadRow, Discover, RepositoryView,
+                           LicenceDialog
     testing/               FakeBackend, a fake matchMedia, test setup
 ```
 
@@ -242,6 +350,29 @@ src/
   old title, and a blank title is ignored.
 - **Delete** asks first, in a dialog whose focus starts on Cancel, and
   says when the reply in progress will be stopped.
+- **The models screen** takes the place of the conversations. The
+  model picker (the empty state's button, "Change model") opens it on
+  My models, even while the library is empty: Discover goes online as
+  it opens, so only the user opens it. The top bar's
+  Models button opens it too, and its download indicator ("↓ 42 %", or
+  "↓ !" after a failure) opens My models. "Back to conversations" or
+  Escape goes back; downloads go on meanwhile.
+- **Discover** searches once the user stops typing for 300 ms, and
+  keeps only the latest answer; an empty field lists the most downloaded
+  GGUF repositories. A repository lists its files, smallest first, with
+  their quantization, size and a hint against the free memory ("Fits in
+  memory", "Tight", "Too large"), and what each file can do now.
+- **Licence first.** Every download, resumed ones included, opens a
+  dialog with the file, the repository's licence and a link to its page,
+  the reminder that LibrIA's licence does not cover models, and a box to
+  tick before Download can be clicked. A repository with restricted
+  access is warned about: without a Hugging Face account, its download
+  is likely refused.
+- **My models** lists the downloads (progress, speed, time left, pause,
+  resume, retry, cancel without confirmation) and the models on the
+  computer: size, origin, licence, "In use", "File not found". Use loads
+  a model and goes back to the chat; Remove asks first, saying whether
+  the file will be deleted; Import adds a file without loading it.
 - **Remembered between runs**, in the webview's local storage (not in
   `libria.db`): the conversation open last (`libria.lastConversation`),
   reopened at start if it still exists, and whether the sidebar is folded
@@ -250,9 +381,12 @@ src/
 - **Narrow windows.** Below 760 px the sidebar is hidden and opens over
   the conversation; choosing a conversation, Escape or a click beside it
   closes it. The window cannot be narrower than 400 px.
-- **Auto-scroll.** The list follows new text while the user is within
-  48 px of its bottom; once they scroll up, it stays still until they
-  come back down or send a message.
+- **Auto-scroll.** The list follows new text while the user stays at
+  its bottom. The first move up, however small (a wheel turned up, a
+  touchpad, a key), stops it: the direction of the move decides, not
+  the distance to the bottom, so a slow scroll is never pulled back by a
+  reply written faster. It follows again once the user comes back down
+  within 48 px of the bottom, or sends a message.
 
 ### Untrusted replies
 
@@ -304,7 +438,8 @@ permissions: `dialog:allow-open`, to show the file picker;
 `opener:allow-open-url` restricted to `http://*` and `https://*`, to open
 links in the default browser (no other scheme, no other application);
 `core:event:allow-listen` and `core:event:allow-unlisten`, to hear the
-`generation-state` event (the page may not send events). LibrIA's own
+`generation-state`, `downloads` and `library` events (the page may not
+send events). LibrIA's own
 commands need no permission entry.
 
 ## Dependency versions

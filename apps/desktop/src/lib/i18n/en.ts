@@ -1,4 +1,4 @@
-import type { ErrorCode, StartupProblemKind } from '../api'
+import type { ErrorCode, MemoryFit, StartupProblemKind } from '../api'
 
 /**
  * Every user-visible text of the UI, in English. This object is the
@@ -14,15 +14,109 @@ export const en = {
     label: 'Language',
   },
   model: {
-    choose: 'Choose a .gguf file…',
+    choose: 'Choose a model…',
     change: 'Change model',
     fileFilter: 'GGUF models',
     emptyTitle: 'Choose a model to begin',
     emptyBody:
-      'LibrIA runs entirely on your computer. Pick a chat (instruct) model in GGUF format.',
+      'LibrIA runs entirely on your computer. Download a chat (instruct) model from Hugging Face, or use a GGUF file you already have.',
     loading: (file: string) => `Loading ${file}…`,
     ready: 'The model is ready. Write your first message.',
     none: 'No model loaded',
+  },
+  models: {
+    title: 'Models',
+    open: 'Models',
+    back: 'Back to conversations',
+    mine: 'My models',
+    discover: 'Discover',
+    cancel: 'Cancel',
+    // My models
+    importFile: 'Import a file…',
+    downloadsTitle: 'Downloads',
+    onThisComputer: 'On this computer',
+    noModels:
+      'No model yet. Find one in Discover, or import a GGUF file you already have.',
+    downloadedFrom: (repository: string) => `Downloaded from ${repository}`,
+    importedFrom: (folder: string) => `Imported from ${folder}`,
+    licence: (licence: string) => `Licence: ${licence}`,
+    noLicence: 'No licence declared',
+    inUse: 'In use',
+    missing: 'File not found',
+    use: 'Use',
+    useNamed: (name: string) => `Use ${name}`,
+    remove: 'Remove',
+    removeNamed: (name: string) => `Remove ${name}`,
+    removeQuestion: (name: string) => `Remove ${name}?`,
+    removeDeletes: (size: string) => `The file will be deleted from your disk (${size} freed).`,
+    removeForgets: 'The file stays where it is; LibrIA only forgets it.',
+    inUseCannotRemove: 'Load another model before removing this one.',
+    // Downloads
+    progress: (done: string, total: string) => `${done} of ${total}`,
+    remaining: (duration: string) => `about ${duration} left`,
+    queued: 'Waiting',
+    paused: 'Paused',
+    failed: 'Failed',
+    pause: 'Pause',
+    pauseNamed: (file: string) => `Pause ${file}`,
+    resume: 'Resume',
+    resumeNamed: (file: string) => `Resume ${file}`,
+    resumeAt: (percent: string) => `Resume (${percent})`,
+    retry: 'Retry',
+    retryNamed: (file: string) => `Retry ${file}`,
+    cancelNamed: (file: string) => `Cancel the download of ${file}`,
+    indicator: (percent: string) => `Downloading: ${percent}`,
+    indicatorFailed: 'A download failed',
+    notEnoughSpace: (needed: string, available: string) =>
+      `Not enough space on the disk: ${needed} must be free and ${available} are left. Free some space, or remove models you no longer use.`,
+    rateLimitedFor: (wait: string) =>
+      `Hugging Face is limiting requests for now. Try again in ${wait}.`,
+    // Discover
+    search: 'Search Hugging Face',
+    searchPlaceholder: 'Model name: qwen, llama, mistral…',
+    popular: 'Most downloaded',
+    results: (text: string) => `Results for “${text}”`,
+    noResults: (text: string) => `No GGUF model matches “${text}”.`,
+    searching: 'Searching…',
+    moreResults: 'More results',
+    by: (author: string) => `by ${author}`,
+    downloads: (count: string) => `${count} downloads`,
+    gated: 'Restricted access',
+    gatedHint: 'Its publisher asks users to accept terms on Hugging Face first.',
+    tryAgain: 'Try again',
+    // A repository
+    backToResults: 'Results',
+    viewOnHub: 'View on Hugging Face',
+    memoryHint: (memory: string) => `Hints for the ${memory} of free memory`,
+    memoryUnknown: 'The free memory is unknown, so there is no hint.',
+    readingFiles: 'Reading the files…',
+    noFiles: 'This repository has no GGUF file LibrIA can download.',
+    fit: {
+      fits: 'Fits in memory',
+      tight: 'Tight',
+      too_large: 'Too large',
+    } satisfies Record<MemoryFit, string>,
+    fitHint: {
+      fits: 'The model and its working memory fit in the free memory.',
+      tight: 'The model fits with little room left: it may be slow, and other apps may suffer.',
+      too_large: 'The model is larger than the free memory: it would not load, or very slowly.',
+    } satisfies Record<MemoryFit, string>,
+    download: 'Download',
+    downloadNamed: (file: string) => `Download ${file}`,
+    inLibrary: 'In my models',
+    // Before a download
+    licenceQuestion: (file: string) => `Download ${file}?`,
+    licenceIs: (licence: string) => `Licence: ${licence}`,
+    readLicence: 'Read the licence on the model page',
+    noLicenceDeclared:
+      'This repository declares no licence: read its page before using the model.',
+    readPage: 'Read the model page',
+    notCovered:
+      'LibrIA’s licence does not cover models: each has its own, set by its publisher, and it is up to you to respect it.',
+    gatedWarning:
+      'Restricted access: its publisher asks users to accept terms on Hugging Face, and LibrIA cannot use a Hugging Face account yet. The download will probably be refused.',
+    accept: (licence: string) => `I have read the licence ${licence} and agree to respect it.`,
+    acceptNoLicence: 'I have read the model page and agree to respect its terms.',
   },
   chat: {
     conversation: 'Conversation',
@@ -90,6 +184,8 @@ export const en = {
     invalid_model_path: 'This path does not point to a model file.',
     model_not_found: 'The model file cannot be found or read.',
     unsupported_format: 'This file is not a GGUF model.',
+    incomplete_model:
+      'This file holds only part of a model and cannot chat on its own. Choose the model’s main file.',
     no_model_loaded: 'Choose a model first.',
     context_too_long: 'The conversation is too long for this model.',
     missing_chat_template:
@@ -100,10 +196,29 @@ export const en = {
     model_in_use: 'Stop or wait for the replies in progress before changing the model.',
     conversation_not_found: 'This conversation no longer exists.',
     storage_failure: 'The conversations could not be saved or read. See the logs for details.',
+    model_not_in_library: 'This model is not in the library. Choose its file again.',
+    library_failure: 'The model library could not be saved or read. See the logs for details.',
     empty_title: 'Give the conversation a title.',
     title_too_long: 'This title is too long.',
     engine_failure: 'The inference engine failed. See the logs for details.',
     engine_stopped: 'The inference engine has stopped. Restart LibrIA.',
+    model_loaded: 'This model is in use. Load another one before removing it.',
+    offline:
+      'Cannot reach Hugging Face. Check your Internet connection. The models you already downloaded remain usable.',
+    timed_out: 'Hugging Face is not answering. Try again in a moment.',
+    rate_limited: 'Hugging Face is limiting requests for now. Try again in a moment.',
+    repository_not_found: 'This repository (or this file) does not exist or is private.',
+    remote_file_not_found: 'This repository (or this file) does not exist or is private.',
+    access_denied:
+      'This model has restricted access: its publisher asks users to accept terms on Hugging Face, and LibrIA cannot use a Hugging Face account yet. Look for another publication of this model.',
+    catalogue_unavailable: 'Hugging Face did not answer as expected. See the logs for details.',
+    network_failure:
+      'The connection was cut. What arrived is kept: Retry continues where the download stopped.',
+    download_storage_failure: 'The file could not be written to the disk. See the logs for details.',
+    not_enough_disk_space:
+      'Not enough space on the disk. Free some space, or remove models you no longer use.',
+    checksum_mismatch:
+      'The file received is damaged (its checksum does not match) and was deleted. Try again.',
     internal: 'Something unexpected went wrong.',
   } satisfies Record<ErrorCode, string>,
 }

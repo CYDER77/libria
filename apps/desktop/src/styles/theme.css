@@ -22,6 +22,7 @@
   --danger: #9e3a2a;
   --danger-bg: #f8eae6;
   --danger-border: #eac8bf;
+  --warning: #8a5a00;
   --focus: #2f6b66;
   --shadow: 0 1px 2px rgb(36 34 30 / 0.06), 0 4px 16px rgb(36 34 30 / 0.06);
 
@@ -54,6 +55,7 @@
     --danger: #f0a596;
     --danger-bg: #2d1c19;
     --danger-border: #573129;
+    --warning: #e3b55c;
     --focus: #86c6be;
     --shadow: 0 1px 2px rgb(0 0 0 / 0.3), 0 4px 16px rgb(0 0 0 / 0.25);
   }
@@ -86,6 +88,7 @@ body {
 }
 
 button,
+input,
 textarea {
   font: inherit;
   color: inherit;
@@ -101,9 +104,14 @@ textarea {
   outline-offset: 2px;
 }
 
-/* Read by screen readers, invisible on screen. */
+/* Read by screen readers, invisible on screen. Pinned to the top corner of
+   its positioned ancestor: without a place of its own, it would stay where
+   the text flows, and at the bottom of a long conversation, out of the
+   list that should clip it, it made the whole page scroll. */
 .visually-hidden {
   position: absolute;
+  top: 0;
+  left: 0;
   width: 1px;
   height: 1px;
   margin: -1px;
@@ -140,4 +148,108 @@ textarea {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+/* The buttons of the models screen: quiet, or filled for the main action. */
+.button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.3rem 0.75rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-small);
+  background: none;
+  color: var(--text);
+  font-size: 0.85rem;
+  font-weight: 560;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.button:hover:not(:disabled) {
+  background: var(--surface-sunken);
+}
+
+.button:disabled {
+  color: var(--text-muted);
+  cursor: default;
+  opacity: 0.6;
+}
+
+.button.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
+
+.button.primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+/* A link that leaves the app, drawn as text. */
+.link {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent);
+  font-size: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+/* A short label beside a name: a state, a warning. */
+.badge {
+  display: inline-block;
+  flex: none;
+  padding: 0 0.45rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  font-weight: 560;
+  line-height: 1.5rem;
+  white-space: nowrap;
+}
+
+.badge.good {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.badge.warning {
+  border-color: var(--warning);
+  color: var(--warning);
+}
+
+.badge.danger {
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+/* A download's progress: the native bar, drawn in the app's colours. */
+progress {
+  width: 100%;
+  height: 0.4rem;
+  border: none;
+  border-radius: 999px;
+  background: var(--surface-sunken);
+  appearance: none;
+}
+
+progress::-webkit-progress-bar {
+  border-radius: 999px;
+  background: var(--surface-sunken);
+}
+
+progress::-webkit-progress-value {
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+progress::-moz-progress-bar {
+  border-radius: 999px;
+  background: var(--accent);
 }

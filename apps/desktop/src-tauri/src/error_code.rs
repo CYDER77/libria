@@ -1,5 +1,7 @@
 use libria_application::ApplicationError;
-use libria_application::ports::{InferenceError, RepositoryError};
+use libria_application::ports::{
+    CatalogError, DownloadError, DownloadListError, InferenceError, LibraryError, RepositoryError,
+};
 use libria_domain::DomainError;
 use serde::Serialize;
 
@@ -22,6 +24,9 @@ pub enum ErrorCode {
     ModelNotFound,
     /// The file is not in a format the engine can load.
     UnsupportedFormat,
+    /// The file holds only part of a model, such as a multi-token
+    /// prediction head, and cannot chat on its own.
+    IncompleteModel,
     /// A reply was asked for before any model was loaded.
     NoModelLoaded,
     /// The conversation no longer fits in the model's context window.
@@ -44,6 +49,12 @@ pub enum ErrorCode {
     /// The conversations could not be read or saved (disk full, damaged
     /// file); details go to the logs.
     StorageFailure,
+    /// No model of the library has the path the command named: the page
+    /// asked to load a file it had not imported.
+    ModelNotInLibrary,
+    /// The library of models could not be read or saved, or a model's file
+    /// could not be deleted; details go to the logs.
+    LibraryFailure,
     /// A conversation title was empty or only whitespace.
     EmptyTitle,
     /// A conversation title was longer than the limit.
@@ -53,8 +64,68 @@ pub enum ErrorCode {
     /// The engine's thread has stopped, so nothing works until the app
     /// restarts.
     EngineStopped,
+    /// The model to remove is the one loaded now: another one must be
+    /// loaded first.
+    ModelLoaded,
+    /// The model catalogue could not be reached: no network, most likely.
+    Offline,
+    /// The model catalogue was reached but did not answer in time.
+    TimedOut,
+    /// The model catalogue refuses requests for a while, because too many
+    /// were made.
+    RateLimited,
+    /// No repository of the catalogue has this id, or it is private.
+    RepositoryNotFound,
+    /// The catalogue has no such file any more, or it is private.
+    RemoteFileNotFound,
+    /// The repository is gated: its publisher asks users to accept terms,
+    /// and LibrIA cannot use a catalogue account yet.
+    AccessDenied,
+    /// The catalogue failed, or gave an answer that could not be read;
+    /// details go to the logs.
+    CatalogueUnavailable,
+    /// The connection dropped during a download; what arrived is kept.
+    NetworkFailure,
+    /// A downloaded file could not be written, read back or deleted on
+    /// disk; details go to the logs.
+    DownloadStorageFailure,
+    /// The disk has too little free space for the rest of the file.
+    NotEnoughDiskSpace,
+    /// The downloaded file was damaged on the way, so it was deleted.
+    ChecksumMismatch,
     /// A failure that the commands should never cause: a bug.
     Internal,
+}
+
+/// The code of a failed use case. A failure of the engine, of a storage,
+/// of the catalogue or of the network carries details that the code
+/// drops, so they are written to the log first.
+pub(crate) fn code_of(error: ApplicationError) -> ErrorCode {
+    match &error {
+        ApplicationError::Inference(InferenceError::EngineFailure(details)) => {
+            tracing::error!("inference engine failure: {details}");
+        }
+        ApplicationError::Repository(RepositoryError::StorageFailure(details)) => {
+            tracing::error!("conversation storage failure: {details}");
+        }
+        ApplicationError::Library(LibraryError::Storage(details)) => {
+            tracing::error!("model library failure: {details}");
+        }
+        ApplicationError::Catalog(CatalogError::Unavailable(details)) => {
+            tracing::warn!("model catalogue unavailable: {details}");
+        }
+        ApplicationError::Download(DownloadError::Network(details)) => {
+            tracing::warn!("model download cut: {details}");
+        }
+        ApplicationError::Download(DownloadError::Storage(details)) => {
+            tracing::error!("model download could not be written: {details}");
+        }
+        ApplicationError::DownloadList(DownloadListError::Storage(details)) => {
+            tracing::error!("list of downloads failure: {details}");
+        }
+        _ => {}
+    }
+    error.into()
 }
 
 // The matches below list every variant, with no `_` catch-all: when a new
@@ -68,6 +139,16 @@ impl From<ApplicationError> for ErrorCode {
             ApplicationError::EmptyReply => Self::EmptyReply,
             ApplicationError::ReplyPending | ApplicationError::ModelLoading => Self::Busy,
             ApplicationError::ModelInUse => Self::ModelInUse,
+            ApplicationError::Library(error) => error.into(),
+            ApplicationError::ModelLoaded => Self::ModelLoaded,
+            ApplicationError::Catalog(error) => error.into(),
+            ApplicationError::Download(error) => error.into(),
+            ApplicationError::NotEnoughDiskSpace { .. } => Self::NotEnoughDiskSpace,
+            ApplicationError::ChecksumMismatch => Self::ChecksumMismatch,
+            // A bug in the downloader, which the transfer thread logs.
+            ApplicationError::TransferStopped => Self::Internal,
+            // Kept in the same database file as the library, beside it.
+            ApplicationError::DownloadList(DownloadListError::Storage(_)) => Self::LibraryFailure,
         }
     }
 }
@@ -96,6 +177,14 @@ impl From<DomainError> for ErrorCode {
             DomainError::InterruptedNonAssistantMessage | DomainError::MisplacedSystemMessage => {
                 Self::Internal
             }
+            // Met when the page names a repository or a file: text that is
+            // no repository id, or no file name, names nothing there.
+            DomainError::InvalidRepositoryId => Self::RepositoryNotFound,
+            DomainError::EmptyFileName => Self::RemoteFileNotFound,
+            // The page sends back the checksum the catalogue gave it, and
+            // the downloader checks the progress it reports: only a bug
+            // breaks these.
+            DomainError::InvalidChecksum | DomainError::ProgressBeyondTotal => Self::Internal,
         }
     }
 }
@@ -110,11 +199,54 @@ impl From<RepositoryError> for ErrorCode {
     }
 }
 
+impl From<LibraryError> for ErrorCode {
+    fn from(error: LibraryError) -> Self {
+        match error {
+            LibraryError::NotInLibrary => Self::ModelNotInLibrary,
+            // The same codes as the engine's: the user meets the same
+            // problem, a file to import or to load that is gone or no GGUF.
+            LibraryError::FileNotFound => Self::ModelNotFound,
+            LibraryError::UnsupportedFormat => Self::UnsupportedFormat,
+            // The worker logs the details before they are dropped here.
+            LibraryError::Storage(_) => Self::LibraryFailure,
+        }
+    }
+}
+
+impl From<CatalogError> for ErrorCode {
+    fn from(error: CatalogError) -> Self {
+        match error {
+            CatalogError::RepositoryNotFound => Self::RepositoryNotFound,
+            CatalogError::Offline => Self::Offline,
+            CatalogError::TimedOut => Self::TimedOut,
+            CatalogError::RateLimited { .. } => Self::RateLimited,
+            // The caller logs the details before they are dropped here.
+            CatalogError::Unavailable(_) => Self::CatalogueUnavailable,
+        }
+    }
+}
+
+impl From<DownloadError> for ErrorCode {
+    fn from(error: DownloadError) -> Self {
+        match error {
+            DownloadError::AccessDenied => Self::AccessDenied,
+            DownloadError::NotFound => Self::RemoteFileNotFound,
+            DownloadError::Offline => Self::Offline,
+            DownloadError::TimedOut => Self::TimedOut,
+            DownloadError::RateLimited { .. } => Self::RateLimited,
+            // The caller logs the details before they are dropped here.
+            DownloadError::Network(_) => Self::NetworkFailure,
+            DownloadError::Storage(_) => Self::DownloadStorageFailure,
+        }
+    }
+}
+
 impl From<InferenceError> for ErrorCode {
     fn from(error: InferenceError) -> Self {
         match error {
             InferenceError::ModelNotFound => Self::ModelNotFound,
             InferenceError::UnsupportedFormat => Self::UnsupportedFormat,
+            InferenceError::IncompleteModel => Self::IncompleteModel,
             InferenceError::NoModelLoaded => Self::NoModelLoaded,
             InferenceError::ContextTooLong => Self::ContextTooLong,
             InferenceError::MissingChatTemplate => Self::MissingChatTemplate,
@@ -126,7 +258,59 @@ impl From<InferenceError> for ErrorCode {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+    use crate::logging::capture::log_of;
+
+    #[test]
+    fn the_details_a_code_drops_are_logged_first() {
+        let cases: [(ApplicationError, ErrorCode, &str); 7] = [
+            (
+                InferenceError::EngineFailure("out of memory".to_owned()).into(),
+                ErrorCode::EngineFailure,
+                "out of memory",
+            ),
+            (
+                RepositoryError::StorageFailure("disk full".to_owned()).into(),
+                ErrorCode::StorageFailure,
+                "disk full",
+            ),
+            (
+                LibraryError::Storage("database is locked".to_owned()).into(),
+                ErrorCode::LibraryFailure,
+                "database is locked",
+            ),
+            (
+                CatalogError::Unavailable("502 Bad Gateway".to_owned()).into(),
+                ErrorCode::CatalogueUnavailable,
+                "502 Bad Gateway",
+            ),
+            (
+                DownloadError::Network("connection reset".to_owned()).into(),
+                ErrorCode::NetworkFailure,
+                "connection reset",
+            ),
+            (
+                DownloadError::Storage("read-only file system".to_owned()).into(),
+                ErrorCode::DownloadStorageFailure,
+                "read-only file system",
+            ),
+            (
+                DownloadListError::Storage("no such table: downloads".to_owned()).into(),
+                ErrorCode::LibraryFailure,
+                "no such table: downloads",
+            ),
+        ];
+
+        for (error, expected, details) in cases {
+            let mut code = None;
+            let log = log_of(|| code = Some(code_of(error)));
+
+            assert_eq!(code, Some(expected));
+            assert!(log.contains(details), "log: {log:?}");
+        }
+    }
 
     #[test]
     fn each_application_error_has_its_code() {
@@ -163,6 +347,10 @@ mod tests {
                 ErrorCode::UnsupportedFormat,
             ),
             (
+                InferenceError::IncompleteModel.into(),
+                ErrorCode::IncompleteModel,
+            ),
+            (
                 InferenceError::NoModelLoaded.into(),
                 ErrorCode::NoModelLoaded,
             ),
@@ -196,6 +384,82 @@ mod tests {
                 RepositoryError::StorageFailure("disk full".to_owned()).into(),
                 ErrorCode::StorageFailure,
             ),
+            (
+                DomainError::InvalidRepositoryId.into(),
+                ErrorCode::RepositoryNotFound,
+            ),
+            (
+                DomainError::EmptyFileName.into(),
+                ErrorCode::RemoteFileNotFound,
+            ),
+            (DomainError::InvalidChecksum.into(), ErrorCode::Internal),
+            (DomainError::ProgressBeyondTotal.into(), ErrorCode::Internal),
+            (
+                CatalogError::RepositoryNotFound.into(),
+                ErrorCode::RepositoryNotFound,
+            ),
+            (CatalogError::Offline.into(), ErrorCode::Offline),
+            (CatalogError::TimedOut.into(), ErrorCode::TimedOut),
+            (
+                CatalogError::RateLimited { retry_after: None }.into(),
+                ErrorCode::RateLimited,
+            ),
+            (
+                CatalogError::Unavailable("502 Bad Gateway".to_owned()).into(),
+                ErrorCode::CatalogueUnavailable,
+            ),
+            (DownloadError::AccessDenied.into(), ErrorCode::AccessDenied),
+            (
+                DownloadError::NotFound.into(),
+                ErrorCode::RemoteFileNotFound,
+            ),
+            (DownloadError::Offline.into(), ErrorCode::Offline),
+            (DownloadError::TimedOut.into(), ErrorCode::TimedOut),
+            (
+                DownloadError::RateLimited {
+                    retry_after: Some(Duration::from_secs(30)),
+                }
+                .into(),
+                ErrorCode::RateLimited,
+            ),
+            (
+                DownloadError::Network("connection reset".to_owned()).into(),
+                ErrorCode::NetworkFailure,
+            ),
+            (
+                DownloadError::Storage("read-only file system".to_owned()).into(),
+                ErrorCode::DownloadStorageFailure,
+            ),
+            (ApplicationError::ModelLoaded, ErrorCode::ModelLoaded),
+            (
+                LibraryError::NotInLibrary.into(),
+                ErrorCode::ModelNotInLibrary,
+            ),
+            (LibraryError::FileNotFound.into(), ErrorCode::ModelNotFound),
+            (
+                LibraryError::UnsupportedFormat.into(),
+                ErrorCode::UnsupportedFormat,
+            ),
+            (
+                LibraryError::Storage("disk full".to_owned()).into(),
+                ErrorCode::LibraryFailure,
+            ),
+            (
+                ApplicationError::NotEnoughDiskSpace {
+                    needed_bytes: 2,
+                    available_bytes: 1,
+                },
+                ErrorCode::NotEnoughDiskSpace,
+            ),
+            (
+                ApplicationError::ChecksumMismatch,
+                ErrorCode::ChecksumMismatch,
+            ),
+            (ApplicationError::TransferStopped, ErrorCode::Internal),
+            (
+                DownloadListError::Storage("disk full".to_owned()).into(),
+                ErrorCode::LibraryFailure,
+            ),
         ];
 
         for (error, code) in cases {
@@ -210,6 +474,7 @@ mod tests {
             (ErrorCode::InvalidModelPath, "invalid_model_path"),
             (ErrorCode::ModelNotFound, "model_not_found"),
             (ErrorCode::UnsupportedFormat, "unsupported_format"),
+            (ErrorCode::IncompleteModel, "incomplete_model"),
             (ErrorCode::NoModelLoaded, "no_model_loaded"),
             (ErrorCode::ContextTooLong, "context_too_long"),
             (ErrorCode::MissingChatTemplate, "missing_chat_template"),
@@ -222,10 +487,27 @@ mod tests {
             (ErrorCode::ModelInUse, "model_in_use"),
             (ErrorCode::ConversationNotFound, "conversation_not_found"),
             (ErrorCode::StorageFailure, "storage_failure"),
+            (ErrorCode::ModelNotInLibrary, "model_not_in_library"),
+            (ErrorCode::LibraryFailure, "library_failure"),
             (ErrorCode::EmptyTitle, "empty_title"),
             (ErrorCode::TitleTooLong, "title_too_long"),
             (ErrorCode::EngineFailure, "engine_failure"),
             (ErrorCode::EngineStopped, "engine_stopped"),
+            (ErrorCode::ModelLoaded, "model_loaded"),
+            (ErrorCode::Offline, "offline"),
+            (ErrorCode::TimedOut, "timed_out"),
+            (ErrorCode::RateLimited, "rate_limited"),
+            (ErrorCode::RepositoryNotFound, "repository_not_found"),
+            (ErrorCode::RemoteFileNotFound, "remote_file_not_found"),
+            (ErrorCode::AccessDenied, "access_denied"),
+            (ErrorCode::CatalogueUnavailable, "catalogue_unavailable"),
+            (ErrorCode::NetworkFailure, "network_failure"),
+            (
+                ErrorCode::DownloadStorageFailure,
+                "download_storage_failure",
+            ),
+            (ErrorCode::NotEnoughDiskSpace, "not_enough_disk_space"),
+            (ErrorCode::ChecksumMismatch, "checksum_mismatch"),
             (ErrorCode::Internal, "internal"),
         ];
 
@@ -235,11 +517,12 @@ mod tests {
     }
 
     /// Every code, in declaration order.
-    const EVERY_CODE: [ErrorCode; 18] = [
+    const EVERY_CODE: [ErrorCode; 33] = [
         ErrorCode::EmptyMessage,
         ErrorCode::InvalidModelPath,
         ErrorCode::ModelNotFound,
         ErrorCode::UnsupportedFormat,
+        ErrorCode::IncompleteModel,
         ErrorCode::NoModelLoaded,
         ErrorCode::ContextTooLong,
         ErrorCode::MissingChatTemplate,
@@ -249,10 +532,24 @@ mod tests {
         ErrorCode::ModelInUse,
         ErrorCode::ConversationNotFound,
         ErrorCode::StorageFailure,
+        ErrorCode::ModelNotInLibrary,
+        ErrorCode::LibraryFailure,
         ErrorCode::EmptyTitle,
         ErrorCode::TitleTooLong,
         ErrorCode::EngineFailure,
         ErrorCode::EngineStopped,
+        ErrorCode::ModelLoaded,
+        ErrorCode::Offline,
+        ErrorCode::TimedOut,
+        ErrorCode::RateLimited,
+        ErrorCode::RepositoryNotFound,
+        ErrorCode::RemoteFileNotFound,
+        ErrorCode::AccessDenied,
+        ErrorCode::CatalogueUnavailable,
+        ErrorCode::NetworkFailure,
+        ErrorCode::DownloadStorageFailure,
+        ErrorCode::NotEnoughDiskSpace,
+        ErrorCode::ChecksumMismatch,
         ErrorCode::Internal,
     ];
 
@@ -265,6 +562,7 @@ mod tests {
             | ErrorCode::InvalidModelPath
             | ErrorCode::ModelNotFound
             | ErrorCode::UnsupportedFormat
+            | ErrorCode::IncompleteModel
             | ErrorCode::NoModelLoaded
             | ErrorCode::ContextTooLong
             | ErrorCode::MissingChatTemplate
@@ -274,10 +572,24 @@ mod tests {
             | ErrorCode::ModelInUse
             | ErrorCode::ConversationNotFound
             | ErrorCode::StorageFailure
+            | ErrorCode::ModelNotInLibrary
+            | ErrorCode::LibraryFailure
             | ErrorCode::EmptyTitle
             | ErrorCode::TitleTooLong
             | ErrorCode::EngineFailure
             | ErrorCode::EngineStopped
+            | ErrorCode::ModelLoaded
+            | ErrorCode::Offline
+            | ErrorCode::TimedOut
+            | ErrorCode::RateLimited
+            | ErrorCode::RepositoryNotFound
+            | ErrorCode::RemoteFileNotFound
+            | ErrorCode::AccessDenied
+            | ErrorCode::CatalogueUnavailable
+            | ErrorCode::NetworkFailure
+            | ErrorCode::DownloadStorageFailure
+            | ErrorCode::NotEnoughDiskSpace
+            | ErrorCode::ChecksumMismatch
             | ErrorCode::Internal => {}
         }
     }

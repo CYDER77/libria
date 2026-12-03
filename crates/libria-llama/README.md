@@ -10,6 +10,14 @@ and the port's own types.
 ## What it does
 
 - Starts the llama.cpp backend once per process, on first use.
+- Reads the file's header before llama.cpp loads it, and refuses a file
+  that lacks some of its model's layers with
+  `InferenceError::IncompleteModel`: a multi-token prediction head
+  published alone, for example (Unsloth's `MTP/mtp-….gguf`). The bundled
+  llama.cpp loads such a file of the `qwen4exp` architecture without a
+  word, then crashes the whole process when the first reply starts. The
+  check needs each layer's tensors named `blk.<n>.…`; a split model, or
+  one whose layers are named otherwise, is left to llama.cpp.
 - Lays out the conversation with the chat template embedded in the GGUF
   file. A file without a template is refused with
   `InferenceError::MissingChatTemplate`, and a template that llama.cpp's
@@ -59,6 +67,24 @@ engine loads:
 |----------------|----------------------------|-----------------------------------------------------------------------------------------------|
 | `gpu_layers`   | all (`ALL_GPU_LAYERS`)     | Layers that run on the GPU; 0 keeps the model on the CPU. Ignored by a CPU-only build.        |
 | `context_size` | 4096                       | Most tokens for one reply, conversation included; capped at the model's training length.     |
+| `threads`      | 4 (`DEFAULT_THREADS`)      | CPU threads that read the conversation and write the reply; one per physical core is fastest. |
+
+llama.cpp does not count the machine's cores: left to itself it uses 4
+threads, whatever the processor. The desktop app gives it one per
+physical core. Measured on 2026-12-03 with Qwen3.8-27B `UD-Q2_K_XL`
+(9.9 GB), release build, CPU only, on an AMD Ryzen AI 9 HX 370 (12
+cores, 24 logical), median of two runs:
+
+| Threads | Reading the prompt | Writing the reply |
+|---------|--------------------|-------------------|
+| 4       | 12.1 tokens/s      | 2.6 tokens/s      |
+| 8       | 19.3 tokens/s      | 4.0 tokens/s      |
+| 12      | 24.2 tokens/s      | 4.9 tokens/s      |
+| 16      | 24.3 tokens/s      | 4.7 tokens/s      |
+| 24      | 24.1 tokens/s      | 4.5 tokens/s      |
+
+Threads on the logical cores share the physical ones: they add nothing
+to the reading and slow the writing down.
 
 ## Cargo features
 

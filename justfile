@@ -30,6 +30,11 @@ test-model *cargo_args:
     cargo test -p libria-llama --test real_model {{cargo_args}} -- --ignored
     cargo test -p libria-desktop --test real_model -- --ignored
 
+# They download from huggingface.co, so they need the network.
+# Run the tests that reach the real Hugging Face hub.
+test-hub:
+    cargo test -p libria-hub --test real_hub -- --ignored
+
 # Check advisories, licences, bans and sources of the dependency graph.
 deny:
     cargo deny check

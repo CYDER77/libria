@@ -5,11 +5,16 @@
 import type {
   ConversationSummary,
   ConversationView,
+  DownloadRequest,
+  DownloadView,
   GenerationStateChange,
+  LocalModelView,
+  RepositoryFiles,
+  SearchPage,
   StartupProblem,
 } from './api'
 
-/** Everything the chat screen asks of the system around it. */
+/** Everything the screens ask of the system around them. */
 export interface Backend {
   /**
    * Why the app opened without its conversations, or null when it has
@@ -18,8 +23,41 @@ export interface Backend {
   startupProblem(): Promise<StartupProblem | null>
   /** Asks the user for a GGUF file; resolves with its path, or null if cancelled. */
   chooseModelFile(): Promise<string | null>
-  /** Loads the model at `path`; resolves once it is loaded. */
+  /**
+   * Adds the GGUF file at `path` to the library where it is, once checked;
+   * resolves with its entry.
+   */
+  importModel(path: string): Promise<LocalModelView>
+  /** Loads the model of the library at `path`; resolves once it is loaded. */
   loadModel(path: string): Promise<void>
+  /** Every model of the library, in the order they were added. */
+  listModels(): Promise<LocalModelView[]>
+  /** Takes the model at `path` out of the library, deleting its file if downloaded. */
+  removeModel(path: string): Promise<void>
+  /** One page of the catalogue's repositories whose name contains `text`. */
+  searchModels(text: string, after: string | null): Promise<SearchPage>
+  /** The files of `repository`, smallest first. */
+  listModelFiles(repository: string): Promise<RepositoryFiles>
+  /** Every download not ended yet, in the order asked. */
+  listDownloads(): Promise<DownloadView[]>
+  /** Queues the download of `file`, whose licence the user accepted. */
+  startDownload(file: DownloadRequest): Promise<void>
+  /** Pauses the download of `file` in `repository`. */
+  pauseDownload(repository: string, file: string): Promise<void>
+  /** Queues the paused or failed download of `file` in `repository` again. */
+  resumeDownload(repository: string, file: string): Promise<void>
+  /** Cancels the download of `file` in `repository`, deleting what arrived. */
+  cancelDownload(repository: string, file: string): Promise<void>
+  /**
+   * Calls `handler` with every download not ended yet, each time the list
+   * changes. Resolves with the function that stops listening.
+   */
+  onDownloadsChange(handler: (downloads: DownloadView[]) => void): Promise<() => void>
+  /**
+   * Calls `handler` each time a download adds a model to the library.
+   * Resolves with the function that stops listening.
+   */
+  onLibraryChange(handler: () => void): Promise<() => void>
   /** Starts a new, empty conversation. */
   createConversation(): Promise<ConversationView>
   /** Every conversation, the most recently updated first. */

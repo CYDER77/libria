@@ -50,6 +50,18 @@ pub enum DomainError {
         crate::Title::MAX_CHARS
     )]
     TitleTooLong,
+    /// A catalogue repository id was not of the form "owner/name".
+    #[error("repository id must be of the form \"owner/name\"")]
+    InvalidRepositoryId,
+    /// A model file name was empty or only whitespace.
+    #[error("model file name is empty or only whitespace")]
+    EmptyFileName,
+    /// A checksum was not 64 hexadecimal digits, the form of a SHA-256.
+    #[error("checksum is not a SHA-256 written as 64 hexadecimal digits")]
+    InvalidChecksum,
+    /// A download's progress counted more bytes than the file has.
+    #[error("downloaded bytes exceed the file's size")]
+    ProgressBeyondTotal,
 }
 
 #[cfg(test)]

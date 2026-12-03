@@ -1,6 +1,8 @@
 use libria_domain::DomainError;
 
-use crate::ports::{InferenceError, RepositoryError};
+use crate::ports::{
+    CatalogError, DownloadError, DownloadListError, InferenceError, LibraryError, RepositoryError,
+};
 
 /// Why a use case failed: a domain rule was broken, a port failed, or the
 /// use case itself could not finish.
@@ -31,7 +33,44 @@ pub enum ApplicationError {
     /// those replies were asked of the model loaded now.
     #[error("a reply is queued or being written with the current model")]
     ModelInUse,
+    /// The model is the one loaded now, which the engine reads from its
+    /// file: another one must be loaded before it leaves the library.
+    #[error("the model is loaded now")]
+    ModelLoaded,
     /// Another model is still loading.
     #[error("a model is already loading")]
     ModelLoading,
+    /// The model catalogue failed, or has no repository with the requested
+    /// id.
+    #[error(transparent)]
+    Catalog(#[from] CatalogError),
+    /// A model file could not be downloaded.
+    #[error(transparent)]
+    Download(#[from] DownloadError),
+    /// The library of model files failed, or has no model with the
+    /// requested path.
+    #[error(transparent)]
+    Library(#[from] LibraryError),
+    /// The list of downloads kept for the app's next start could not be
+    /// read or written.
+    #[error(transparent)]
+    DownloadList(#[from] DownloadListError),
+    /// The disk has too little free space for the rest of the file, so
+    /// the download was not started.
+    #[error("{needed_bytes} bytes are needed on disk but only {available_bytes} are free")]
+    NotEnoughDiskSpace {
+        /// The bytes still to download.
+        needed_bytes: u64,
+        /// The bytes free on the disk.
+        available_bytes: u64,
+    },
+    /// The downloaded file's SHA-256 is not the one the catalogue gave: the
+    /// file was damaged or changed on the way, so it was deleted.
+    #[error("the downloaded file's checksum does not match the catalogue's")]
+    ChecksumMismatch,
+    /// The transfer of a download stopped without saying how it ended: a
+    /// bug in the downloader. What arrived is kept, and the download can
+    /// be tried again.
+    #[error("the transfer stopped unexpectedly")]
+    TransferStopped,
 }

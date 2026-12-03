@@ -1,11 +1,14 @@
 <!--
   The thin bar at the top: the button that shows or hides the list of
   conversations, the app's name, the model in use with a button to change
-  it, and the language switch.
+  it, how the downloads go, the button to the models screen, and the
+  language switch.
 -->
 <script lang="ts">
   import type { ModelState } from '../chat/session.svelte'
   import { i18n } from '../i18n'
+  import { formatPercent } from '../models/format'
+  import type { Indicator } from '../models/models.svelte'
   import LanguageSwitch from './LanguageSwitch.svelte'
 
   interface Props {
@@ -17,14 +20,30 @@
     model: ModelState
     /** Whether to show the model: not while the empty state shows it. */
     showModel: boolean
-    /** Whether another model can be chosen now. */
-    canChooseModel: boolean
-    /** Asks for a model file and loads it. */
+    /** Opens the models screen, to choose another model. */
     onChooseModel: () => void
+    /** What to say of the downloads; null for nothing. */
+    indicator: Indicator | null
+    /** Opens the models screen on the downloads. */
+    onOpenDownloads: () => void
+    /** Opens the models screen. */
+    onOpenModels: () => void
   }
 
-  let { sidebarOpen, onToggleSidebar, model, showModel, canChooseModel, onChooseModel }: Props =
-    $props()
+  let {
+    sidebarOpen,
+    onToggleSidebar,
+    model,
+    showModel,
+    onChooseModel,
+    indicator,
+    onOpenDownloads,
+    onOpenModels,
+  }: Props = $props()
+
+  const percent = $derived(
+    indicator?.kind === 'progress' ? formatPercent(indicator.fraction, i18n.locale) : '',
+  )
 </script>
 
 <header class="top">
@@ -55,11 +74,35 @@
       {:else}
         <span class="model-name muted">{i18n.m.model.none}</span>
       {/if}
-      <button type="button" class="quiet" disabled={!canChooseModel} onclick={onChooseModel}>
+      <button type="button" class="quiet" onclick={onChooseModel}>
         {model.status === 'none' ? i18n.m.model.choose : i18n.m.model.change}
       </button>
     {/if}
   </div>
+
+  {#if indicator?.kind === 'progress'}
+    <button
+      type="button"
+      class="quiet indicator"
+      aria-label={i18n.m.models.indicator(percent)}
+      title={i18n.m.models.indicator(percent)}
+      onclick={onOpenDownloads}
+    >
+      <span aria-hidden="true">↓</span>
+      {percent}
+    </button>
+  {:else if indicator?.kind === 'failed'}
+    <button
+      type="button"
+      class="quiet indicator failed"
+      aria-label={i18n.m.models.indicatorFailed}
+      title={i18n.m.models.indicatorFailed}
+      onclick={onOpenDownloads}
+    >
+      <span aria-hidden="true">↓ !</span>
+    </button>
+  {/if}
+  <button type="button" class="quiet" onclick={onOpenModels}>{i18n.m.models.open}</button>
 
   <LanguageSwitch />
 </header>
@@ -148,5 +191,15 @@
   .quiet:disabled {
     color: var(--text-muted);
     cursor: default;
+  }
+
+  .indicator {
+    margin-right: -0.75rem;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .failed {
+    border-color: var(--danger-border);
+    color: var(--danger);
   }
 </style>

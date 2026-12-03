@@ -1,10 +1,14 @@
-//! The real time and the real random ids, behind the application's
-//! [`Clock`] and [`IdGenerator`] ports.
+//! The real time, the real random ids and the real memory, behind the
+//! application's [`Clock`], [`IdGenerator`] and [`SystemMemory`] ports,
+//! and the inference engine's settings for this computer.
 
+use std::num::NonZeroU32;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use libria_application::ports::{Clock, IdGenerator};
+use libria_application::ports::{Clock, IdGenerator, SystemMemory};
 use libria_domain::{ConversationId, Timestamp};
+use libria_llama::LlamaSettings;
+use sysinfo::{MemoryRefreshKind, System};
 use uuid::Uuid;
 
 /// Reads the operating system's clock.
@@ -26,6 +30,42 @@ impl IdGenerator for RandomIds {
     fn new_conversation_id(&mut self) -> ConversationId {
         ConversationId::from_uuid(Uuid::new_v4())
     }
+}
+
+/// Reads how much memory the computer has to spare, through the `sysinfo`
+/// crate, which knows how to ask Linux, macOS and Windows.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MachineMemory;
+
+impl SystemMemory for MachineMemory {
+    fn available_bytes(&self) -> Option<u64> {
+        // A fresh reading each time: the port is asked rarely (when a
+        // repository's files are listed), and reading only the RAM is
+        // quick.
+        let mut system = System::new();
+        system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+        // 0 is what sysinfo gives when the system did not tell.
+        Some(system.available_memory()).filter(|&bytes| bytes > 0)
+    }
+}
+
+/// The inference engine's settings for this computer: its defaults, but
+/// one thread per physical core, which llama.cpp does not count itself.
+pub fn engine_settings() -> LlamaSettings {
+    LlamaSettings {
+        threads: threads_for(System::physical_core_count()),
+        ..LlamaSettings::default()
+    }
+}
+
+/// One thread per physical core: more, on the logical cores that share
+/// them, only slow the writing down. Without a count from the system,
+/// llama.cpp's default.
+fn threads_for(physical_cores: Option<usize>) -> NonZeroU32 {
+    physical_cores
+        .and_then(|cores| u32::try_from(cores).ok())
+        .and_then(NonZeroU32::new)
+        .unwrap_or(LlamaSettings::DEFAULT_THREADS)
 }
 
 /// The milliseconds between the Unix epoch and `time`, negative before it.
@@ -65,6 +105,34 @@ mod tests {
         let past = Timestamp::from_unix_millis(1_767_225_600_000);
 
         assert!(SystemClock.now() > past);
+    }
+
+    #[test]
+    fn the_machine_has_some_memory_to_spare() {
+        let available = MachineMemory.available_bytes();
+
+        assert!(available.is_some_and(|bytes| bytes > 0), "{available:?}");
+    }
+
+    #[test]
+    fn the_engine_runs_on_one_thread_per_physical_core() {
+        assert_eq!(threads_for(Some(12)).get(), 12);
+    }
+
+    #[test]
+    fn without_a_core_count_the_engine_keeps_llama_cpp_s_default() {
+        assert_eq!(threads_for(None), LlamaSettings::DEFAULT_THREADS);
+        assert_eq!(threads_for(Some(0)), LlamaSettings::DEFAULT_THREADS);
+    }
+
+    #[test]
+    fn only_the_threads_of_the_engine_depend_on_the_machine() {
+        let settings = LlamaSettings {
+            threads: LlamaSettings::DEFAULT_THREADS,
+            ..engine_settings()
+        };
+
+        assert_eq!(settings, LlamaSettings::default());
     }
 
     #[test]

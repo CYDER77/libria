@@ -7,7 +7,7 @@ import { i18n, type Locale } from './lib/i18n'
 import { en } from './lib/i18n/en'
 import { fr } from './lib/i18n/fr'
 import { LAST_CONVERSATION_KEY } from './lib/chat/session.svelte'
-import { CONVERSATION_ID, FakeBackend } from './lib/testing/fake-backend'
+import { CONVERSATION_ID, FakeBackend, importedModel } from './lib/testing/fake-backend'
 import { setNarrowWindow } from './lib/testing/media'
 
 const MODEL_FILE = 'qwen2.5-0.5b-instruct-q4_k_m.gguf'
@@ -17,14 +17,21 @@ let backend: FakeBackend
 beforeEach(() => {
   i18n.locale = 'en'
   backend = new FakeBackend()
+  backend.library = [importedModel(`/home/user/models/${MODEL_FILE}`)]
 })
 
 function renderApp() {
   return render(App, { props: { backend } })
 }
 
-async function loadModel() {
+/** Opens the models screen from the empty state and uses the model of the library. */
+async function chooseTheModel() {
   await userEvent.click(screen.getByRole('button', { name: en.model.choose }))
+  await userEvent.click(await screen.findByRole('button', { name: en.models.useNamed(MODEL_FILE) }))
+}
+
+async function loadModel() {
+  await chooseTheModel()
   backend.finishLoading()
   await screen.findByText(en.model.ready)
 }
@@ -34,7 +41,7 @@ function messages(): HTMLElement[] {
 }
 
 describe('choosing a model', () => {
-  it('invites the user to choose a .gguf file', () => {
+  it('invites the user to choose a model', () => {
     renderApp()
 
     expect(screen.getByRole('heading', { name: en.model.emptyTitle })).toBeDefined()
@@ -44,7 +51,7 @@ describe('choosing a model', () => {
   it('shows the model loading, then its name', async () => {
     renderApp()
 
-    await userEvent.click(screen.getByRole('button', { name: en.model.choose }))
+    await chooseTheModel()
 
     expect(screen.getByRole('status').textContent).toContain(en.model.loading(MODEL_FILE))
 
@@ -57,7 +64,7 @@ describe('choosing a model', () => {
 
   it('translates the reason a model could not be loaded, and lets it be dismissed', async () => {
     renderApp()
-    await userEvent.click(screen.getByRole('button', { name: en.model.choose }))
+    await chooseTheModel()
 
     backend.failLoading('missing_chat_template')
 
@@ -153,7 +160,7 @@ describe('languages', () => {
 
   it('translates an error code in the current language', async () => {
     renderApp()
-    await userEvent.click(screen.getByRole('button', { name: en.model.choose }))
+    await chooseTheModel()
     backend.failLoading('unsupported_format')
     expect((await screen.findByRole('alert')).textContent).toContain(en.errors.unsupported_format)
 

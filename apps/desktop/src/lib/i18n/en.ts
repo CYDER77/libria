@@ -184,6 +184,8 @@ export const en = {
     invalid_model_path: 'This path does not point to a model file.',
     model_not_found: 'The model file cannot be found or read.',
     unsupported_format: 'This file is not a GGUF model.',
+    incomplete_model:
+      'This file holds only part of a model and cannot chat on its own. Choose the model’s main file.',
     no_model_loaded: 'Choose a model first.',
     context_too_long: 'The conversation is too long for this model.',
     missing_chat_template:

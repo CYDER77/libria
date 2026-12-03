@@ -39,8 +39,9 @@ pub struct FileChoice {
 ///
 /// The parts of a model split into several files are left out: one part
 /// alone cannot be loaded, and downloading them together is not supported
-/// yet. A partial file that cannot be measured counts as none: the
-/// download itself will say what is wrong.
+/// yet. So are the multi-token prediction heads, which only speed up the
+/// model they go with and cannot chat alone. A partial file that cannot be
+/// measured counts as none: the download itself will say what is wrong.
 pub fn list_model_files(
     catalog: &dyn ModelCatalog,
     memory: &dyn SystemMemory,
@@ -51,7 +52,7 @@ pub fn list_model_files(
     let mut files: Vec<FileChoice> = catalog
         .list_files(repository)?
         .into_iter()
-        .filter(|file| !file.is_split_part())
+        .filter(|file| !file.is_split_part() && !file.is_multi_token_prediction_head())
         .map(|file| {
             let remote = RemoteFile {
                 repository: repository.clone(),
@@ -218,6 +219,22 @@ mod tests {
         );
 
         assert_eq!(names(&listed), ["Qwen2.5-7B-Instruct-Q4_K_M.gguf"]);
+    }
+
+    #[test]
+    fn the_multi_token_prediction_heads_are_left_out() {
+        let catalog = catalog_with(vec![
+            file("Qwen3.8-Flash-Next-Q4_K_M.gguf", 40 * GIB),
+            file("MTP/mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf", 3 * GIB),
+        ]);
+
+        let listed = list(
+            &catalog,
+            FakeSystemMemory::unknown(),
+            &FakeModelDownloader::default(),
+        );
+
+        assert_eq!(names(&listed), ["Qwen3.8-Flash-Next-Q4_K_M.gguf"]);
     }
 
     #[test]

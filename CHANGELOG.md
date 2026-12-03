@@ -203,6 +203,13 @@ on the computer, all from the app, which goes online only when asked.
   reply while the user was within 48 px of its bottom. Now the first
   move up, however small, stops the following; coming back down near
   the bottom starts it again.
+- A file holding only part of a model, such as Unsloth's multi-token
+  prediction heads (`MTP/mtp-….gguf`), crashed the app at the first
+  question: the bundled llama.cpp loads it, then reads layers it does
+  not have. Loading now reads the file's header and refuses a file
+  missing some of its model's layers, with the new error code
+  `incomplete_model` (`InferenceError::IncompleteModel`), and Discover
+  no longer lists these heads (`ModelFile::is_multi_token_prediction_head`).
 
 ### Known limitations
 

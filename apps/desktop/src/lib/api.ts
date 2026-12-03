@@ -15,6 +15,7 @@ export const ERROR_CODES = [
   'invalid_model_path',
   'model_not_found',
   'unsupported_format',
+  'incomplete_model',
   'no_model_loaded',
   'context_too_long',
   'missing_chat_template',

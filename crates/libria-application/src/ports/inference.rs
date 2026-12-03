@@ -49,6 +49,11 @@ pub enum InferenceError {
     /// The model's format is one this engine cannot load.
     #[error("model format not supported by this engine")]
     UnsupportedFormat,
+    /// The model file holds only part of a model, not all its layers: a
+    /// multi-token prediction head, for example, which only speeds up the
+    /// model it goes with. It cannot write a reply on its own.
+    #[error("the model file holds only part of a model")]
+    IncompleteModel,
     /// A reply was asked for before any model was loaded.
     #[error("no model is loaded")]
     NoModelLoaded,

@@ -24,6 +24,9 @@ pub enum ErrorCode {
     ModelNotFound,
     /// The file is not in a format the engine can load.
     UnsupportedFormat,
+    /// The file holds only part of a model, such as a multi-token
+    /// prediction head, and cannot chat on its own.
+    IncompleteModel,
     /// A reply was asked for before any model was loaded.
     NoModelLoaded,
     /// The conversation no longer fits in the model's context window.
@@ -243,6 +246,7 @@ impl From<InferenceError> for ErrorCode {
         match error {
             InferenceError::ModelNotFound => Self::ModelNotFound,
             InferenceError::UnsupportedFormat => Self::UnsupportedFormat,
+            InferenceError::IncompleteModel => Self::IncompleteModel,
             InferenceError::NoModelLoaded => Self::NoModelLoaded,
             InferenceError::ContextTooLong => Self::ContextTooLong,
             InferenceError::MissingChatTemplate => Self::MissingChatTemplate,
@@ -341,6 +345,10 @@ mod tests {
             (
                 InferenceError::UnsupportedFormat.into(),
                 ErrorCode::UnsupportedFormat,
+            ),
+            (
+                InferenceError::IncompleteModel.into(),
+                ErrorCode::IncompleteModel,
             ),
             (
                 InferenceError::NoModelLoaded.into(),
@@ -466,6 +474,7 @@ mod tests {
             (ErrorCode::InvalidModelPath, "invalid_model_path"),
             (ErrorCode::ModelNotFound, "model_not_found"),
             (ErrorCode::UnsupportedFormat, "unsupported_format"),
+            (ErrorCode::IncompleteModel, "incomplete_model"),
             (ErrorCode::NoModelLoaded, "no_model_loaded"),
             (ErrorCode::ContextTooLong, "context_too_long"),
             (ErrorCode::MissingChatTemplate, "missing_chat_template"),
@@ -508,11 +517,12 @@ mod tests {
     }
 
     /// Every code, in declaration order.
-    const EVERY_CODE: [ErrorCode; 32] = [
+    const EVERY_CODE: [ErrorCode; 33] = [
         ErrorCode::EmptyMessage,
         ErrorCode::InvalidModelPath,
         ErrorCode::ModelNotFound,
         ErrorCode::UnsupportedFormat,
+        ErrorCode::IncompleteModel,
         ErrorCode::NoModelLoaded,
         ErrorCode::ContextTooLong,
         ErrorCode::MissingChatTemplate,
@@ -552,6 +562,7 @@ mod tests {
             | ErrorCode::InvalidModelPath
             | ErrorCode::ModelNotFound
             | ErrorCode::UnsupportedFormat
+            | ErrorCode::IncompleteModel
             | ErrorCode::NoModelLoaded
             | ErrorCode::ContextTooLong
             | ErrorCode::MissingChatTemplate

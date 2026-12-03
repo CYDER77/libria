@@ -10,6 +10,14 @@ and the port's own types.
 ## What it does
 
 - Starts the llama.cpp backend once per process, on first use.
+- Reads the file's header before llama.cpp loads it, and refuses a file
+  that lacks some of its model's layers with
+  `InferenceError::IncompleteModel`: a multi-token prediction head
+  published alone, for example (Unsloth's `MTP/mtp-….gguf`). The bundled
+  llama.cpp loads such a file of the `qwen4exp` architecture without a
+  word, then crashes the whole process when the first reply starts. The
+  check needs each layer's tensors named `blk.<n>.…`; a split model, or
+  one whose layers are named otherwise, is left to llama.cpp.
 - Lays out the conversation with the chat template embedded in the GGUF
   file. A file without a template is refused with
   `InferenceError::MissingChatTemplate`, and a template that llama.cpp's

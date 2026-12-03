@@ -32,6 +32,7 @@ mod chat;
 mod engine;
 mod errors;
 mod generation;
+mod gguf_header;
 mod limits;
 mod model_file;
 mod settings;

@@ -65,6 +65,22 @@ impl ModelFile {
         matches!((number, of, count), (Some(number), Some("of"), Some(count))
             if is_part_number(number) && is_part_number(count))
     }
+
+    /// Whether the file is, by its name, a multi-token prediction (MTP)
+    /// head: the extra layers that let a model write several tokens per
+    /// step, which hold none of the model itself and cannot chat alone.
+    ///
+    /// Only the name can tell before the file is downloaded, so this
+    /// follows how Unsloth names them, "MTP/mtp-….gguf": a folder named
+    /// "mtp", or a file name starting with "mtp-", in any case. A head
+    /// named otherwise is still refused when it loads, as an incomplete
+    /// model.
+    pub fn is_multi_token_prediction_head(&self) -> bool {
+        let lower = self.name.to_ascii_lowercase();
+        let mut components = lower.rsplit('/');
+        let file_name = components.next().unwrap_or_default();
+        file_name.starts_with("mtp-") || components.any(|folder| folder == "mtp")
+    }
 }
 
 /// Whether `text` is a part number as `gguf-split` writes it: five digits.
@@ -144,6 +160,35 @@ mod tests {
         for name in whole {
             let file = ModelFile::new(name, 1, some_sha256()).unwrap();
             assert!(!file.is_split_part(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_multi_token_prediction_head_is_told_apart_by_its_name() {
+        let heads = [
+            "MTP/mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf",
+            "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
+            "mtp-Qwen3.8-Flash-Next-BF16.gguf",
+            "mtp/Qwen3.8-Flash-Next-head.gguf",
+            "MTP-Q4_K_M.GGUF",
+        ];
+        let models = [
+            "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+            "Q4_K_M/Qwen3.8-Flash-Next-Q4_K_M.gguf",
+            // "mtp" inside a name, or at the start of a longer word, says
+            // nothing of the file.
+            "Qwen3-mtp-Q4_K_M.gguf",
+            "mtpx-model-q4_0.gguf",
+            "mtp-models/model-q4_0.gguf",
+        ];
+
+        for name in heads {
+            let file = ModelFile::new(name, 1, some_sha256()).unwrap();
+            assert!(file.is_multi_token_prediction_head(), "{name}");
+        }
+        for name in models {
+            let file = ModelFile::new(name, 1, some_sha256()).unwrap();
+            assert!(!file.is_multi_token_prediction_head(), "{name}");
         }
     }
 

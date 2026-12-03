@@ -110,7 +110,7 @@ mod tests {
     use libria_domain::Role;
 
     use super::*;
-    use crate::test_files::TempFile;
+    use crate::test_files::{GgufBytes, TempFile};
 
     fn engine() -> LlamaEngine {
         LlamaEngine::new(LlamaSettings::default())
@@ -160,6 +160,25 @@ mod tests {
             engine().load_model(&gguf_at(file.path())),
             Err(InferenceError::EngineFailure(_))
         ));
+    }
+
+    #[test]
+    fn loading_only_part_of_a_model_is_refused_before_llama_cpp_reads_it() {
+        // A multi-token prediction head: its last layer, without the others.
+        let header = GgufBytes::default()
+            .text("general.architecture", "qwen4exp")
+            .u32("qwen4exp.block_count", 3)
+            .u32("qwen4exp.nextn_predict_layers", 1)
+            .tensor("token_embd.weight")
+            .tensor("blk.2.nextn.eh_proj.weight")
+            .tensor("output.weight")
+            .build();
+        let file = TempFile::with_bytes("engine-mtp-only.gguf", &header);
+
+        assert_eq!(
+            engine().load_model(&gguf_at(file.path())),
+            Err(InferenceError::IncompleteModel)
+        );
     }
 
     #[test]

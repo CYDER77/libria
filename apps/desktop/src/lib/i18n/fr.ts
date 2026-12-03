@@ -175,6 +175,8 @@ export const fr: Messages = {
     invalid_model_path: 'Ce chemin ne désigne pas un fichier de modèle.',
     model_not_found: 'Le fichier du modèle est introuvable ou illisible.',
     unsupported_format: 'Ce fichier n’est pas un modèle GGUF.',
+    incomplete_model:
+      'Ce fichier ne contient qu’une partie d’un modèle et ne peut pas discuter seul. Choisissez le fichier principal du modèle.',
     no_model_loaded: 'Choisissez d’abord un modèle.',
     context_too_long: 'La conversation est trop longue pour ce modèle.',
     missing_chat_template:

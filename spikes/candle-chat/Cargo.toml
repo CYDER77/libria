@@ -1,0 +1,26 @@
+[package]
+name = "candle-chat"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = "1.0.105"
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
+candle-transformers = "0.11.1"
+minijinja = "3.1.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokenizers = "0.23.2"
+
+[profile.release]
+# Same as a default release build; stripped to measure what the engine adds.
+strip = true
+
+# Throwaway spike: kept out of the LibrIA workspace on purpose.
+[workspace]
+
+[features]
+cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]

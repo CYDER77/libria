@@ -1,0 +1,21 @@
+[package]
+name = "mistralrs-chat"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = "1.0.105"
+mistralrs = "0.8.1"
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread"] }
+
+[profile.release]
+# Same as a default release build; stripped to measure what the engine adds.
+strip = true
+
+# Throwaway spike: kept out of the LibrIA workspace on purpose.
+[workspace]
+
+[features]
+cuda = ["mistralrs/cuda"]

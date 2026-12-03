@@ -1,0 +1,2 @@
+# Build output of the throwaway spikes (CPU and CUDA builds).
+target*/

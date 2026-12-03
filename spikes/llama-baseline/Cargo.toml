@@ -1,0 +1,16 @@
+[package]
+name = "llama-baseline"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+# Reference point only: LibrIA's own GGUF engine on the same model.
+[dependencies]
+libria-llama = { path = "../../crates/libria-llama" }
+libria-application = { path = "../../crates/libria-application" }
+libria-domain = { path = "../../crates/libria-domain" }
+anyhow = "1.0.105"
+
+# Throwaway spike: kept out of the LibrIA workspace on purpose.
+[workspace]

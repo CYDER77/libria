@@ -23,8 +23,8 @@ use libria_application::downloads::{
     DownloadId, DownloadJob, DownloadKey, DownloadQueue, FinishedDownload,
 };
 use libria_application::ports::{
-    Clock, ConversationRepository, IdGenerator, InferenceEngine, ModelDownloader, ModelLibrary,
-    ReplyListener,
+    Clock, ConversationRepository, DownloadList, IdGenerator, InferenceEngine, ModelDownloader,
+    ModelLibrary, ReplyListener,
 };
 use libria_application::queue::{GenerationQueue, StateChange};
 use libria_application::use_cases::{self, ReplyJob, WrittenReply};
@@ -141,6 +141,10 @@ enum Request {
     },
     /// From the transfer thread: a download has stopped.
     DownloadFinished(FinishedDownload),
+    /// From the transfer thread: a download panicked, which stopped it.
+    TransferStopped {
+        id: DownloadId,
+    },
 }
 
 /// What the user asks of the downloads.
@@ -204,6 +208,9 @@ pub struct WorkerPorts {
     /// Measures and deletes what downloads left on disk while `transfers`
     /// downloads: it works on the same folder.
     pub downloads: Box<dyn ModelDownloader + Send>,
+    /// Keeps the downloads asked for and not ended, for the app's next
+    /// start; the worker puts those of the last run back, paused.
+    pub download_list: Box<dyn DownloadList + Send>,
 }
 
 /// Where the worker tells the window what changed, each on the
@@ -243,6 +250,7 @@ impl ChatWorker {
             ids,
             transfers,
             downloads,
+            download_list,
         } = ports;
         let (requests, inbox) = mpsc::channel();
         let (jobs, engine_inbox) = mpsc::channel();
@@ -265,6 +273,7 @@ impl ChatWorker {
             model_path: None,
             downloads: DownloadQueue::new(),
             downloader: downloads,
+            download_list,
             transfers: transfer_jobs,
             events,
             closing: None,
@@ -442,6 +451,8 @@ struct Coordinator {
     downloads: DownloadQueue,
     /// Measures and deletes what downloads left, here.
     downloader: Box<dyn ModelDownloader + Send>,
+    /// Keeps the downloads for the app's next start.
+    download_list: Box<dyn DownloadList + Send>,
     /// Where downloads are posted for the transfer thread.
     transfers: Sender<DownloadJob>,
     events: WorkerEvents,
@@ -456,6 +467,8 @@ impl Coordinator {
     /// every waiting handle, which then hears [`ErrorCode::EngineStopped`],
     /// and closes the repository.
     fn run(mut self, inbox: Receiver<Request>) {
+        // Before any request, so the window's first list already has them.
+        self.restore_downloads();
         for request in inbox {
             if let Request::EngineStopped = request {
                 break;
@@ -466,6 +479,7 @@ impl Coordinator {
                 self.start_next_reply();
                 self.start_next_download();
             }
+            self.keep_downloads();
             for change in self.queue.take_state_changes() {
                 (self.events.on_state)(change);
             }
@@ -524,6 +538,7 @@ impl Coordinator {
                 self.downloads.report_progress(id, progress);
             }
             Request::DownloadFinished(finished) => self.finish_download(finished),
+            Request::TransferStopped { id } => self.downloads.transfer_stopped(id),
             Request::CreateConversation { answer } => {
                 let _ = answer.send(self.create_conversation());
             }
@@ -640,12 +655,37 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Puts back, paused, the downloads the last run of the app left. The
+    /// app works without them, so a failure is only logged.
+    fn restore_downloads(&mut self) {
+        if let Err(error) = use_cases::restore_downloads(
+            &mut self.downloads,
+            self.download_list.as_mut(),
+            self.library.as_ref(),
+            self.downloader.as_ref(),
+        ) {
+            tracing::warn!("could not restore the downloads of the last run: {error}");
+        }
+    }
+
+    /// Keeps the downloads for the app's next start, when one was asked
+    /// for or left. Losing them costs only the user asking again, so a
+    /// failure is only logged.
+    fn keep_downloads(&mut self) {
+        if let Err(error) =
+            use_cases::keep_downloads(&mut self.downloads, self.download_list.as_mut())
+        {
+            tracing::warn!("could not keep the downloads for the next start: {error}");
+        }
+    }
+
     /// Hands the next download to the transfer thread, when it is free and
     /// one waits.
     fn start_next_download(&mut self) {
         if let Some(job) = self.downloads.start_next() {
             // Fails only when the transfer thread has stopped, which it
-            // does only once this coordinator is gone.
+            // does only once this coordinator is gone: it outlives a
+            // download that panics.
             let _ = self.transfers.send(job);
         }
     }
@@ -701,7 +741,9 @@ impl Coordinator {
 }
 
 /// The transfer thread: runs each download in turn and reports its
-/// progress and its end to the coordinator.
+/// progress and its end to the coordinator. A panic stops only the
+/// download it happens in, which fails: each download starts again from
+/// what is on disk, so the thread goes on with the next one.
 fn run_transfers(
     mut downloader: Box<dyn ModelDownloader + Send>,
     jobs: Receiver<DownloadJob>,
@@ -715,18 +757,27 @@ fn run_transfers(
         let report = |progress| {
             let _ = coordinator.send(Request::DownloadProgress { id, progress });
         };
-        let finished = use_cases::run_download(downloader.as_mut(), job, &mut |progress| {
-            if let Some(due) = pacer.offer(progress, Instant::now()) {
-                report(due);
-            }
-        });
+        // As on the engine thread, `catch_unwind` turns a panic into an
+        // `Err`. `AssertUnwindSafe` vouches that nothing half-changed is
+        // used afterwards: the next download reads the disk again.
+        let finished = panic::catch_unwind(AssertUnwindSafe(|| {
+            use_cases::run_download(downloader.as_mut(), job, &mut |progress| {
+                if let Some(due) = pacer.offer(progress, Instant::now()) {
+                    report(due);
+                }
+            })
+        }));
         if let Some(last) = pacer.take_held() {
             report(last);
         }
-        if coordinator
-            .send(Request::DownloadFinished(finished))
-            .is_err()
-        {
+        let ended = finished.map_or_else(
+            |_| {
+                tracing::error!("a download panicked; it has stopped, keeping what arrived");
+                Request::TransferStopped { id }
+            },
+            Request::DownloadFinished,
+        );
+        if coordinator.send(ended).is_err() {
             return;
         }
     }
@@ -772,17 +823,19 @@ mod tests {
     use std::ops::ControlFlow;
     use std::sync::Arc;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Receiver, RecvTimeoutError};
     use std::thread;
     use std::time::Duration;
 
     use libria_application::downloads::DownloadKey;
     use libria_application::fakes::{
-        FakeClock, FakeConversationRepository, FakeEngine, FakeIdGenerator, FakeModelDownloader,
-        FakeModelLibrary,
+        FakeClock, FakeConversationRepository, FakeDownloadList, FakeEngine, FakeIdGenerator,
+        FakeModelDownloader, FakeModelLibrary,
     };
     use libria_application::ports::{
-        DownloadError, DownloadOutcome, InferenceError, ModelLibrary, RepositoryError,
+        DownloadError, DownloadList, DownloadOutcome, InferenceError, ModelLibrary,
+        RepositoryError, SavedDownload,
     };
     use libria_application::queue::GenerationState;
     use libria_domain::{
@@ -872,6 +925,7 @@ mod tests {
             ids: Box::new(FakeIdGenerator::default()),
             transfers: Box::new(downloader.clone()),
             downloads: Box::new(downloader),
+            download_list: Box::new(FakeDownloadList::default()),
         }
     }
 
@@ -1775,6 +1829,46 @@ mod tests {
         }
     }
 
+    /// A downloader whose first download panics, as a bug in it would;
+    /// the downloads after it go through `inner`.
+    #[derive(Clone)]
+    struct PanickingOnce {
+        inner: FakeModelDownloader,
+        panicked: Arc<AtomicBool>,
+    }
+
+    impl ModelDownloader for PanickingOnce {
+        fn available_space(&self) -> Result<u64, DownloadError> {
+            self.inner.available_space()
+        }
+
+        fn partial_size(&self, file: &RemoteFile) -> Result<u64, DownloadError> {
+            self.inner.partial_size(file)
+        }
+
+        fn download(
+            &mut self,
+            file: &RemoteFile,
+            on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
+        ) -> Result<DownloadOutcome, DownloadError> {
+            if !self.panicked.swap(true, Ordering::SeqCst) {
+                panic!("a bug in the downloader");
+            }
+            self.inner.download(file, on_progress)
+        }
+
+        fn discard(&mut self, file: &RemoteFile) -> Result<(), DownloadError> {
+            self.inner.discard(file)
+        }
+
+        fn discard_partials_written_before(
+            &mut self,
+            cutoff: Timestamp,
+        ) -> Result<Vec<PathBuf>, DownloadError> {
+            self.inner.discard_partials_written_before(cutoff)
+        }
+    }
+
     /// What a downloading worker tells the test.
     struct Heard {
         /// Each list of downloads pushed.
@@ -1788,6 +1882,15 @@ mod tests {
     fn downloading_worker(
         downloader: impl ModelDownloader + Clone + Send + 'static,
     ) -> (ChatWorker, Heard) {
+        downloading_worker_keeping(downloader, FakeDownloadList::default())
+    }
+
+    /// The same, keeping its downloads in `list`, which may hold some
+    /// already, as an earlier run of the app left them.
+    fn downloading_worker_keeping(
+        downloader: impl ModelDownloader + Clone + Send + 'static,
+        list: FakeDownloadList,
+    ) -> (ChatWorker, Heard) {
         let (downloads_sender, downloads) = mpsc::channel();
         let (library_sender, library_changes) = mpsc::channel();
         let events = WorkerEvents {
@@ -1799,12 +1902,15 @@ mod tests {
             }),
             ..WorkerEvents::default()
         };
-        let ports = ports_downloading_with(
-            FakeEngine::replying(&["Hi"]),
-            FakeConversationRepository::default(),
-            library(),
-            downloader,
-        );
+        let ports = WorkerPorts {
+            download_list: Box::new(list),
+            ..ports_downloading_with(
+                FakeEngine::replying(&["Hi"]),
+                FakeConversationRepository::default(),
+                library(),
+                downloader,
+            )
+        };
         let worker = ChatWorker::spawn(ports, events).unwrap();
         worker.load_model(some_model_path()).unwrap();
         let heard = Heard {
@@ -1847,6 +1953,14 @@ mod tests {
 
     fn start_download(worker: &ChatWorker) {
         worker.start_download(remote_file(), licence()).unwrap();
+    }
+
+    /// The download of [`remote_file`], as the list of downloads keeps it.
+    fn saved() -> SavedDownload {
+        SavedDownload {
+            file: remote_file(),
+            licence: licence(),
+        }
     }
 
     #[test]
@@ -2000,6 +2114,23 @@ mod tests {
     }
 
     #[test]
+    fn a_download_whose_transfer_panics_fails_and_the_downloads_go_on() {
+        let downloader = PanickingOnce {
+            inner: fake_downloader(),
+            panicked: Arc::default(),
+        };
+        let (worker, heard) = downloading_worker(downloader);
+
+        start_download(&worker);
+
+        let list = wait_for_downloads(&heard, |list| only(list, DownloadStateView::Failed, None));
+        let failure = list[0].failure.clone().unwrap();
+        assert_eq!(failure.code, ErrorCode::Internal);
+        worker.resume_download(key()).unwrap();
+        heard.library.recv_timeout(TIME_LIMIT).unwrap();
+    }
+
+    #[test]
     fn pausing_resuming_or_cancelling_a_download_not_asked_for_does_nothing() {
         let (worker, _) = downloading_worker(fake_downloader());
 
@@ -2007,5 +2138,72 @@ mod tests {
         assert_eq!(worker.resume_download(key()), Ok(()));
         assert_eq!(worker.cancel_download(key()), Ok(()));
         assert_eq!(worker.list_downloads(), Ok(vec![]));
+    }
+
+    #[test]
+    fn a_download_is_kept_for_the_next_start_until_it_ends() {
+        let list = FakeDownloadList::default();
+        let (downloader, open) = GatedDownloader::new(fake_downloader());
+        let (worker, heard) = downloading_worker_keeping(downloader, list.clone());
+
+        start_download(&worker);
+        open.send(()).unwrap();
+        wait_for_downloads(&heard, |list| {
+            only(list, DownloadStateView::Downloading, Some(1_000))
+        });
+
+        assert_eq!(list.load(), Ok(vec![saved()]));
+        drop(open);
+        heard.library.recv_timeout(TIME_LIMIT).unwrap();
+        eventually(|| list.load() == Ok(vec![]));
+    }
+
+    #[test]
+    fn the_downloads_kept_come_back_paused_and_go_online_only_once_resumed() {
+        let disk = fake_downloader().with_partial_file(&remote_file(), 1_000);
+        let list = FakeDownloadList::holding(&[saved()]);
+
+        let (worker, heard) = downloading_worker_keeping(disk.clone(), list);
+
+        let restored = worker.list_downloads().unwrap();
+        assert!(
+            only(&restored, DownloadStateView::Paused, Some(1_000)),
+            "{restored:?}"
+        );
+        assert_eq!(restored[0].licence, licence());
+        assert_eq!(disk.download_calls(), []);
+        worker.resume_download(key()).unwrap();
+        heard.library.recv_timeout(TIME_LIMIT).unwrap();
+        assert_eq!(disk.download_calls()[0].from_byte, 1_000);
+    }
+
+    #[test]
+    fn closing_the_app_mid_download_keeps_its_bytes_for_the_next_start() {
+        let disk = fake_downloader();
+        let list = FakeDownloadList::default();
+        let (downloader, open) = GatedDownloader::new(disk.clone());
+        let (worker, heard) = downloading_worker_keeping(downloader, list.clone());
+        start_download(&worker);
+        open.send(()).unwrap();
+        wait_for_downloads(&heard, |list| {
+            only(list, DownloadStateView::Downloading, Some(1_000))
+        });
+
+        // The transfer is stuck behind its gate: closing does not wait for it.
+        let outcome = worker.shut_down(TIME_LIMIT);
+
+        assert_eq!(outcome, Shutdown::Complete);
+        // The second piece is written; the transfer waits to report it.
+        assert_eq!(disk.bytes_on_disk(&remote_file()), 2_000);
+        let (next_run, heard) = downloading_worker_keeping(disk.clone(), list);
+        let restored = next_run.list_downloads().unwrap();
+        assert!(
+            only(&restored, DownloadStateView::Paused, Some(2_000)),
+            "{restored:?}"
+        );
+        next_run.resume_download(key()).unwrap();
+        heard.library.recv_timeout(TIME_LIMIT).unwrap();
+        // Keeps the first run's transfer behind its gate until now.
+        drop(open);
     }
 }

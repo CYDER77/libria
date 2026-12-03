@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use libria_application::ports::{
-    Clock, LibraryError, ModelDownloader, ModelLibrary, RepositoryError,
+    Clock, DownloadList, DownloadListError, LibraryError, ModelDownloader, ModelLibrary,
+    RepositoryError,
 };
 use libria_application::use_cases;
 use libria_hub::HubError;
-use libria_store::{SqliteConversationRepository, SqliteModelLibrary};
+use libria_store::{SqliteConversationRepository, SqliteDownloadList, SqliteModelLibrary};
 
 use crate::StartupProblemView;
 use crate::system::SystemClock;
@@ -46,6 +47,15 @@ pub enum StartupError {
         /// What the store answered.
         source: LibraryError,
     },
+    /// The list of downloads, kept in the same database file as the
+    /// conversations, could not be opened.
+    #[error("could not open the list of downloads in {}: {source}", path.display())]
+    Downloads {
+        /// The database file.
+        path: PathBuf,
+        /// What the store answered.
+        source: DownloadListError,
+    },
     /// The connection to the model catalogue could not be set up: its
     /// runtime's thread could not start, or its TLS library failed.
     #[error(transparent)]
@@ -70,11 +80,11 @@ impl StartupError {
             Self::DataFolder { path, .. } => Some(StartupProblemView::DataFolder {
                 path: path.display().to_string(),
             }),
-            Self::Database { path, .. } | Self::Library { path, .. } => {
-                Some(StartupProblemView::Database {
-                    path: path.display().to_string(),
-                })
-            }
+            Self::Database { path, .. }
+            | Self::Library { path, .. }
+            | Self::Downloads { path, .. } => Some(StartupProblemView::Database {
+                path: path.display().to_string(),
+            }),
             Self::Tauri(_) | Self::Hub(_) | Self::Worker(_) => None,
         }
     }
@@ -99,14 +109,17 @@ pub(crate) fn models_folder(data_folder: &Path, development: bool) -> PathBuf {
     data_folder.join(if development { "models-dev" } else { "models" })
 }
 
-/// What the app keeps in its database file: the conversations and the
-/// library of model files, each through a connection of its own.
+/// What the app keeps in its database file: the conversations, the
+/// library of model files and the downloads not ended, each through a
+/// connection of its own.
 #[derive(Debug)]
 pub(crate) struct Storage {
     /// The conversations.
     pub(crate) conversations: SqliteConversationRepository,
     /// The library of model files.
     pub(crate) library: SqliteModelLibrary,
+    /// The downloads asked for and not ended.
+    pub(crate) downloads: SqliteDownloadList,
 }
 
 /// Opens the database in `data_folder`, making the folder first when it
@@ -123,21 +136,31 @@ pub(crate) fn open_storage(data_folder: &Path) -> Result<Storage, StartupError> 
             path: path.clone(),
             source,
         })?;
-    let library =
-        SqliteModelLibrary::open(&path).map_err(|source| StartupError::Library { path, source })?;
+    let library = SqliteModelLibrary::open(&path).map_err(|source| StartupError::Library {
+        path: path.clone(),
+        source,
+    })?;
+    let downloads = SqliteDownloadList::open(&path)
+        .map_err(|source| StartupError::Downloads { path, source })?;
     Ok(Storage {
         conversations,
         library,
+        downloads,
     })
 }
 
 /// Brings the library up to date with the disk before the window opens:
 /// marks the models whose file is gone, and has `downloader` delete the
-/// downloads left unfinished in its folder for too long. The app works
-/// without either, so a failure is only logged.
-pub(crate) fn tidy_library(library: &mut dyn ModelLibrary, downloader: &mut dyn ModelDownloader) {
+/// downloads left unfinished in its folder for too long, which `list`
+/// then forgets. The app works without either, so a failure is only
+/// logged.
+pub(crate) fn tidy_library(
+    library: &mut dyn ModelLibrary,
+    downloader: &mut dyn ModelDownloader,
+    list: &mut dyn DownloadList,
+) {
     check_library(library);
-    discard_abandoned_downloads(downloader, &SystemClock);
+    discard_abandoned_downloads(downloader, list, &SystemClock);
 }
 
 /// Marks the models of `library` whose file is gone, and logs each one.
@@ -153,9 +176,13 @@ fn check_library(library: &mut dyn ModelLibrary) {
 }
 
 /// Deletes the partial downloads of `downloader` that no one has written
-/// to for [`use_cases::ABANDONED_AFTER`].
-fn discard_abandoned_downloads(downloader: &mut dyn ModelDownloader, clock: &dyn Clock) {
-    match use_cases::discard_abandoned_downloads(downloader, clock) {
+/// to for [`use_cases::ABANDONED_AFTER`], and forgets them in `list`.
+fn discard_abandoned_downloads(
+    downloader: &mut dyn ModelDownloader,
+    list: &mut dyn DownloadList,
+    clock: &dyn Clock,
+) {
+    match use_cases::discard_abandoned_downloads(downloader, list, clock) {
         Ok(discarded) => {
             for path in discarded {
                 tracing::info!(path = %path.display(), "deleted an abandoned partial download");
@@ -169,8 +196,12 @@ fn discard_abandoned_downloads(downloader: &mut dyn ModelDownloader, clock: &dyn
 mod tests {
     use std::fs;
 
-    use libria_application::fakes::{FakeClock, FakeModelDownloader, FakeModelLibrary};
-    use libria_application::ports::{ConversationRepository, ModelLibrary};
+    use libria_application::fakes::{
+        FakeClock, FakeDownloadList, FakeModelDownloader, FakeModelLibrary,
+    };
+    use libria_application::ports::{
+        ConversationRepository, DownloadList, ModelLibrary, SavedDownload,
+    };
     use libria_domain::{
         Conversation, ConversationId, LocalModel, ModelFile, RemoteFile, RepositoryId, Sha256,
         Timestamp,
@@ -244,6 +275,38 @@ mod tests {
         assert_eq!(files, ["libria-dev.db"]);
     }
 
+    /// A 4,000-byte file of the catalogue.
+    fn remote_file() -> RemoteFile {
+        RemoteFile {
+            repository: RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct-GGUF").unwrap(),
+            file: ModelFile::new(
+                "qwen.gguf",
+                4_000,
+                Sha256::from_hex(&"ab".repeat(32)).unwrap(),
+            )
+            .unwrap(),
+        }
+    }
+
+    fn saved() -> SavedDownload {
+        SavedDownload {
+            file: remote_file(),
+            licence: Some("apache-2.0".to_owned()),
+        }
+    }
+
+    #[test]
+    fn the_downloads_are_kept_in_the_same_database_as_the_conversations() {
+        let data_folder = TempDir::new().unwrap();
+
+        let mut storage = open_storage(data_folder.path()).unwrap();
+        storage.downloads.replace(&[saved()]).unwrap();
+        drop(storage);
+
+        let reopened = open_storage(data_folder.path()).unwrap();
+        assert_eq!(reopened.downloads.load(), Ok(vec![saved()]));
+    }
+
     #[test]
     fn a_model_whose_file_is_gone_is_marked_missing_and_logged() {
         let mut library = FakeModelLibrary::default().with_gguf_file("/home/me/kept.gguf", 64);
@@ -271,23 +334,17 @@ mod tests {
     }
 
     #[test]
-    fn a_download_abandoned_for_days_is_discarded() {
-        let file = RemoteFile {
-            repository: RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct-GGUF").unwrap(),
-            file: ModelFile::new(
-                "qwen.gguf",
-                4_000,
-                Sha256::from_hex(&"ab".repeat(32)).unwrap(),
-            )
-            .unwrap(),
-        };
+    fn a_download_abandoned_for_days_is_discarded_and_forgotten() {
+        let file = remote_file();
         // Written at the Unix epoch, and now is ten days later.
         let mut downloader = FakeModelDownloader::default().with_partial_file(&file, 1_000);
+        let mut list = FakeDownloadList::holding(&[saved()]);
         let clock = FakeClock::at(Timestamp::from_unix_millis(10 * 24 * 60 * 60 * 1000));
 
-        discard_abandoned_downloads(&mut downloader, &clock);
+        discard_abandoned_downloads(&mut downloader, &mut list, &clock);
 
         assert_eq!(downloader.bytes_on_disk(&file), 0);
+        assert_eq!(list.load(), Ok(vec![]));
     }
 
     #[test]

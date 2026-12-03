@@ -1,6 +1,8 @@
 use libria_domain::DomainError;
 
-use crate::ports::{CatalogError, DownloadError, InferenceError, LibraryError, RepositoryError};
+use crate::ports::{
+    CatalogError, DownloadError, DownloadListError, InferenceError, LibraryError, RepositoryError,
+};
 
 /// Why a use case failed: a domain rule was broken, a port failed, or the
 /// use case itself could not finish.
@@ -49,6 +51,10 @@ pub enum ApplicationError {
     /// requested path.
     #[error(transparent)]
     Library(#[from] LibraryError),
+    /// The list of downloads kept for the app's next start could not be
+    /// read or written.
+    #[error(transparent)]
+    DownloadList(#[from] DownloadListError),
     /// The disk has too little free space for the rest of the file, so
     /// the download was not started.
     #[error("{needed_bytes} bytes are needed on disk but only {available_bytes} are free")]
@@ -62,4 +68,9 @@ pub enum ApplicationError {
     /// file was damaged or changed on the way, so it was deleted.
     #[error("the downloaded file's checksum does not match the catalogue's")]
     ChecksumMismatch,
+    /// The transfer of a download stopped without saying how it ended: a
+    /// bug in the downloader. What arrived is kept, and the download can
+    /// be tried again.
+    #[error("the transfer stopped unexpectedly")]
+    TransferStopped,
 }

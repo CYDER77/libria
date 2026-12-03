@@ -61,6 +61,7 @@ macro_rules! model_downloader_contract {
             a_complete_download_gives_the_path_and_the_sha256_of_the_file,
             the_progress_is_reported_as_the_bytes_arrive_up_to_the_file_size,
             a_complete_file_is_not_a_partial_one,
+            a_file_left_complete_is_finished_without_downloading_again,
             a_cancelled_download_keeps_the_bytes_reported_so_far,
             the_next_download_continues_after_the_partial_bytes,
             a_dropped_connection_fails_and_keeps_the_bytes_received,
@@ -236,6 +237,26 @@ pub fn a_complete_file_is_not_a_partial_one<D: ModelDownloader>(
 
     complete(result);
     assert_eq!(downloader.partial_size(&file.file), Ok(0));
+}
+
+/// A file an earlier download left complete is not downloaded again: the
+/// next download reports every byte at once and gives the same path and
+/// SHA-256 as the first. Such a file is left when the app closes between
+/// the end of a download and its entry in the library.
+pub fn a_file_left_complete_is_finished_without_downloading_again<D: ModelDownloader>(
+    new_downloader: &impl Fn(Vec<ServedFile>) -> D,
+) {
+    let file = first_file();
+    let mut downloader = new_downloader(vec![file.clone()]);
+    let first = complete(download_all(&mut downloader, &file.file).0);
+
+    let (result, reported) = download_all(&mut downloader, &file.file);
+
+    assert_eq!(
+        reported,
+        [DownloadProgress::new(first_size(), first_size()).unwrap()]
+    );
+    assert_eq!(complete(result), first);
 }
 
 /// A download stopped by its listener ends as cancelled, not failed, and

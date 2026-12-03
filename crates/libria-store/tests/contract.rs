@@ -1,4 +1,5 @@
-//! The `ConversationRepository` and `ModelLibrary` contracts, run against
+//! The `ConversationRepository`, `ModelLibrary` and `DownloadList`
+//! contracts, run against
 //! the SQLite store on a temporary file: the very rules the in-memory fakes
 //! follow, so the two cannot drift apart.
 
@@ -11,10 +12,11 @@ use std::path::{Path, PathBuf};
 
 use libria_application::contract::model_library::LibraryDisk;
 use libria_application::ports::{
-    ConversationRepository, ConversationSummary, LibraryError, ModelLibrary, RepositoryError,
+    ConversationRepository, ConversationSummary, DownloadList, DownloadListError, LibraryError,
+    ModelLibrary, RepositoryError, SavedDownload,
 };
 use libria_domain::{Conversation, ConversationId, LocalModel, Timestamp};
-use libria_store::{SqliteConversationRepository, SqliteModelLibrary};
+use libria_store::{SqliteConversationRepository, SqliteDownloadList, SqliteModelLibrary};
 use tempfile::TempDir;
 
 /// A store whose database file lives in a temporary folder of its own,
@@ -115,4 +117,37 @@ impl LibraryDisk for TemporaryLibrary {
 
 mod model_library {
     libria_application::model_library_contract!(super::TemporaryLibrary::new);
+}
+
+/// A list of downloads whose database file lives in a temporary folder of
+/// its own, removed when the list is dropped.
+struct TemporaryDownloadList {
+    list: SqliteDownloadList,
+    // Dropped after the list, as for `TemporaryStore`.
+    _folder: TempDir,
+}
+
+impl TemporaryDownloadList {
+    fn new() -> Self {
+        let folder = TempDir::new().unwrap();
+        let list = SqliteDownloadList::open(&folder.path().join("libria.db")).unwrap();
+        Self {
+            list,
+            _folder: folder,
+        }
+    }
+}
+
+impl DownloadList for TemporaryDownloadList {
+    fn load(&self) -> Result<Vec<SavedDownload>, DownloadListError> {
+        self.list.load()
+    }
+
+    fn replace(&mut self, downloads: &[SavedDownload]) -> Result<(), DownloadListError> {
+        self.list.replace(downloads)
+    }
+}
+
+mod download_list {
+    libria_application::download_list_contract!(super::TemporaryDownloadList::new);
 }

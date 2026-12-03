@@ -123,7 +123,11 @@ fn start_worker(app: &App) -> Result<ChatWorker, StartupError> {
     // worker's transfer thread while the others measure or delete what
     // downloads left.
     let downloader = || HubDownloader::new(client.clone(), &models);
-    startup::tidy_library(&mut storage.library, &mut downloader());
+    startup::tidy_library(
+        &mut storage.library,
+        &mut downloader(),
+        &mut storage.downloads,
+    );
     let pages = HubCatalog::new(client.clone());
     app.manage(Arc::new(Catalogue::new(
         HubCatalog::new(client.clone()),
@@ -139,6 +143,7 @@ fn start_worker(app: &App) -> Result<ChatWorker, StartupError> {
         ids: Box::new(RandomIds),
         transfers: Box::new(downloader()),
         downloads: Box::new(downloader()),
+        download_list: Box::new(storage.downloads),
     };
     ChatWorker::spawn(ports, window_events(app.handle())).map_err(StartupError::Worker)
 }

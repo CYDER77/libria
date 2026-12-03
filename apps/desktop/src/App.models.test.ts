@@ -104,13 +104,24 @@ async function download(file = SMALL.name): Promise<void> {
 }
 
 describe('opening the models screen', () => {
-  it('opens Discover from the empty state when the library is empty', async () => {
+  it('opens My models even when the library is empty, so that nothing goes online unasked', async () => {
     renderApp()
 
     await userEvent.click(button(en.model.choose))
 
-    expect(tab(en.models.discover).getAttribute('aria-selected')).toBe('true')
+    expect(tab(en.models.mine).getAttribute('aria-selected')).toBe('true')
+    expect(await screen.findByText(en.models.noModels)).toBeDefined()
+    expect(backend.searches).toEqual([])
+  })
+
+  it('searches Hugging Face only once Discover is opened', async () => {
+    renderApp()
+    await userEvent.click(button(en.model.choose))
+
+    await userEvent.click(tab(en.models.discover))
+
     expect(await result(QWEN.repository)).toBeDefined()
+    expect(backend.searches).toEqual([{ text: '', after: null }])
   })
 
   it('opens My models from the empty state when the library has models', async () => {
@@ -414,6 +425,29 @@ describe('a download', () => {
     expect(screen.queryByRole('region', { name: en.models.downloadsTitle })).toBeNull()
   })
 
+  it('left by the last run waits paused in My models, without going online', async () => {
+    backend.downloads = [
+      {
+        repository: QWEN.repository,
+        file: SMALL.name,
+        sizeBytes: SMALL.sizeBytes,
+        downloadedBytes: 100_000_000,
+        licence: QWEN.licence,
+        state: 'paused',
+        failure: null,
+      },
+    ]
+    renderApp()
+
+    await userEvent.click(button(en.model.choose))
+
+    const downloads = await screen.findByRole('region', { name: en.models.downloadsTitle })
+    expect(downloads.textContent).toContain(en.models.paused)
+    await userEvent.click(button(en.models.resumeNamed(SMALL.name)))
+    expect(backend.resumes).toEqual([`${QWEN.repository}/${SMALL.name}`])
+    expect(backend.searches).toEqual([])
+  })
+
   it('says why it failed, with the numbers, and is retried on demand', async () => {
     renderApp()
     await openRepository()
@@ -570,6 +604,7 @@ describe('from a fresh install', () => {
     renderApp()
 
     await userEvent.click(button(en.model.choose))
+    await userEvent.click(tab(en.models.discover))
     await userEvent.click(await result(QWEN.repository))
     await screen.findByText(SMALL.name)
     await download()

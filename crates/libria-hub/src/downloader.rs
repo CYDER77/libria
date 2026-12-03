@@ -54,8 +54,10 @@ impl HubDownloader {
         file: &RemoteFile,
         start: u64,
     ) -> Result<(Option<u64>, HFByteStream), DownloadError> {
-        let (owner, name) = file.repository.as_str().split_once('/').unwrap_or_default();
-        let repository = self.client.hub().model(owner, name);
+        let repository = self
+            .client
+            .hub()
+            .model(file.repository.owner(), file.repository.name());
         self.client
             .block_on(
                 repository
@@ -135,6 +137,15 @@ impl ModelDownloader for HubDownloader {
     ) -> Result<DownloadOutcome, DownloadError> {
         let final_path = self.final_path(file)?;
         let total = file.file.size_bytes();
+        if let Some(sha256) = check_left_complete(&final_path, total).map_err(storage)? {
+            if report(on_progress, total, total)?.is_break() {
+                return Ok(DownloadOutcome::Cancelled);
+            }
+            return Ok(DownloadOutcome::Complete(DownloadedFile {
+                path: final_path,
+                sha256,
+            }));
+        }
         let mut partial =
             PartialFile::read_back(partial_path(&final_path), total).map_err(storage)?;
         let flow = if partial.written < total {
@@ -246,17 +257,8 @@ impl PartialFile {
     }
 
     fn hash_kept_bytes(&mut self) -> io::Result<()> {
-        let mut kept = File::open(&self.path)?;
-        let mut buffer = vec![0; 1024 * 1024];
-        loop {
-            let read = kept.read(&mut buffer)?;
-            if read == 0 {
-                return Ok(());
-            }
-            let bytes = buffer.get(..read).unwrap_or_default();
-            self.hasher.update(bytes);
-            self.written += read as u64;
-        }
+        self.written = hash_file(&self.path, &mut self.hasher)?;
+        Ok(())
     }
 
     /// Adds `bytes` at the end of the file, creating it, and its folders,
@@ -295,14 +297,48 @@ impl PartialFile {
             file.sync_data()?;
         }
         fs::rename(&self.path, final_path)?;
-        let hex: String = self
-            .hasher
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        Sha256::from_hex(&hex).map_err(io::Error::other)
+        sha256_of(self.hasher)
     }
+}
+
+/// The SHA-256 of the file at `final_path` when an earlier download left
+/// it complete, with all its `total` bytes; `None` when there is no such
+/// file there. That download may have ended just before the app closed,
+/// its model never entering the library: reading the file back costs no
+/// download. The caller compares the checksum with the catalogue's.
+fn check_left_complete(final_path: &Path, total: u64) -> io::Result<Option<Sha256>> {
+    if size_of(final_path)? != total || !final_path.is_file() {
+        return Ok(None);
+    }
+    let mut hasher = sha2::Sha256::new();
+    hash_file(final_path, &mut hasher)?;
+    sha256_of(hasher).map(Some)
+}
+
+/// Feeds every byte of the file at `path` to `hasher`, and gives how many
+/// there were.
+fn hash_file(path: &Path, hasher: &mut sha2::Sha256) -> io::Result<u64> {
+    let mut file = File::open(path)?;
+    let mut buffer = vec![0; 1024 * 1024];
+    let mut hashed = 0;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(hashed);
+        }
+        hasher.update(buffer.get(..read).unwrap_or_default());
+        hashed += read as u64;
+    }
+}
+
+/// The checksum `hasher` has computed.
+fn sha256_of(hasher: sha2::Sha256) -> io::Result<Sha256> {
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Sha256::from_hex(&hex).map_err(io::Error::other)
 }
 
 /// Where `final_path` is kept while incomplete: beside it, with `.part`

@@ -209,6 +209,32 @@ fn a_partial_file_with_every_byte_is_finished_without_downloading() {
 }
 
 #[test]
+fn a_file_left_complete_is_checked_without_asking_the_hub() {
+    let hub = FakeHub::start().serving(&[served()]);
+    let mut setup = Setup::of(&hub);
+    complete(setup.download(&served().file));
+    let asked = hub.requests().len();
+
+    let downloaded = complete(setup.download(&served().file));
+
+    assert_eq!(&downloaded.sha256, served().file.file.sha256());
+    assert_eq!(hub.requests().len(), asked);
+}
+
+#[test]
+fn a_file_of_another_size_under_the_file_s_name_is_downloaded_again() {
+    let hub = FakeHub::start().serving(&[served()]);
+    let mut setup = Setup::of(&hub);
+    fs::create_dir_all(setup.final_path().parent().unwrap()).unwrap();
+    fs::write(setup.final_path(), b"not the model").unwrap();
+
+    let downloaded = complete(setup.download(&served().file));
+
+    assert_eq!(&downloaded.sha256, served().file.file.sha256());
+    assert_eq!(fs::read(setup.final_path()).unwrap(), content());
+}
+
+#[test]
 fn discarding_a_complete_file_deletes_it() {
     let hub = FakeHub::start().serving(&[served()]);
     let mut setup = Setup::of(&hub);
@@ -286,23 +312,72 @@ fn a_hub_refusing_too_many_requests_is_rate_limited() {
     );
 }
 
+/// A downloader whose models folder sits two folders deep in a temporary
+/// folder, so that the paths below, which would lead out of the models
+/// folder, all lead to the same file of the temporary folder: `victim`.
+struct Escape {
+    downloader: HubDownloader,
+    folder: TempDir,
+}
+
+impl Escape {
+    fn of(hub: &FakeHub) -> Self {
+        let folder = TempDir::new().unwrap();
+        let models = folder.path().join("a").join("b").join("models");
+        let client = HubClient::new(&support::options(&hub.endpoint())).unwrap();
+        Self {
+            downloader: HubDownloader::new(client, models),
+            folder,
+        }
+    }
+
+    /// The file every escaping path below leads to.
+    fn victim(&self) -> PathBuf {
+        self.folder.path().join("a").join("escape.gguf")
+    }
+
+    /// Files whose repository or name, from the network, would lead from
+    /// the models folder to [`Self::victim`].
+    fn escaping_files(&self) -> Vec<RemoteFile> {
+        let absolute = self.victim().to_str().unwrap().to_owned();
+        [
+            ("../..", "escape.gguf"),
+            ("someone/Model-GGUF", "../../../../escape.gguf"),
+            ("someone/Model-GGUF", absolute.as_str()),
+        ]
+        .into_iter()
+        .map(|(repository, name)| remote_file(repository, name, 10, CONTENT_SHA256))
+        .collect()
+    }
+
+    /// Every file under the temporary folder.
+    fn files(&self) -> Vec<PathBuf> {
+        fn walk(folder: &Path, found: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else {
+                    found.push(path);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(self.folder.path(), &mut found);
+        found
+    }
+}
+
 #[test]
 fn a_file_name_that_would_leave_the_models_folder_is_refused_before_asking_the_hub() {
     let hub = FakeHub::start().serving(&[served()]);
-    let mut setup = Setup::of(&hub);
-    let escaping = [
-        remote_file(
-            "someone/Model-GGUF",
-            "../../escape.gguf",
-            10,
-            CONTENT_SHA256,
-        ),
-        remote_file("someone/Model-GGUF", "/tmp/escape.gguf", 10, CONTENT_SHA256),
-        remote_file("../..", "escape.gguf", 10, CONTENT_SHA256),
-    ];
+    let mut escape = Escape::of(&hub);
 
-    for file in &escaping {
-        let result = setup.download(file);
+    for file in escape.escaping_files() {
+        let result = escape
+            .downloader
+            .download(&file, &mut |_| ControlFlow::Continue(()));
+
         assert!(
             matches!(result, Err(DownloadError::Storage(_))),
             "{}: {result:?}",
@@ -310,7 +385,32 @@ fn a_file_name_that_would_leave_the_models_folder_is_refused_before_asking_the_h
         );
     }
     assert_eq!(hub.requests(), []);
-    assert!(!Path::new(&setup.folder.path().join("escape.gguf")).exists());
+    assert_eq!(escape.files(), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_file_name_that_would_leave_the_models_folder_deletes_nothing() {
+    let hub = FakeHub::start().serving(&[served()]);
+    let mut escape = Escape::of(&hub);
+    let victim = escape.victim();
+    fs::create_dir_all(victim.parent().unwrap()).unwrap();
+    fs::write(&victim, b"theirs").unwrap();
+    fs::write(victim.with_extension("gguf.part"), b"theirs too").unwrap();
+
+    for file in escape.escaping_files() {
+        let result = escape.downloader.discard(&file);
+
+        assert!(
+            matches!(result, Err(DownloadError::Storage(_))),
+            "{}: {result:?}",
+            file.file.name()
+        );
+    }
+    assert_eq!(fs::read(&victim).unwrap(), b"theirs");
+    assert_eq!(
+        fs::read(victim.with_extension("gguf.part")).unwrap(),
+        b"theirs too"
+    );
 }
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);

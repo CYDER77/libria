@@ -7,6 +7,12 @@ use crate::runtime::AsyncRuntime;
 
 /// How to reach the hub. `HubOptions::default()` reaches huggingface.co.
 ///
+/// The timeouts and retries apply to the requests this crate and `hf-hub`
+/// make. Files stored on Hugging Face's Xet service, most model files,
+/// are fetched by `hf-xet` with an HTTP client of its own, which keeps its
+/// defaults (60 seconds to connect, 300 seconds of silence): `hf-hub`
+/// gives it no settings.
+///
 /// The fields are public because it is plain data: no rule links them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubOptions {

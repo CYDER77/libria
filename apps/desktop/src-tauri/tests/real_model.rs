@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 
 use libria_application::fakes::{
-    FakeClock, FakeConversationRepository, FakeIdGenerator, FakeModelDownloader,
+    FakeClock, FakeConversationRepository, FakeDownloadList, FakeIdGenerator, FakeModelDownloader,
 };
 use libria_desktop::{ChatWorker, MessageView, RoleView, WorkerEvents, WorkerPorts};
 use libria_domain::ConversationId;
@@ -39,6 +39,7 @@ fn loaded_worker() -> (ChatWorker, ConversationId, TempDir) {
         ids: Box::new(FakeIdGenerator::default()),
         transfers: Box::new(downloader.clone()),
         downloads: Box::new(downloader),
+        download_list: Box::new(FakeDownloadList::default()),
     };
     let worker = ChatWorker::spawn(ports, WorkerEvents::default()).unwrap();
     worker.import_model(path.clone()).unwrap();

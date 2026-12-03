@@ -5,8 +5,8 @@ The LibrIA model catalogue adapter. It implements the `ModelCatalog` and
 [Hugging Face hub](https://huggingface.co), through the official
 [`hf-hub`](https://crates.io/crates/hf-hub) crate (version 1). No type of
 hf-hub, reqwest or tokio appears in its public API: callers only see
-`HubClient`, `HubOptions`, `HubCatalog`, `HubDownloader`, `HubError` and
-the ports' own types.
+`HubClient`, `HubOptions`, `HubCatalog`, `HubDownloader`, `HubError`,
+`PRIVATE_ENVIRONMENT` and the ports' own types.
 
 The desktop app searches with `HubCatalog`, downloads with
 `HubDownloader` on a thread of its own, and deletes abandoned partial
@@ -34,9 +34,12 @@ repository's page, where the user reads its licence.
   reported after each piece received; returning `Break` stops at once.
   The next download asks the hub only for the missing bytes (an HTTP
   `Range` request) and computes the SHA-256 of the whole file, kept
-  bytes included. A repository or file name that would lead out of the
-  models folder (`..`, an absolute path) is refused before anything is
-  asked.
+  bytes included. A complete file already there, of the catalogue's
+  size, is read back for its SHA-256 without asking the hub: the app may
+  have closed after a download, before its model entered the library. A
+  repository or file name that would lead out of the models folder
+  (`..`, an absolute path) is refused before anything is asked, written
+  or deleted.
 - **Abandoned downloads**: `discard_partials_written_before(cutoff)`
   deletes every `.part` file of the models folder, at any depth, last
   modified before the cutoff, and gives their paths. Complete files and
@@ -86,13 +89,26 @@ repository's page, where the user reads its licence.
 - **Timeouts.** reqwest sets none by default, so the crate gives hf-hub
   its own client with a connection timeout and a read timeout (silence
   between two reads), not a total timeout: a model download can rightly
-  take hours.
-- **Tokens.** None are supported yet. hf-hub reads one by itself from
-  `HF_TOKEN` or `~/.cache/huggingface/token` (left by Hugging Face's
-  command-line tool), and offers no way to stop it short of setting
-  `HF_HUB_DISABLE_IMPLICIT_TOKEN` in the environment. So a user who
-  logged in with that tool may download gated files they were granted.
-  The file listing never sends a token.
+  take hours. Files stored on Hugging Face's Xet service, most model
+  files today, go through `hf-xet` instead, whose own HTTP client
+  `HubOptions` does not reach: hf-hub 1.0.0 passes it no settings, so it
+  keeps its defaults (60 seconds to connect, 300 seconds of silence).
+- **The file listing follows the next page only on the hub's site.** The
+  hub gives the next page of a listing in a `Link` header; one leading
+  elsewhere (another host, port or scheme) is refused as `Unavailable`.
+- **Tokens and telemetry: none, through the environment.** hf-hub reads
+  a token by itself from `HF_TOKEN` or `~/.cache/huggingface/token`
+  (left by Hugging Face's command-line tool) and sends it with every
+  request; hf-xet reports transfer statistics to the hub unless told
+  not to. Both read these settings only from the environment, and their
+  builders offer no way to turn them off. So the crate exports
+  `PRIVATE_ENVIRONMENT` (`HF_HUB_DISABLE_IMPLICIT_TOKEN=1` and
+  `HF_HUB_DISABLE_TELEMETRY=1`), which the app must set before any
+  thread starts: the desktop app does it first thing in `main`. A
+  workaround, to replace with builder settings once hf-hub offers them;
+  the telemetry opt-out was read in hf-xet 1.8.1's source
+  (`TELEMETRY_OPT_OUT_VARS`), which calls it temporary, so check it at
+  each update. The file listing never sends a token.
 - **Weight.** hf-hub always includes its Xet transfer crates (`hf-xet`)
   and a TLS stack compiled from C (`aws-lc-sys`, with cmake): about 280
   crates, which lengthens a clean build.
@@ -112,9 +128,13 @@ repository's page, where the user reads its licence.
   in-memory fakes run, so the two cannot drift apart.
 - `tests/catalog.rs` and `tests/downloader.rs` cover what is specific to
   the hub: what is asked, what is left out, where files go, resuming by
-  range, unsafe names, every failure as a typed error, and which files
+  range, a complete file found again, unsafe names (nothing asked,
+  written or deleted), every failure as a typed error, and which files
   the deletion of abandoned downloads leaves alone (it dates them with
   their real modification time).
+- `tests/privacy.rs`, alone in its test binary because it changes the
+  environment, sets `HF_TOKEN` and `PRIVATE_ENVIRONMENT`, then checks
+  that neither a search nor a download sends an `Authorization` header.
 
 `just test-hub` runs `tests/real_hub.rs` against huggingface.co (network
 needed): search, file listing, a download cancelled, resumed and checked,

@@ -54,6 +54,8 @@ pub struct Request {
     pub query: Vec<(String, String)>,
     /// The `Range` header, when there was one.
     pub range: Option<String>,
+    /// The `Authorization` header, when there was one.
+    pub authorization: Option<String>,
 }
 
 impl Request {
@@ -659,10 +661,13 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
     let method = request_line.next()?.to_owned();
     let target = request_line.next()?;
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let range = lines
-        .filter_map(|line| line.split_once(':'))
-        .find(|(name, _)| name.eq_ignore_ascii_case("range"))
-        .map(|(_, value)| value.trim().to_owned());
+    let headers: Vec<(&str, &str)> = lines.filter_map(|line| line.split_once(':')).collect();
+    let header = |wanted: &str| {
+        headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+            .map(|(_, value)| value.trim().to_owned())
+    };
     Some(Request {
         method,
         path: decode(path, false),
@@ -674,7 +679,8 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
                 (decode(key, true), decode(value, true))
             })
             .collect(),
-        range,
+        range: header("range"),
+        authorization: header("authorization"),
     })
 }
 

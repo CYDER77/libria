@@ -1,6 +1,6 @@
 use libria_application::ApplicationError;
 use libria_application::ports::{
-    CatalogError, DownloadError, InferenceError, LibraryError, RepositoryError,
+    CatalogError, DownloadError, DownloadListError, InferenceError, LibraryError, RepositoryError,
 };
 use libria_domain::DomainError;
 use serde::Serialize;
@@ -117,6 +117,9 @@ pub(crate) fn code_of(error: ApplicationError) -> ErrorCode {
         ApplicationError::Download(DownloadError::Storage(details)) => {
             tracing::error!("model download could not be written: {details}");
         }
+        ApplicationError::DownloadList(DownloadListError::Storage(details)) => {
+            tracing::error!("list of downloads failure: {details}");
+        }
         _ => {}
     }
     error.into()
@@ -139,6 +142,10 @@ impl From<ApplicationError> for ErrorCode {
             ApplicationError::Download(error) => error.into(),
             ApplicationError::NotEnoughDiskSpace { .. } => Self::NotEnoughDiskSpace,
             ApplicationError::ChecksumMismatch => Self::ChecksumMismatch,
+            // A bug in the downloader, which the transfer thread logs.
+            ApplicationError::TransferStopped => Self::Internal,
+            // Kept in the same database file as the library, beside it.
+            ApplicationError::DownloadList(DownloadListError::Storage(_)) => Self::LibraryFailure,
         }
     }
 }
@@ -254,7 +261,7 @@ mod tests {
 
     #[test]
     fn the_details_a_code_drops_are_logged_first() {
-        let cases: [(ApplicationError, ErrorCode, &str); 6] = [
+        let cases: [(ApplicationError, ErrorCode, &str); 7] = [
             (
                 InferenceError::EngineFailure("out of memory".to_owned()).into(),
                 ErrorCode::EngineFailure,
@@ -284,6 +291,11 @@ mod tests {
                 DownloadError::Storage("read-only file system".to_owned()).into(),
                 ErrorCode::DownloadStorageFailure,
                 "read-only file system",
+            ),
+            (
+                DownloadListError::Storage("no such table: downloads".to_owned()).into(),
+                ErrorCode::LibraryFailure,
+                "no such table: downloads",
             ),
         ];
 
@@ -434,6 +446,11 @@ mod tests {
             (
                 ApplicationError::ChecksumMismatch,
                 ErrorCode::ChecksumMismatch,
+            ),
+            (ApplicationError::TransferStopped, ErrorCode::Internal),
+            (
+                DownloadListError::Storage("disk full".to_owned()).into(),
+                ErrorCode::LibraryFailure,
             ),
         ];
 

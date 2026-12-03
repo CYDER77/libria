@@ -15,8 +15,10 @@ mod catalog;
 mod client;
 mod downloader;
 mod failure;
+mod privacy;
 mod runtime;
 
 pub use catalog::HubCatalog;
 pub use client::{HubClient, HubError, HubOptions};
 pub use downloader::HubDownloader;
+pub use privacy::PRIVATE_ENVIRONMENT;

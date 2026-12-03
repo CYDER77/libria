@@ -1,12 +1,13 @@
 use std::io;
 use std::path::PathBuf;
 
-use libria_application::ports::{LibraryError, RepositoryError};
+use libria_application::ports::{DownloadListError, LibraryError, RepositoryError};
 use libria_domain::DomainError;
 
 /// What can go wrong inside the store. It never leaves the crate: the
-/// store reports it through the ports as a [`RepositoryError`] or a
-/// [`LibraryError`], so no rusqlite type reaches the application.
+/// store reports it through the ports as a [`RepositoryError`], a
+/// [`LibraryError`] or a [`DownloadListError`], so no rusqlite type
+/// reaches the application.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StoreError {
     /// SQLite could not open the file, or failed or refused a statement.
@@ -21,7 +22,7 @@ pub(crate) enum StoreError {
         /// The latest version this app knows.
         latest: i64,
     },
-    /// A stored conversation or model breaks a domain rule: the file was
+    /// A stored conversation, model or download breaks a domain rule: the file was
     /// damaged or edited by another program.
     #[error("stored data breaks a rule: {0}")]
     BrokenRule(#[from] DomainError),
@@ -51,6 +52,12 @@ impl From<StoreError> for RepositoryError {
 }
 
 impl From<StoreError> for LibraryError {
+    fn from(error: StoreError) -> Self {
+        Self::Storage(error.to_string())
+    }
+}
+
+impl From<StoreError> for DownloadListError {
     fn from(error: StoreError) -> Self {
         Self::Storage(error.to_string())
     }

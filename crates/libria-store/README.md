@@ -1,12 +1,12 @@
 # libria-store
 
-The LibrIA storage adapter. It implements the `ConversationRepository`
-and `ModelLibrary` ports of `libria-application` on one SQLite database
-file, through the [`rusqlite`](https://crates.io/crates/rusqlite) crate
+The LibrIA storage adapter. It implements the `ConversationRepository`,
+`ModelLibrary` and `DownloadList` ports of `libria-application` on one
+SQLite database file, through the [`rusqlite`](https://crates.io/crates/rusqlite) crate
 with SQLite bundled (compiled into the app, so no system library is
 needed). No rusqlite type appears in its public API: callers only see
-`SqliteConversationRepository`, `SqliteModelLibrary` and the ports' own
-types.
+`SqliteConversationRepository`, `SqliteModelLibrary`,
+`SqliteDownloadList` and the ports' own types.
 
 ## What it does
 
@@ -53,12 +53,25 @@ types.
 - Every other failure becomes `LibraryError::Storage`, with details
   meant for the log.
 
+### The list of downloads
+
+- `SqliteDownloadList::open(path)` opens the same file, with a
+  connection of its own.
+- `replace` writes the downloads the user asked for and that have not
+  ended, in order, in place of the earlier list, in one transaction;
+  `load` gives them back. Each is the catalogue's file (repository, file
+  name, size, SHA-256) and the licence the user accepted. How far a
+  download went is not stored: its partial file on disk says it.
+- Every failure, a stored row that breaks a domain rule included,
+  becomes `DownloadListError::Storage`, with details meant for the log.
+
 ## Schema
 
-Three tables. Migration 1 (`src/migrations/001_conversations.sql`)
+Four tables. Migration 1 (`src/migrations/001_conversations.sql`)
 creates the first two, migration 2
-(`src/migrations/002_no_reply_in_progress.sql`) changes them, and
-migration 3 (`src/migrations/003_models.sql`) adds the third:
+(`src/migrations/002_no_reply_in_progress.sql`) changes them, migration
+3 (`src/migrations/003_models.sql`) adds the third, and migration 4
+(`src/migrations/004_downloads.sql`) the fourth:
 
 - `conversations`: one row per conversation: id (UUID text), title,
   creation and update times (milliseconds since the Unix epoch), name of
@@ -78,8 +91,12 @@ migration 3 (`src/migrations/003_models.sql`) adds the third:
   file it came from (repository, file name, SHA-256) and its licence;
   for an imported one these are NULL, and `CHECK` constraints make them
   all set or all NULL.
+- `downloads`: one row per download asked for and not ended, numbered
+  in the order asked, with the catalogue's file (repository, file name,
+  size, SHA-256; one row per repository and file name) and the licence
+  accepted, NULL when the repository declared none.
 
-All three are `STRICT` tables: SQLite refuses a value of the wrong type rather
+All four are `STRICT` tables: SQLite refuses a value of the wrong type rather
 than storing it anyway.
 
 ## Migrations
@@ -98,8 +115,8 @@ was released: users' files have already run it.
 
 `just test` runs them all, on temporary files:
 
-- `tests/contract.rs` runs the `ConversationRepository` and
-  `ModelLibrary` contract suites of `libria-application`, the same ones
+- `tests/contract.rs` runs the `ConversationRepository`, `ModelLibrary`
+  and `DownloadList` contract suites of `libria-application`, the same ones
   the in-memory fakes run, so the two cannot drift apart. The library's
   rules write and delete files in a temporary folder.
 - `tests/library.rs` covers what is specific to the SQLite library:
@@ -111,7 +128,10 @@ was released: users' files have already run it.
   reported as a port error.
 - `src/schema.rs` tests the migrations: run twice, partly applied,
   failing halfway, newer than the app, migration 2 on a file at
-  version 1, and migration 3 on a file at version 2.
+  version 1, migration 3 on a file at version 2, and migration 4 on a
+  file at version 3.
+- `tests/downloads.rs` reopens the list, and shares its file with the
+  library.
 - `tests/sqlite.rs` also opens files as they may be found: an empty
   (0-byte) file, and a file at schema version 1 holding a conversation
   saved in the middle of a reply.

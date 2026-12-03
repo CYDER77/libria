@@ -32,6 +32,11 @@ pub trait ModelDownloader {
     /// Once complete, gives the file's path and the SHA-256 of its content
     /// as written on disk, partial bytes included. It does not compare it
     /// with the one the catalogue gave: the caller does.
+    ///
+    /// A file an earlier download left complete is not fetched again: its
+    /// bytes are read back for the checksum, and reported all at once. The
+    /// app may have closed after that download, before its model entered
+    /// the library.
     // `on_progress` is a trait object for the same reason as in
     // `InferenceEngine::generate`: so the trait can be used as `dyn`.
     fn download(

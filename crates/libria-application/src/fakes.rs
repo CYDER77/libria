@@ -3,6 +3,7 @@
 
 mod catalog;
 mod clock;
+mod download_list;
 mod downloader;
 mod engine;
 mod ids;
@@ -13,6 +14,7 @@ mod repository;
 
 pub use catalog::FakeModelCatalog;
 pub use clock::FakeClock;
+pub use download_list::FakeDownloadList;
 pub use downloader::{DownloadCall, FakeModelDownloader};
 pub use engine::{FakeEngine, GenerateCall};
 pub use ids::FakeIdGenerator;

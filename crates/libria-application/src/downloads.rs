@@ -189,13 +189,16 @@ pub(crate) enum Ended {
 ///
 /// A change of any download (its state or its progress) is noted, for the
 /// caller to learn with [`DownloadQueue::take_changed`] and show the list
-/// again.
+/// again; a download asked for or leaving the list is also noted apart,
+/// for the caller to learn with [`DownloadQueue::take_requests_changed`]
+/// and keep the list for the app's next start.
 #[derive(Debug, Default)]
 pub struct DownloadQueue {
     entries: Vec<Entry>,
     running: Option<Running>,
     next_id: u64,
     changed: bool,
+    requests_changed: bool,
 }
 
 #[derive(Debug)]
@@ -225,6 +228,12 @@ impl DownloadQueue {
     /// Whether anything changed since the last call.
     pub fn take_changed(&mut self) -> bool {
         std::mem::take(&mut self.changed)
+    }
+
+    /// Whether a download was asked for, or left the list, since the last
+    /// call: what the user asked has changed, not just how far it went.
+    pub(crate) fn take_requests_changed(&mut self) -> bool {
+        std::mem::take(&mut self.requests_changed)
     }
 
     /// Whether a download's bytes are arriving: from its start until it
@@ -323,6 +332,32 @@ impl DownloadQueue {
             self.resume(&key);
             return;
         }
+        self.push(file, licence, partial_bytes, DownloadState::Queued);
+        self.requests_changed = true;
+    }
+
+    /// Adds, paused, the download of `file` that an earlier run of the app
+    /// left unfinished, with `partial_bytes` on disk: it waits for the user
+    /// to resume it. What the user asked has not changed.
+    pub(crate) fn restore(
+        &mut self,
+        file: RemoteFile,
+        licence: Option<String>,
+        partial_bytes: u64,
+    ) {
+        if self.index_of(&DownloadKey::of(&file)).is_none() {
+            self.push(file, licence, partial_bytes, DownloadState::Paused);
+        }
+    }
+
+    /// Adds the download of `file` at the end of the list, in `state`.
+    fn push(
+        &mut self,
+        file: RemoteFile,
+        licence: Option<String>,
+        partial_bytes: u64,
+        state: DownloadState,
+    ) {
         let total = file.file.size_bytes();
         // More bytes on disk than the file has cannot be continued from:
         // the download starts again.
@@ -335,7 +370,7 @@ impl DownloadQueue {
             download: Download {
                 file,
                 licence,
-                state: DownloadState::Queued,
+                state,
                 progress,
             },
         });
@@ -350,6 +385,7 @@ impl DownloadQueue {
         let index = self.index_of(key)?;
         let entry = self.entries.remove(index);
         self.changed = true;
+        self.requests_changed = true;
         match self
             .running
             .as_ref()
@@ -361,6 +397,14 @@ impl DownloadQueue {
             }
             None => Some(entry.download.file),
         }
+    }
+
+    /// Notes that the transfer of the download `id` stopped without saying
+    /// how it ended, as when it panics: the download fails with
+    /// [`ApplicationError::TransferStopped`], keeping what arrived, and the
+    /// next one may start.
+    pub fn transfer_stopped(&mut self, id: DownloadId) {
+        self.finish(id, &Err(ApplicationError::TransferStopped));
     }
 
     /// Notes that the download `id` has stopped, as `ended` says (`Err`
@@ -383,6 +427,7 @@ impl DownloadQueue {
         match ended {
             Ok(Ended::Complete(_) | Ended::Cancelled) => {
                 self.entries.remove(index);
+                self.requests_changed = true;
             }
             // Queued again when resumed before the pause took effect.
             Ok(Ended::Paused) => {
@@ -487,6 +532,65 @@ mod tests {
         assert!(none_while_running.is_none());
         assert_eq!(started_name(second).as_deref(), Some("b.gguf"));
         assert_eq!(states(&queue), [state("b.gguf", Downloading)]);
+    }
+
+    #[test]
+    fn a_transfer_that_stopped_unexpectedly_fails_its_download_and_lets_the_next_start() {
+        let mut queue = queue_with(&["a.gguf", "b.gguf"]);
+        let job = queue.start_next().unwrap();
+
+        queue.transfer_stopped(job.id());
+
+        assert_eq!(
+            states(&queue),
+            [
+                state("a.gguf", Failed(ApplicationError::TransferStopped)),
+                state("b.gguf", Queued)
+            ]
+        );
+        assert_eq!(started_name(queue.start_next()).as_deref(), Some("b.gguf"));
+    }
+
+    #[test]
+    fn the_requests_change_when_a_download_is_asked_for_or_leaves_not_as_it_goes() {
+        let mut queue = queue_with(&["a.gguf", "b.gguf", "c.gguf"]);
+        let asked = queue.take_requests_changed();
+        let job = queue.start_next().unwrap();
+        queue.report_progress(job.id(), progress(1_000));
+        queue.pause(&key("a.gguf"));
+        queue.finish(job.id(), &Ok(Ended::Paused));
+        queue.resume(&key("a.gguf"));
+        let going_on = queue.take_requests_changed();
+
+        queue.cancel(&key("b.gguf"));
+        let cancelled = queue.take_requests_changed();
+        let job = queue.start_next().unwrap();
+        queue.finish(job.id(), &Ok(Ended::Complete(PathBuf::from("/a"))));
+        let completed = queue.take_requests_changed();
+
+        assert_eq!(
+            (asked, going_on, cancelled, completed),
+            (true, false, true, true)
+        );
+        assert!(!queue.take_requests_changed(), "taken");
+    }
+
+    #[test]
+    fn a_restored_download_is_paused_with_the_bytes_on_disk_and_changes_no_request() {
+        let mut queue = DownloadQueue::new();
+
+        queue.restore(file("a.gguf"), Some("apache-2.0".to_owned()), 1_500);
+        queue.restore(file("b.gguf"), None, 0);
+
+        assert_eq!(
+            states(&queue),
+            [state("a.gguf", Paused), state("b.gguf", Paused)]
+        );
+        let first = queue.downloads().next().unwrap();
+        assert_eq!(first.progress(), progress(1_500));
+        assert_eq!(first.licence(), Some("apache-2.0"));
+        assert!(queue.start_next().is_none(), "nothing starts by itself");
+        assert!(!queue.take_requests_changed());
     }
 
     #[test]

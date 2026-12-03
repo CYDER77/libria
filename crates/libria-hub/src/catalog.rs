@@ -98,11 +98,11 @@ impl HubCatalog {
             let response = self
                 .client
                 .http()
-                .get(url)
+                .get(url.clone())
                 .send()
                 .await
                 .map_err(|error| Failure::from_http(&error))?;
-            let next = next_page(response.headers());
+            let next = next_page(response.headers(), &url)?;
             let status = response.status();
             if !status.is_success() {
                 return Err(failure_of(response).await);
@@ -132,9 +132,24 @@ fn tree_url(endpoint: &str, repository: &RepositoryId) -> Result<reqwest::Url, F
     Ok(url)
 }
 
-/// The address of the next page, from the `Link` header the hub sends
-/// when more entries follow.
-fn next_page(headers: &HeaderMap) -> Option<reqwest::Url> {
+/// The address of the page after `current`, from the `Link` header the
+/// hub sends when more entries follow. The header comes from the network:
+/// an address on another site than `current`'s is refused, so that the
+/// app never goes anywhere but the hub.
+fn next_page(headers: &HeaderMap, current: &reqwest::Url) -> Result<Option<reqwest::Url>, Failure> {
+    let Some(next) = link_to_next(headers) else {
+        return Ok(None);
+    };
+    if next.origin() != current.origin() {
+        return Err(Failure::Hub(format!(
+            "the hub sent the next page to another site: {next}"
+        )));
+    }
+    Ok(Some(next))
+}
+
+/// The `rel="next"` address of the `Link` header, if there is one.
+fn link_to_next(headers: &HeaderMap) -> Option<reqwest::Url> {
     let link = headers.get(LINK)?.to_str().ok()?;
     link.split(',')
         .find(|part| part.contains("rel=\"next\""))
@@ -303,20 +318,43 @@ mod tests {
         assert!(!is_gguf("gguf"));
     }
 
+    /// The page of a listing being read, on example.com.
+    fn current_page() -> reqwest::Url {
+        reqwest::Url::parse("https://example.com/api/models/a/b/tree/main").unwrap()
+    }
+
+    fn link_header(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(LINK, value.parse().unwrap());
+        headers
+    }
+
     #[test]
     fn the_next_page_is_read_from_the_link_header() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            LINK,
-            "<https://example.com/prev>; rel=\"prev\", <https://example.com/next?cursor=x>; rel=\"next\""
-                .parse()
-                .unwrap(),
+        let headers = link_header(
+            "<https://example.com/prev>; rel=\"prev\", <https://example.com/next?cursor=x>; rel=\"next\"",
         );
 
         assert_eq!(
-            next_page(&headers).map(String::from),
-            Some("https://example.com/next?cursor=x".to_owned())
+            next_page(&headers, &current_page()).map(|next| next.map(String::from)),
+            Ok(Some("https://example.com/next?cursor=x".to_owned()))
         );
-        assert_eq!(next_page(&HeaderMap::new()), None);
+        assert_eq!(next_page(&HeaderMap::new(), &current_page()), Ok(None));
+    }
+
+    #[test]
+    fn a_next_page_elsewhere_than_the_hub_is_refused() {
+        for elsewhere in [
+            "https://elsewhere.example/next",
+            "http://example.com/next",
+            "https://example.com:8443/next",
+        ] {
+            let headers = link_header(&format!("<{elsewhere}>; rel=\"next\""));
+
+            assert!(
+                matches!(next_page(&headers, &current_page()), Err(Failure::Hub(_))),
+                "{elsewhere}"
+            );
+        }
     }
 }

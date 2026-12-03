@@ -202,7 +202,8 @@ impl ModelDownloader for FakeModelDownloader {
         let total = file.file.size_bytes();
         let (mut written, step_bytes, connection_drop) = {
             let mut state = self.lock();
-            let written = state.partial_size(file);
+            // A file left complete is checked again rather than fetched.
+            let written = state.bytes_on_disk(file).min(total);
             state.download_calls.push(DownloadCall {
                 file: file.clone(),
                 from_byte: written,
@@ -212,6 +213,13 @@ impl ModelDownloader for FakeModelDownloader {
         let stop_at = connection_drop
             .as_ref()
             .map_or(total, |(at_byte, _)| (*at_byte).min(total));
+        if written == total {
+            let progress = DownloadProgress::new(total, total)
+                .map_err(|error| DownloadError::Storage(error.to_string()))?;
+            if on_progress(progress).is_break() {
+                return Ok(DownloadOutcome::Cancelled);
+            }
+        }
         while written < stop_at {
             written += step_bytes.min(stop_at - written);
             self.lock()

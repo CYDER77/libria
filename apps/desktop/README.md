@@ -54,8 +54,9 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
 - **Three threads** (`ChatWorker`, in `worker.rs`). The *coordinator*
   thread owns the conversations (a repository, a clock and an id
   generator, through which the use cases create, load and save them),
-  the library of model files, the generation queue and the download
-  queue of `libria-application`. The *engine* thread owns the inference
+  the library of model files, the list of downloads kept for the next
+  start, the generation queue and the download queue of
+  `libria-application`. The *engine* thread owns the inference
   engine and only loads models and writes replies. The *transfer*
   thread owns a downloader and only fetches files, one at a time; the
   coordinator keeps a second downloader on the same folder, to measure
@@ -86,6 +87,14 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
   Each file says whether it fits in the memory the computer has to spare
   when the list is made (`sysinfo`, in `system.rs`), and how many bytes
   an earlier download left of it.
+- **Online only when asked.** One Hugging Face client (`HubClient`),
+  shared by the catalogue and the downloaders, is set up at start-up but
+  sends nothing until the user opens Discover or resumes a download.
+  `main.rs` first sets `libria_hub::PRIVATE_ENVIRONMENT`, so that
+  `hf-hub` sends no token of a Hugging Face login made with other tools
+  and `hf-xet` reports no statistics: they read these settings only from
+  the environment, which can be changed safely only before any thread
+  starts.
 - **Downloads** go one at a time, first asked first fetched; each one is
   `queued`, `downloading`, `paused` or `failed`. The transfer thread
   reports the progress at most four times a second (`pacing.rs`), and
@@ -93,9 +102,14 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
   event after each change. Pausing keeps the partial file, which
   resuming continues; cancelling deletes it. A complete file whose
   SHA-256 is the catalogue's enters the library, with its repository's
-  licence, and the page hears the `library` event. The list itself is
-  not kept between runs: after a restart, the file's row in Discover
-  offers to resume what is on disk.
+  licence, and the page hears the `library` event. The list is kept in
+  `libria.db` (table `downloads`) each time a download is asked for or
+  leaves it; at the next start the coordinator puts every download back,
+  `paused`, with the bytes its partial file holds, before it answers any
+  request. None restarts by itself: only the user's Resume goes online.
+  Closing the app does not wait for a download; what arrived stays in
+  its `.part` file. A panic in the transfer fails only its download, as
+  `internal`.
 - **Choosing a model.** `load_model` loads a model of the library, named
   by its path; a path that is not in the library is refused as
   `model_not_in_library`. A file the user picks is first imported into
@@ -245,10 +259,11 @@ only the log.
 The library of model files lives in the same file, table `models`: the
 files the user imported, where they are, and those LibrIA downloaded,
 into `models/` in the same folder (`models-dev/` for development
-builds). Before the window opens, `startup.rs` also tidies the library:
-a model whose file is gone (deleted, moved, on a drive not plugged in)
-is marked missing, and kept; a partial download (`.part`) of the models
-folder not written to for three days is deleted. A failure there is only
+builds). The downloads not ended are kept there too, table `downloads`.
+Before the window opens, `startup.rs` also tidies the library: a model
+whose file is gone (deleted, moved, on a drive not plugged in) is marked
+missing, and kept; a partial download (`.part`) of the models folder not
+written to for three days is deleted, and its download forgotten. A failure there is only
 logged, at the warning level; each deleted download is logged at the
 info level. Removing a model deletes a downloaded model's file, never
 an imported one's.
@@ -335,7 +350,8 @@ src/
   says when the reply in progress will be stopped.
 - **The models screen** takes the place of the conversations. The
   model picker (the empty state's button, "Change model") opens it on
-  Discover while the library is empty, else on My models; the top bar's
+  My models, even while the library is empty: Discover goes online as
+  it opens, so only the user opens it. The top bar's
   Models button opens it too, and its download indicator ("↓ 42 %", or
   "↓ !" after a failure) opens My models. "Back to conversations" or
   Escape goes back; downloads go on meanwhile.

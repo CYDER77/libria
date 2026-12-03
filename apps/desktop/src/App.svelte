@@ -91,11 +91,11 @@
   }
 
   /**
-   * Shows the models screen, on the tab `wanted`; by default on Discover
-   * while there is no model to use yet, else on My models.
+   * Shows the models screen, on the tab `wanted`, My models by default:
+   * Discover goes online as it opens, so only the user opens it.
    */
-  function openModels(wanted?: ModelsTab): void {
-    tab = wanted ?? (models.library.length === 0 ? 'discover' : 'mine')
+  function openModels(wanted: ModelsTab = 'mine'): void {
+    tab = wanted
     screen = 'models'
   }
 
@@ -185,7 +185,7 @@
       showModel={!showEmptyState}
       onChooseModel={() => openModels()}
       indicator={models.indicator}
-      onOpenDownloads={() => openModels('mine')}
+      onOpenDownloads={() => openModels()}
       onOpenModels={() => openModels()}
     />
 

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-03
+
+Models from Hugging Face: search, download and a library of the models
+on the computer, all from the app, which goes online only when asked.
+
 ### Added
 
 - The models screen, in place of the conversations, with two tabs.
@@ -81,7 +86,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`<owner>/<name>/<path>`, never the shared Hugging Face cache), report
   their progress, stop at once when cancelled, keep a `.part` file that
   the next download resumes with a byte range, and give the SHA-256 of
-  the whole file. Unsafe file names are refused. Gated, missing or
+  the whole file. A file name that would lead out of the models folder
+  (`..`, an absolute path) is refused before anything is asked, written
+  or deleted. Gated, missing or
   private files, no network, timeouts and rate limits are typed errors.
   `just test-hub` runs its tests against the real hub.
 - Contract test suites of `ModelCatalog` and `ModelDownloader` in
@@ -123,12 +130,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   back in time, and a `LocalModel` knows when it was added, its licence
   (downloaded models), whether its file is missing, its file name, and
   the descriptor to load it with.
+- Downloads outlive the app: closing it, even in the middle of a
+  download, keeps what arrived, and the download comes back paused in
+  My models at the next start, to resume or cancel. None restarts by
+  itself. Port `DownloadList` (with `FakeDownloadList` and a contract
+  suite), `SqliteDownloadList` in `libria-store` (migration 4, table
+  `downloads`: what the user asked for, in order, with the licence they
+  accepted), and use cases `keep_downloads` and `restore_downloads`.
+  `discard_abandoned_downloads` forgets the downloads whose bytes it
+  deletes, and a download whose model is in the library already is
+  forgotten as the app starts.
+- A file that a download left complete, the app closing before its
+  model entered the library, is checked again rather than fetched again
+  (a new rule of the `ModelDownloader` contract).
+- LibrIA goes online only when asked: nothing is sent at start-up, and
+  the models screen opens on My models, so only the user opens
+  Discover. The desktop app tells `hf-hub` and `hf-xet` to send no
+  telemetry and no token of a Hugging Face login made with other tools
+  (`libria_hub::PRIVATE_ENVIRONMENT`, set first thing in `main`). The
+  file listing follows the hub's next page only on the hub's own site.
+- A download whose transfer panics fails with the `internal` code (new
+  application error `TransferStopped`) and keeps what arrived; the
+  downloads after it go on.
 
 ### Changed
 
 - The model picker (the empty state's button, "Change model") opens the
-  models screen: on Discover while the library is empty, else on My
-  models. `load_model` takes the path of a model of the library
+  models screen, on My models even while the library is empty: Discover
+  goes online as it opens. `load_model` takes the path of a model of the library
   (`model_not_in_library` otherwise), and the use case `load_model` a
   `LocalModel`. The model's name now comes from the library, no longer
   from the shell.
@@ -137,7 +166,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an earlier download left; the parts of split models are left out.
   `remove_local_model` refuses the model loaded.
 - `ChatWorker` runs a third thread, for downloads, and `spawn` takes its
-  ports and its events as `WorkerPorts` and `WorkerEvents`. The desktop
+  ports and its events as `WorkerPorts` and `WorkerEvents`; it keeps the
+  downloads through `WorkerPorts::download_list`. The desktop
   app opens one Hugging Face client at start-up, for the catalogue and
   the downloads; if it cannot be set up, the app ends with an error in
   the log.
@@ -148,6 +178,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   model library.
 - The desktop app depends on `libria-hub`. `libria-store` enables
   rusqlite's `fallible_uint` feature, to store file sizes (`u64`).
+
+### Known limitations
+
+- Models published in several files (`…-00001-of-00003.gguf`) are not
+  listed, and repositories with restricted access are refused: LibrIA
+  uses no Hugging Face account. Download those yourself and import them.
+- A partial download no one wrote to for three days is deleted at the
+  next start, and its download forgotten.
+- The model is not reloaded at start: the conversation open last is
+  shown again, but a model must be chosen before writing.
+- A crash, or a kill, loses the reply being written (the user's message
+  is kept), and so does closing the window while the model still reads
+  a long conversation before its first word.
+- A full context window still ends a conversation, and a reply cut
+  short by a limit is recorded as complete.
+- Models of an architecture unknown to the bundled llama.cpp, such as
+  LFM3, and chat formats its built-in template engine does not
+  recognise, such as Gemma 4, are refused.
+- The desktop app runs the model on the CPU only; generation settings
+  cannot be changed.
+- No installer; tested on Arch Linux only.
 
 ## [0.2.0] - 2026-12-02
 
@@ -402,6 +453,7 @@ The first release: chat with a local GGUF model in a desktop window.
 - Generation settings use their defaults and cannot be changed.
 - No installer; tested on Arch Linux only.
 
-[Unreleased]: https://github.com/CYDER77/libria/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/CYDER77/libria/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/CYDER77/libria/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/CYDER77/libria/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/CYDER77/libria/releases/tag/v0.1.0

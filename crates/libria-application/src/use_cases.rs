@@ -22,6 +22,7 @@ mod find_local_model;
 #[cfg(test)]
 mod generation_scenarios;
 mod import_local_file;
+mod keep_downloads;
 mod list_conversations;
 mod list_local_models;
 mod list_model_files;
@@ -40,6 +41,7 @@ pub use discard_abandoned_downloads::{ABANDONED_AFTER, discard_abandoned_downloa
 pub use download::{cancel_download, finish_download, request_download, run_download};
 pub use find_local_model::find_local_model;
 pub use import_local_file::import_local_file;
+pub use keep_downloads::{keep_downloads, restore_downloads};
 pub use list_conversations::list_conversations;
 pub use list_local_models::list_local_models;
 pub use list_model_files::{FileChoice, RepositoryFiles, list_model_files};

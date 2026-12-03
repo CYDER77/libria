@@ -55,3 +55,9 @@ todo = "warn"
 unimplemented = "warn"
 # Each unsafe block must carry a `// SAFETY:` comment saying why it is sound.
 undocumented_unsafe_blocks = "warn"
+
+# SHA-256 is about 40 times slower unoptimised (51 MiB/s against 2 GiB/s):
+# in a development build (`just dev`), finishing or checking a model file
+# of several gigabytes took minutes.
+[profile.dev.package.sha2]
+opt-level = 3

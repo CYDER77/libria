@@ -17,6 +17,7 @@ mod downloader;
 mod failure;
 mod privacy;
 mod runtime;
+mod saved_hash;
 
 pub use catalog::HubCatalog;
 pub use client::{HubClient, HubError, HubOptions};

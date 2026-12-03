@@ -25,7 +25,10 @@ pub trait ModelDownloader {
     ///
     /// Stops as soon as `on_progress` returns `Break`, and then returns
     /// [`DownloadOutcome::Cancelled`]: being stopped is a normal end, not
-    /// an error. Whether stopped or failed, what was written stays on disk
+    /// an error. While no byte arrives (the network is slow or silent, or
+    /// the bytes kept are read back), `on_progress` is asked again now and
+    /// then with the same progress, so that a pause or a cancel takes
+    /// effect at once. Whether stopped or failed, what was written stays on disk
     /// as a partial file, for the next download to continue or for
     /// [`Self::discard`] to delete.
     ///

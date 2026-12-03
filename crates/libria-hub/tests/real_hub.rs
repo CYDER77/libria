@@ -74,22 +74,31 @@ fn a_file_is_downloaded_resumed_and_checked() {
     let folder = TempDir::new().unwrap();
     let mut downloader = HubDownloader::new(client(), folder.path());
     let file = remote_file(FILE);
+    // Stops once the first bytes arrived: the reports before them only
+    // ask, while the hub has not answered yet.
     let cancelled = downloader
-        .download(&file, &mut |_| ControlFlow::Break(()))
+        .download(&file, &mut |progress| {
+            if progress.downloaded_bytes() == 0 {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        })
         .unwrap();
     assert_eq!(cancelled, DownloadOutcome::Cancelled);
     let kept = downloader.partial_size(&file).unwrap();
+    assert!(kept > 0);
 
-    let mut first_reported = None;
+    let mut least_reported = u64::MAX;
     let result = downloader.download(&file, &mut |progress| {
-        first_reported.get_or_insert(progress.downloaded_bytes());
+        least_reported = least_reported.min(progress.downloaded_bytes());
         ControlFlow::Continue(())
     });
 
     let Ok(DownloadOutcome::Complete(downloaded)) = result else {
         panic!("expected a complete download, got {result:?}");
     };
-    assert!(first_reported.unwrap() > kept);
+    assert!(least_reported >= kept, "{least_reported} < {kept}");
     assert_eq!(downloaded.sha256.as_hex(), FILE_SHA256);
     assert_eq!(
         std::fs::metadata(&downloaded.path).unwrap().len(),

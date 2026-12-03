@@ -1,9 +1,10 @@
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::pin::pin;
+use std::time::{Duration, UNIX_EPOCH};
 
 use futures::StreamExt;
 use hf_hub::repository::download::HFByteStream;
@@ -13,6 +14,21 @@ use sha2::Digest;
 
 use crate::client::HubClient;
 use crate::failure::Failure;
+use crate::saved_hash;
+
+/// How often a download waiting for the hub (its answer, or the next piece
+/// of the file) asks `on_progress` again whether to go on: a pause or a
+/// cancel takes effect within this time, even when no byte comes.
+const ASK_EVERY: Duration = Duration::from_millis(250);
+
+/// How much of a file is read back at most between two questions to
+/// `on_progress`.
+const READ_PIECE: usize = 1024 * 1024;
+
+/// How many bytes a download writes between two saves of their checksum:
+/// an app killed in the middle of a download reads back at most this much
+/// when the download resumes.
+const SAVE_EVERY: u64 = 128 * 1024 * 1024;
 
 /// Downloads model files from the Hugging Face hub into LibrIA's models
 /// folder, never into the Hugging Face cache other tools share.
@@ -48,30 +64,59 @@ impl HubDownloader {
         Ok(path)
     }
 
-    /// Asks the hub for the bytes of `file` from `start` to its end.
+    /// Waits for `future` on the client's runtime and gives its output.
+    /// Meanwhile asks `on_progress` again, with `written` of `total`
+    /// bytes, every [`ASK_EVERY`]; gives `None`, dropping `future`, once it
+    /// says to stop.
+    fn wait_for<F: Future>(
+        &self,
+        future: F,
+        (written, total): (u64, u64),
+        on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
+    ) -> Result<Option<F::Output>, DownloadError> {
+        let mut future = pin!(future);
+        loop {
+            // The timer is made inside the runtime, which tokio requires.
+            let waited = self
+                .client
+                .block_on(async { tokio::time::timeout(ASK_EVERY, future.as_mut()).await });
+            match waited {
+                Ok(output) => return Ok(Some(output)),
+                Err(_) if report(on_progress, written, total)?.is_break() => return Ok(None),
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Asks the hub for the bytes of `file` from `start` to its end; gives
+    /// `None` when `on_progress` says to stop before the hub answers.
     fn request(
         &self,
         file: &RemoteFile,
         start: u64,
-    ) -> Result<(Option<u64>, HFByteStream), DownloadError> {
+        on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
+    ) -> Result<Option<(Option<u64>, HFByteStream)>, DownloadError> {
+        let total = file.file.size_bytes();
         let repository = self
             .client
             .hub()
             .model(file.repository.owner(), file.repository.name());
-        self.client
-            .block_on(
-                repository
-                    .download_file_stream()
-                    .filename(file.file.name())
-                    .range(start..file.file.size_bytes())
-                    .send(),
-            )
-            .map_err(|error| Failure::from_hf(&error).into())
+        let sending = repository
+            .download_file_stream()
+            .filename(file.file.name())
+            .range(start..total)
+            .send();
+        match self.wait_for(sending, (start, total), on_progress)? {
+            Some(answer) => answer
+                .map(Some)
+                .map_err(|error| Failure::from_hf(&error).into()),
+            None => Ok(None),
+        }
     }
 
     /// Downloads the bytes `partial` lacks, writing them as they come and
-    /// reporting the progress after each piece, until the file is
-    /// complete or `on_progress` says to stop.
+    /// reporting the progress after each piece, and while none comes, until
+    /// the file is complete or `on_progress` says to stop.
     fn fetch(
         &self,
         file: &RemoteFile,
@@ -80,7 +125,9 @@ impl HubDownloader {
     ) -> Result<ControlFlow<()>, DownloadError> {
         let total = file.file.size_bytes();
         let start = partial.written;
-        let (length, mut stream) = self.request(file, start)?;
+        let Some((length, mut stream)) = self.request(file, start, on_progress)? else {
+            return Ok(ControlFlow::Break(()));
+        };
         if start > 0 && length == Some(total) {
             tracing::warn!(
                 file = file.file.name(),
@@ -88,7 +135,14 @@ impl HubDownloader {
             );
             partial.restart().map_err(storage)?;
         }
-        while let Some(piece) = self.client.block_on(stream.next()) {
+        loop {
+            let next = self.wait_for(stream.next(), (partial.written, total), on_progress)?;
+            let Some(next) = next else {
+                return Ok(ControlFlow::Break(()));
+            };
+            let Some(piece) = next else {
+                break;
+            };
             let bytes = piece.map_err(|error| DownloadError::from(Failure::from_hf(&error)))?;
             if bytes.len() as u64 > total - partial.written {
                 return Err(DownloadError::Network(format!(
@@ -137,19 +191,22 @@ impl ModelDownloader for HubDownloader {
     ) -> Result<DownloadOutcome, DownloadError> {
         let final_path = self.final_path(file)?;
         let total = file.file.size_bytes();
-        if let Some(sha256) = check_left_complete(&final_path, total).map_err(storage)? {
-            if report(on_progress, total, total)?.is_break() {
-                return Ok(DownloadOutcome::Cancelled);
-            }
-            return Ok(DownloadOutcome::Complete(DownloadedFile {
-                path: final_path,
-                sha256,
-            }));
+        if is_left_complete(&final_path, total).map_err(storage)? {
+            return check_left_complete(final_path, total, on_progress);
         }
-        let mut partial =
-            PartialFile::read_back(partial_path(&final_path), total).map_err(storage)?;
+        let Some(mut partial) =
+            PartialFile::read_back(partial_path(&final_path), total, on_progress)?
+        else {
+            return Ok(DownloadOutcome::Cancelled);
+        };
         let flow = if partial.written < total {
-            self.fetch(file, &mut partial, on_progress)?
+            let fetched = self.fetch(file, &mut partial, on_progress);
+            if !matches!(fetched, Ok(ControlFlow::Continue(()))) {
+                // What arrived is kept for the next download, and so is
+                // its checksum.
+                partial.keep_state();
+            }
+            fetched?
         } else {
             // An earlier download got every byte but stopped before the
             // file was renamed.
@@ -158,7 +215,18 @@ impl ModelDownloader for HubDownloader {
         if flow.is_break() {
             return Ok(DownloadOutcome::Cancelled);
         }
+        let took_up_a_saved_state = partial.took_up_a_saved_state;
         let sha256 = partial.finish(&final_path).map_err(storage)?;
+        if took_up_a_saved_state && sha256 != *file.file.sha256() {
+            // A saved state that does not match the bytes kept (a file
+            // changed behind the app's back) must not cost the download:
+            // the whole file decides.
+            tracing::warn!(
+                file = file.file.name(),
+                "the checksum saved for the partial download did not match: reading the file back"
+            );
+            return check_left_complete(final_path, total, on_progress);
+        }
         Ok(DownloadOutcome::Complete(DownloadedFile {
             path: final_path,
             sha256,
@@ -167,7 +235,9 @@ impl ModelDownloader for HubDownloader {
 
     fn discard(&mut self, file: &RemoteFile) -> Result<(), DownloadError> {
         let final_path = self.final_path(file)?;
-        remove_if_present(&partial_path(&final_path)).map_err(storage)?;
+        let partial = partial_path(&final_path);
+        remove_if_present(&partial).map_err(storage)?;
+        saved_hash::remove(&partial).map_err(storage)?;
         remove_if_present(&final_path).map_err(storage)
     }
 
@@ -182,9 +252,11 @@ impl ModelDownloader for HubDownloader {
 }
 
 /// Deletes the partial files under `folder`, at any depth, last written
-/// before `cutoff`, and adds their paths to `discarded`. A folder that
-/// does not exist yet holds none. Links are not followed, so nothing
-/// outside the models folder is ever deleted.
+/// before `cutoff`, with their saved checksums, and adds their paths to
+/// `discarded`. A saved checksum last written before `cutoff` goes too,
+/// whatever became of its file: losing one only costs reading the bytes
+/// back. A folder that does not exist yet holds none. Links are not
+/// followed, so nothing outside the models folder is ever deleted.
 fn discard_old_partials_in(
     folder: &Path,
     cutoff: Timestamp,
@@ -201,12 +273,14 @@ fn discard_old_partials_in(
         let kind = entry.file_type()?;
         if kind.is_dir() {
             discard_old_partials_in(&path, cutoff, discarded)?;
-        } else if kind.is_file()
-            && path.extension() == Some(OsStr::new("part"))
-            && written_at(&entry.metadata()?)? < cutoff
-        {
-            fs::remove_file(&path)?;
-            discarded.push(path);
+        } else if kind.is_file() && written_at(&entry.metadata()?)? < cutoff {
+            if path.extension() == Some(OsStr::new("part")) {
+                fs::remove_file(&path)?;
+                saved_hash::remove(&path)?;
+                discarded.push(path);
+            } else if saved_hash::is_state_path(&path) {
+                remove_if_present(&path)?;
+            }
         }
     }
     Ok(())
@@ -227,38 +301,97 @@ fn written_at(metadata: &Metadata) -> io::Result<Timestamp> {
 /// A file being downloaded: its bytes on disk so far, and the SHA-256 of
 /// those bytes, computed as they are written. The file is only created
 /// when its first bytes arrive, so a download refused by the hub leaves
-/// nothing behind.
+/// nothing behind. The computation is saved beside it now and then, and
+/// when the download stops, for the next one to take up.
 struct PartialFile {
     path: PathBuf,
     file: Option<File>,
     hasher: sha2::Sha256,
     written: u64,
+    /// How many bytes the state saved on disk covers.
+    saved: u64,
+    /// Whether the computation was taken up from a saved state rather than
+    /// from the bytes themselves.
+    took_up_a_saved_state: bool,
 }
 
 impl PartialFile {
     /// The partial file at `path`, if an earlier download left one, read
-    /// back for the checksum. More bytes than the `total` the file has
-    /// cannot be its start: they are deleted.
-    fn read_back(path: PathBuf, total: u64) -> io::Result<Self> {
+    /// back for the checksum; `None` when `on_progress`, asked meanwhile
+    /// with the bytes kept of the file's `total`, says to stop. More bytes
+    /// than the file has cannot be its start: they are deleted.
+    fn read_back(
+        path: PathBuf,
+        total: u64,
+        on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
+    ) -> Result<Option<Self>, DownloadError> {
         let mut partial = Self {
             path,
             file: None,
             hasher: sha2::Sha256::new(),
             written: 0,
+            saved: 0,
+            took_up_a_saved_state: false,
         };
-        let kept = size_of(&partial.path)?;
+        let kept = size_of(&partial.path).map_err(storage)?;
         if kept > total {
             tracing::warn!(path = %partial.path.display(), "partial file longer than the file: starting again");
-            remove_if_present(&partial.path)?;
-        } else if kept > 0 {
-            partial.hash_kept_bytes()?;
+            partial.restart().map_err(storage)?;
+        } else if kept == 0 {
+            // A state left without its bytes belongs to no download now.
+            saved_hash::remove(&partial.path).map_err(storage)?;
+        } else {
+            partial.take_up_saved_state(kept);
+            if partial.saved < kept {
+                let read = hash_file(
+                    &partial.path,
+                    &mut partial.hasher,
+                    partial.saved,
+                    (kept, total),
+                    on_progress,
+                )?;
+                let Some(read) = read else {
+                    return Ok(None);
+                };
+                partial.written = read;
+            } else {
+                partial.written = kept;
+            }
         }
-        Ok(partial)
+        Ok(Some(partial))
     }
 
-    fn hash_kept_bytes(&mut self) -> io::Result<()> {
-        self.written = hash_file(&self.path, &mut self.hasher)?;
+    /// Takes up the computation saved for the first bytes of the file, if
+    /// one was saved for at most the `kept` bytes there: the bytes after
+    /// it are then all that is read back.
+    fn take_up_saved_state(&mut self, kept: u64) {
+        if let Some(saved) = saved_hash::load(&self.path).filter(|saved| saved.covered <= kept) {
+            self.hasher = saved.hasher;
+            self.saved = saved.covered;
+            self.took_up_a_saved_state = true;
+        }
+    }
+
+    /// Saves the computation of the bytes written so far, once they are on
+    /// the disk, so that a state never covers bytes the disk may not have.
+    fn save_state(&mut self) -> io::Result<()> {
+        if let Some(file) = &self.file {
+            file.sync_data()?;
+        }
+        saved_hash::save(&self.path, self.written, &self.hasher)?;
+        self.saved = self.written;
         Ok(())
+    }
+
+    /// Saves the computation for the next download, when it covers more
+    /// than the state saved. Without it the next download reads the bytes
+    /// back, so a failure is only logged.
+    fn keep_state(&mut self) {
+        if self.written > self.saved
+            && let Err(error) = self.save_state()
+        {
+            tracing::warn!(path = %self.path.display(), "could not save the checksum of a partial download: {error}");
+        }
     }
 
     /// Adds `bytes` at the end of the file, creating it, and its folders,
@@ -271,6 +404,9 @@ impl PartialFile {
         file.write_all(bytes)?;
         self.hasher.update(bytes);
         self.written += bytes.len() as u64;
+        if self.written - self.saved >= SAVE_EVERY {
+            self.keep_state();
+        }
         Ok(())
     }
 
@@ -285,8 +421,11 @@ impl PartialFile {
     fn restart(&mut self) -> io::Result<()> {
         self.file = None;
         remove_if_present(&self.path)?;
+        saved_hash::remove(&self.path)?;
         self.hasher = sha2::Sha256::new();
         self.written = 0;
+        self.saved = 0;
+        self.took_up_a_saved_state = false;
         Ok(())
     }
 
@@ -297,37 +436,68 @@ impl PartialFile {
             file.sync_data()?;
         }
         fs::rename(&self.path, final_path)?;
+        // A state left behind is deleted with the abandoned downloads.
+        if let Err(error) = saved_hash::remove(&self.path) {
+            tracing::warn!(path = %self.path.display(), "could not delete the checksum saved for a download: {error}");
+        }
         sha256_of(self.hasher)
     }
 }
 
-/// The SHA-256 of the file at `final_path` when an earlier download left
-/// it complete, with all its `total` bytes; `None` when there is no such
-/// file there. That download may have ended just before the app closed,
-/// its model never entering the library: reading the file back costs no
-/// download. The caller compares the checksum with the catalogue's.
-fn check_left_complete(final_path: &Path, total: u64) -> io::Result<Option<Sha256>> {
-    if size_of(final_path)? != total || !final_path.is_file() {
-        return Ok(None);
-    }
-    let mut hasher = sha2::Sha256::new();
-    hash_file(final_path, &mut hasher)?;
-    sha256_of(hasher).map(Some)
+/// Whether an earlier download left the file at `final_path` complete,
+/// with all its `total` bytes. That download may have ended just before
+/// the app closed, its model never entering the library.
+fn is_left_complete(final_path: &Path, total: u64) -> io::Result<bool> {
+    Ok(size_of(final_path)? == total && final_path.is_file())
 }
 
-/// Feeds every byte of the file at `path` to `hasher`, and gives how many
-/// there were.
-fn hash_file(path: &Path, hasher: &mut sha2::Sha256) -> io::Result<u64> {
-    let mut file = File::open(path)?;
-    let mut buffer = vec![0; 1024 * 1024];
-    let mut hashed = 0;
+/// Reads back the complete file at `final_path` for its SHA-256, which
+/// costs no download; the caller compares it with the catalogue's.
+/// Reports all its `total` bytes once read, and asks `on_progress` again
+/// meanwhile, stopping when it says so.
+fn check_left_complete(
+    final_path: PathBuf,
+    total: u64,
+    on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
+) -> Result<DownloadOutcome, DownloadError> {
+    let mut hasher = sha2::Sha256::new();
+    let read = hash_file(&final_path, &mut hasher, 0, (total, total), on_progress)?;
+    if read.is_none() || report(on_progress, total, total)?.is_break() {
+        return Ok(DownloadOutcome::Cancelled);
+    }
+    Ok(DownloadOutcome::Complete(DownloadedFile {
+        path: final_path,
+        sha256: sha256_of(hasher).map_err(storage)?,
+    }))
+}
+
+/// Feeds `hasher` the bytes of the file at `path` from its byte `from` on,
+/// and gives how many bytes the file has. A file of gigabytes takes a
+/// while to read: after each piece read, while bytes remain, asks
+/// `on_progress` again, with `shown` (bytes written and total), and gives
+/// `None` once it says to stop.
+fn hash_file(
+    path: &Path,
+    hasher: &mut sha2::Sha256,
+    from: u64,
+    shown: (u64, u64),
+    on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
+) -> Result<Option<u64>, DownloadError> {
+    let mut file = File::open(path).map_err(storage)?;
+    let size = file.metadata().map_err(storage)?.len();
+    file.seek(SeekFrom::Start(from)).map_err(storage)?;
+    let mut buffer = vec![0; READ_PIECE];
+    let mut position = from;
     loop {
-        let read = file.read(&mut buffer)?;
+        let read = file.read(&mut buffer).map_err(storage)?;
         if read == 0 {
-            return Ok(hashed);
+            return Ok(Some(position));
         }
         hasher.update(buffer.get(..read).unwrap_or_default());
-        hashed += read as u64;
+        position += read as u64;
+        if position < size && report(on_progress, shown.0, shown.1)?.is_break() {
+            return Ok(None);
+        }
     }
 }
 

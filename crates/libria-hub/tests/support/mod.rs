@@ -39,6 +39,10 @@ pub fn options(endpoint: &str) -> HubOptions {
 /// than the read timeout the tests set for it.
 const SILENCE: Duration = Duration::from_secs(3);
 
+/// How long a stalling hub sends nothing more of a file before it closes
+/// the connection.
+const STALL: Duration = Duration::from_secs(3);
+
 /// The size of each piece of a file the hub sends, with a short pause
 /// after each, so the client reads a file in several pieces.
 const PIECE: usize = 16 * 1024;
@@ -109,6 +113,8 @@ struct State {
     repositories: Vec<Repository>,
     mood: Mood,
     ignores_ranges: bool,
+    /// The byte of every file after which the hub stops sending.
+    stalls_at: Option<u64>,
     requests: Vec<Request>,
 }
 
@@ -129,6 +135,7 @@ impl FakeHub {
             repositories: Vec::new(),
             mood: Mood::Normal,
             ignores_ranges: false,
+            stalls_at: None,
             requests: Vec::new(),
         }));
         let stopping = Arc::new(AtomicBool::new(false));
@@ -258,6 +265,14 @@ impl FakeHub {
     /// The same hub, sending whole files even when asked for a range.
     pub fn ignoring_ranges(self) -> Self {
         self.state().ignores_ranges = true;
+        self
+    }
+
+    /// The same hub, which sends every file up to its byte `at`, then
+    /// nothing more for [`STALL`], the connection still open, as a server
+    /// that hangs; then it closes the connection.
+    pub fn stalling_at(self, at: u64) -> Self {
+        self.state().stalls_at = Some(at);
         self
     }
 
@@ -489,6 +504,7 @@ fn resolve(
 ) {
     let mut state = state.lock().unwrap();
     let ignores_ranges = state.ignores_ranges;
+    let stalls_at = state.stalls_at;
     let Some(repository) = state.repositories.iter_mut().find(|r| r.id == id) else {
         drop(state);
         return unauthorized(stream, None);
@@ -535,19 +551,22 @@ fn resolve(
     if write_head(stream, status, &headers).is_err() || head {
         return;
     }
-    send_body(stream, &content, start, end, drops_at);
+    send_body(stream, &content, (start, end), drops_at, stalls_at);
 }
 
-/// Sends `content[start..end]` in pieces, and drops the connection once
-/// the file's byte `drops_at` is reached, if set.
+/// Sends `content[start..end]` in pieces. Once the file's byte `drops_at`
+/// is reached, if set, drops the connection; once its byte `stalls_at` is
+/// reached, if set, sends nothing more for [`STALL`] first.
 fn send_body(
     stream: &mut TcpStream,
     content: &[u8],
-    start: usize,
-    end: usize,
+    (start, end): (usize, usize),
     drops_at: Option<u64>,
+    stalls_at: Option<u64>,
 ) {
-    let stop = drops_at.map_or(end, |at| (at as usize).clamp(start, end));
+    let stop = drops_at
+        .or(stalls_at)
+        .map_or(end, |at| (at as usize).clamp(start, end));
     let mut position = start;
     while position < stop {
         let piece_end = (position + PIECE).min(stop);
@@ -559,6 +578,9 @@ fn send_body(
         thread::sleep(Duration::from_millis(1));
     }
     if stop < end {
+        if stalls_at.is_some() {
+            thread::sleep(STALL);
+        }
         let _ = stream.shutdown(Shutdown::Both);
     }
 }

@@ -161,11 +161,15 @@ fn download_all(
     (result, reported)
 }
 
-/// Downloads `file` and cancels at the first progress reported, and gives
-/// the bytes it reported then.
+/// Downloads `file` and cancels at the first progress that shows bytes
+/// downloaded, and gives the bytes it reported then. The reports made
+/// while waiting for the first bytes are let through.
 fn download_and_cancel(downloader: &mut impl ModelDownloader, file: &RemoteFile) -> u64 {
     let mut reported = None;
     let result = downloader.download(file, &mut |progress| {
+        if progress.downloaded_bytes() == 0 {
+            return ControlFlow::Continue(());
+        }
         reported = Some(progress.downloaded_bytes());
         ControlFlow::Break(())
     });
@@ -285,8 +289,12 @@ pub fn the_next_download_continues_after_the_partial_bytes<D: ModelDownloader>(
 
     let (result, reported) = download_all(&mut downloader, &file.file);
 
-    let first = reported.first().unwrap().downloaded_bytes();
-    assert!(first > kept, "first progress {first}, {kept} bytes kept");
+    assert!(
+        reported
+            .iter()
+            .all(|progress| progress.downloaded_bytes() >= kept),
+        "{kept} bytes kept, reported {reported:?}"
+    );
     assert_eq!(&complete(result).sha256, file.file.file.sha256());
 }
 
@@ -320,7 +328,12 @@ pub fn the_download_after_a_dropped_connection_completes_the_file<D: ModelDownlo
 
     let (result, reported) = download_all(&mut downloader, &file.file);
 
-    assert!(reported.first().unwrap().downloaded_bytes() > 64 * 1024);
+    assert!(
+        reported
+            .iter()
+            .all(|progress| progress.downloaded_bytes() >= 64 * 1024),
+        "{reported:?}"
+    );
     assert_eq!(&complete(result).sha256, file.file.file.sha256());
 }
 

@@ -143,6 +143,14 @@ on the computer, all from the app, which goes online only when asked.
 - A file that a download left complete, the app closing before its
   model entered the library, is checked again rather than fetched again
   (a new rule of the `ModelDownloader` contract).
+- Pause and cancel take effect at once, even while Hugging Face is slow
+  or silent, or while a resumed download reads back what it kept.
+  `libria-hub` saves the SHA-256 computation of the kept bytes beside
+  the partial file (`<file>.part.state`), so resuming a large download
+  no longer reads back gigabytes first; a saved state that does not fit
+  is ignored, and the whole file decides before a download is ever
+  deleted for its checksum. Development builds compile `sha2` optimised:
+  unoptimised, it read back 7.7 GB in two and a half minutes.
 - LibrIA goes online only when asked: nothing is sent at start-up, and
   the models screen opens on My models, so only the user opens
   Discover. The desktop app tells `hf-hub` and `hf-xet` to send no

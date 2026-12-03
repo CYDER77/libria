@@ -57,16 +57,20 @@ open connections.
    and download: the row, My models and the top bar ("↓ 12 %") follow
    the progress, with the speed and the time left.
 5. **Pause and resume.** In My models, Pause: the row says "Paused" and
-   keeps its percentage. Resume: it goes on from there, not from zero.
+   keeps its percentage. Resume: it goes on from there, not from zero,
+   within a second. Pause and Resume again in quick succession: each
+   takes effect within a second, and the download never stays
+   "Waiting".
 6. **Close during a download.** While it downloads, close the window:
    the app exits at once. (On a fast connection, take the larger `f16`
-   file for this step.) A `.part` file is in
+   file for this step.) A `.part` file, and its `.part.state`, are in
    `$XDG_DATA_HOME/org.libria.desktop/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/`.
    Start the app again: the network check shows nothing, and the top
    bar's download indicator, or My models, shows the download "Paused"
-   at the percentage it had reached. Resume: it goes on from there and
-   completes; the model appears in My models with its size, origin and
-   licence, and the `.part` file is gone.
+   at the percentage it had reached. Resume: it goes on from there within
+   a few seconds and completes; the model appears in My models with its
+   size, origin and licence, and the `.part` and `.part.state` files are
+   gone.
 7. **Cancel.** Start the download of another file of the repository,
    then cancel it in My models: its row disappears at once, and so does
    its `.part` file.

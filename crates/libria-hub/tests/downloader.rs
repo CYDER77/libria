@@ -8,9 +8,10 @@
 mod support;
 
 use std::fs::{self, File};
+use std::io::Write;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use libria_application::ports::{DownloadError, DownloadOutcome, DownloadedFile, ModelDownloader};
 use libria_domain::{ModelFile, RemoteFile, RepositoryId, Sha256, Timestamp};
@@ -96,17 +97,35 @@ impl Setup {
             .with_file_name("Llama-3.2-1B-Instruct-Q4_K_M.gguf.part")
     }
 
+    /// Where the checksum of the served file's partial bytes is saved.
+    fn state_path(&self) -> PathBuf {
+        self.final_path()
+            .with_file_name("Llama-3.2-1B-Instruct-Q4_K_M.gguf.part.state")
+    }
+
+    /// Downloads from `hub` from now on, into the same folder.
+    fn reach(&mut self, hub: &FakeHub) {
+        self.reach_with(&support::options(&hub.endpoint()));
+    }
+
+    fn reach_with(&mut self, options: &HubOptions) {
+        self.downloader = HubDownloader::new(HubClient::new(options).unwrap(), self.models());
+    }
+
     fn download(&mut self, file: &RemoteFile) -> Result<DownloadOutcome, DownloadError> {
         self.downloader
             .download(file, &mut |_| ControlFlow::Continue(()))
     }
 
-    /// Downloads `file` and cancels at the first progress; gives the bytes
-    /// kept.
+    /// Downloads `file` and cancels at the first progress that shows bytes
+    /// downloaded; gives the bytes kept.
     fn download_and_cancel(&mut self, file: &RemoteFile) -> u64 {
         let mut kept = 0;
         let result = self.downloader.download(file, &mut |progress| {
             kept = progress.downloaded_bytes();
+            if kept == 0 {
+                return ControlFlow::Continue(());
+            }
             ControlFlow::Break(())
         });
         assert_eq!(result, Ok(DownloadOutcome::Cancelled));
@@ -297,6 +316,223 @@ fn a_hub_that_does_not_answer_in_time_has_timed_out() {
     assert_eq!(setup.download(&served().file), Err(DownloadError::TimedOut));
 }
 
+/// A downloader of `hub`'s files that waits for the hub much longer than
+/// the tests last: only a stop can end its wait in time.
+fn patient_setup(hub: &FakeHub) -> Setup {
+    Setup::new(&HubOptions {
+        read_timeout: Duration::from_secs(30),
+        ..support::options(&hub.endpoint())
+    })
+}
+
+/// Downloads `file` and asks to stop `after` the start, as a pause does;
+/// gives the outcome and how long the download took to end once asked.
+fn stop_after(
+    setup: &mut Setup,
+    file: &RemoteFile,
+    after: Duration,
+) -> (Result<DownloadOutcome, DownloadError>, Duration) {
+    let asked = Instant::now() + after;
+    let outcome = setup.downloader.download(file, &mut |_| {
+        if Instant::now() >= asked {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    (outcome, Instant::now().saturating_duration_since(asked))
+}
+
+#[test]
+fn a_download_stalled_by_the_hub_still_stops_when_asked() {
+    let hub = FakeHub::start().serving(&[served()]).stalling_at(32 * 1024);
+    let mut setup = patient_setup(&hub);
+
+    let (outcome, ended_in) = stop_after(&mut setup, &served().file, Duration::from_millis(300));
+
+    assert_eq!(outcome, Ok(DownloadOutcome::Cancelled));
+    assert!(
+        ended_in < Duration::from_secs(1),
+        "ended {ended_in:?} after"
+    );
+    assert_eq!(setup.downloader.partial_size(&served().file), Ok(32 * 1024));
+}
+
+#[test]
+fn a_download_the_hub_has_not_answered_yet_still_stops_when_asked() {
+    let hub = FakeHub::start().serving(&[served()]).silent();
+    let mut setup = patient_setup(&hub);
+
+    let (outcome, ended_in) = stop_after(&mut setup, &served().file, Duration::from_millis(300));
+
+    assert_eq!(outcome, Ok(DownloadOutcome::Cancelled));
+    assert!(
+        ended_in < Duration::from_secs(1),
+        "ended {ended_in:?} after"
+    );
+}
+
+/// A file of 3 MiB, in the same folder as [`served`]: reading back 2 MiB
+/// of it takes more than one piece.
+fn large_served() -> ServedFile {
+    let content: Vec<u8> = (0..3 * 1024 * 1024).map(|i: u32| (i % 251) as u8).collect();
+    ServedFile {
+        file: remote_file(
+            "bartowski/Llama-3.2-1B-Instruct-GGUF",
+            "Q4_K_M/large.gguf",
+            content.len() as u64,
+            &sha256_of(&content),
+        ),
+        content,
+        connection_drops_at: None,
+    }
+}
+
+#[test]
+fn a_resume_stops_when_asked_while_it_reads_back_what_was_kept() {
+    let large = large_served();
+    let hub = FakeHub::start().serving(std::slice::from_ref(&large));
+    let mut setup = Setup::of(&hub);
+    let partial = setup.partial_path().with_file_name("large.gguf.part");
+    fs::create_dir_all(partial.parent().unwrap()).unwrap();
+    fs::write(&partial, &large.content[..2 * 1024 * 1024]).unwrap();
+
+    let outcome = setup
+        .downloader
+        .download(&large.file, &mut |_| ControlFlow::Break(()));
+
+    assert_eq!(outcome, Ok(DownloadOutcome::Cancelled));
+    assert_eq!(hub.requests(), []);
+    assert_eq!(fs::metadata(&partial).unwrap().len(), 2 * 1024 * 1024);
+}
+
+/// Where [`stop_at_the_stall`] stops: three pieces of the file in.
+const STALL_AT: u64 = 48 * 1024;
+
+/// Downloads `served` into `setup`'s folder from a hub that stops sending
+/// it at [`STALL_AT`], and stops there, as a pause does.
+fn stop_at_the_stall(setup: &mut Setup, served: &ServedFile) {
+    let hub = FakeHub::start()
+        .serving(std::slice::from_ref(served))
+        .stalling_at(STALL_AT);
+    setup.reach_with(&HubOptions {
+        read_timeout: Duration::from_secs(30),
+        ..support::options(&hub.endpoint())
+    });
+    let (outcome, _) = stop_after(setup, &served.file, Duration::from_millis(300));
+    assert_eq!(outcome, Ok(DownloadOutcome::Cancelled));
+}
+
+/// Downloads the served file to its end from a hub that does not stall.
+fn resume(setup: &mut Setup) -> DownloadedFile {
+    let hub = FakeHub::start().serving(&[served()]);
+    setup.reach(&hub);
+    complete(setup.download(&served().file))
+}
+
+#[test]
+fn a_stopped_download_resumes_without_reading_back_what_it_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut setup = Setup::new(&HubOptions::default());
+    stop_at_the_stall(&mut setup, &served());
+    let partial = setup.partial_path();
+    assert_eq!(fs::metadata(&partial).unwrap().len(), STALL_AT);
+    // Write-only: reading the kept bytes back would fail.
+    fs::set_permissions(&partial, fs::Permissions::from_mode(0o200)).unwrap();
+
+    let downloaded = resume(&mut setup);
+
+    assert_eq!(downloaded.sha256.as_hex(), CONTENT_SHA256);
+}
+
+#[test]
+fn bytes_kept_beyond_the_saved_checksum_are_read_back() {
+    // As when the app is killed between two saves of the checksum.
+    let mut setup = Setup::new(&HubOptions::default());
+    stop_at_the_stall(&mut setup, &served());
+    let more = &content()[STALL_AT as usize..STALL_AT as usize + 16 * 1024];
+    let mut partial = File::options()
+        .append(true)
+        .open(setup.partial_path())
+        .unwrap();
+    partial.write_all(more).unwrap();
+    drop(partial);
+
+    let downloaded = resume(&mut setup);
+
+    assert_eq!(downloaded.sha256.as_hex(), CONTENT_SHA256);
+}
+
+#[test]
+fn a_saved_checksum_of_more_bytes_than_kept_is_ignored() {
+    let mut setup = Setup::new(&HubOptions::default());
+    stop_at_the_stall(&mut setup, &served());
+    File::options()
+        .write(true)
+        .open(setup.partial_path())
+        .unwrap()
+        .set_len(16 * 1024)
+        .unwrap();
+
+    let downloaded = resume(&mut setup);
+
+    assert_eq!(downloaded.sha256.as_hex(), CONTENT_SHA256);
+}
+
+#[test]
+fn a_damaged_saved_checksum_is_ignored() {
+    let mut setup = Setup::new(&HubOptions::default());
+    stop_at_the_stall(&mut setup, &served());
+    fs::write(setup.state_path(), b"damaged").unwrap();
+
+    let downloaded = resume(&mut setup);
+
+    assert_eq!(downloaded.sha256.as_hex(), CONTENT_SHA256);
+}
+
+#[test]
+fn a_saved_checksum_that_does_not_match_the_kept_bytes_does_not_cost_the_download() {
+    // The checksum of the same number of bytes of another file.
+    let mut other = served();
+    other.content.reverse();
+    other.file = remote_file(
+        "bartowski/Llama-3.2-1B-Instruct-GGUF",
+        "Q4_K_M/other.gguf",
+        other.content.len() as u64,
+        &sha256_of(&other.content),
+    );
+    let mut setup = Setup::new(&HubOptions::default());
+    stop_at_the_stall(&mut setup, &served());
+    stop_at_the_stall(&mut setup, &other);
+    let other_state = setup.state_path().with_file_name("other.gguf.part.state");
+    fs::copy(other_state, setup.state_path()).unwrap();
+
+    let downloaded = resume(&mut setup);
+
+    assert_eq!(downloaded.sha256.as_hex(), CONTENT_SHA256);
+}
+
+#[test]
+fn a_finished_download_leaves_no_saved_checksum() {
+    let mut setup = Setup::new(&HubOptions::default());
+    stop_at_the_stall(&mut setup, &served());
+
+    resume(&mut setup);
+
+    assert!(!setup.state_path().exists());
+}
+
+#[test]
+fn discarding_a_download_deletes_its_saved_checksum() {
+    let mut setup = Setup::new(&HubOptions::default());
+    stop_at_the_stall(&mut setup, &served());
+
+    setup.downloader.discard(&served().file).unwrap();
+
+    assert!(!setup.partial_path().exists());
+    assert!(!setup.state_path().exists());
+}
+
 #[test]
 fn a_hub_refusing_too_many_requests_is_rate_limited() {
     let hub = FakeHub::start()
@@ -456,6 +692,47 @@ fn partial_files_last_written_before_the_cutoff_are_deleted_at_any_depth() {
     assert_eq!(discarded, [deep.clone(), old.clone()]);
     assert!(!old.exists());
     assert!(!deep.exists());
+    assert!(recent.exists());
+}
+
+#[test]
+fn an_abandoned_partial_file_goes_with_its_saved_checksum() {
+    let mut setup = Setup::new(&HubOptions::default());
+    stop_at_the_stall(&mut setup, &served());
+    for path in [setup.partial_path(), setup.state_path()] {
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - 4 * DAY)
+            .unwrap();
+    }
+
+    let discarded = setup
+        .downloader
+        .discard_partials_written_before(ago(3 * DAY))
+        .unwrap();
+
+    assert_eq!(discarded, [setup.partial_path()]);
+    assert!(!setup.state_path().exists());
+}
+
+#[test]
+fn a_saved_checksum_left_without_its_partial_file_goes_once_abandoned() {
+    let mut setup = Setup::new(&HubOptions::default());
+    let models = setup.models();
+    let old = models.join("owner/name/old.gguf.part.state");
+    let recent = models.join("owner/name/recent.gguf.part.state");
+    write_aged(&old, 4 * DAY);
+    write_aged(&recent, DAY);
+
+    let discarded = setup
+        .downloader
+        .discard_partials_written_before(ago(3 * DAY))
+        .unwrap();
+
+    assert_eq!(discarded, [] as [PathBuf; 0]);
+    assert!(!old.exists());
     assert!(recent.exists());
 }
 

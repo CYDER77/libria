@@ -32,17 +32,34 @@ repository's page, where the user reads its licence.
   caller chooses `models_dir`. While incomplete, the file is
   `<file>.part`, renamed once every byte is there. The progress is
   reported after each piece received; returning `Break` stops at once.
-  The next download asks the hub only for the missing bytes (an HTTP
-  `Range` request) and computes the SHA-256 of the whole file, kept
-  bytes included. A complete file already there, of the catalogue's
+  While nothing arrives (the hub is slow or silent), the progress is
+  asked again every quarter second, so a pause or a cancel never waits
+  for the network. The next download asks the hub only for the missing
+  bytes (an HTTP `Range` request) and computes the SHA-256 of the whole
+  file, kept bytes included. A complete file already there, of the catalogue's
   size, is read back for its SHA-256 without asking the hub: the app may
   have closed after a download, before its model entered the library. A
   repository or file name that would lead out of the models folder
   (`..`, an absolute path) is refused before anything is asked, written
   or deleted.
+- **The checksum of the kept bytes is saved** beside the partial file,
+  in `<file>.part.state`, when a download stops or fails and every
+  128 MiB, so that a resume does not read back gigabytes it already
+  hashed: it reads only the bytes after the saved state (at most
+  128 MiB after a kill). The state is sha2's own (`SerializableState`,
+  stable within its 0.11 series); the file records its format, the
+  bytes it covers and a checksum of itself, and is ignored, the bytes
+  being read back, when any of them does not match or it covers more
+  bytes than the file has. Should the final SHA-256 still differ from
+  the catalogue's after taking up a saved state, the whole file is read
+  back before anything is decided: a bad state never costs a download.
+  Reading bytes back asks the progress again after each mebibyte, so it
+  can be stopped too. The state is deleted with its file (once
+  complete, cancelled or abandoned).
 - **Abandoned downloads**: `discard_partials_written_before(cutoff)`
   deletes every `.part` file of the models folder, at any depth, last
-  modified before the cutoff, and gives their paths. Complete files and
+  modified before the cutoff, with its saved checksum, and gives their
+  paths; a saved checksum left alone that old goes too. Complete files and
   other files are never touched, links are not followed, and a models
   folder not made yet holds nothing. The application decides the cutoff
   (three days before now).
@@ -129,7 +146,10 @@ repository's page, where the user reads its licence.
 - `tests/catalog.rs` and `tests/downloader.rs` cover what is specific to
   the hub: what is asked, what is left out, where files go, resuming by
   range, a complete file found again, unsafe names (nothing asked,
-  written or deleted), every failure as a typed error, and which files
+  written or deleted), stopping while the hub stalls or has not
+  answered and while kept bytes are read back, the saved checksum
+  (taken up without reading the bytes back, ignored when it does not
+  fit, never costing a download, deleted with its file), every failure as a typed error, and which files
   the deletion of abandoned downloads leaves alone (it dates them with
   their real modification time).
 - `tests/privacy.rs`, alone in its test binary because it changes the

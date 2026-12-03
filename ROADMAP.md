@@ -112,6 +112,42 @@ prompt for each item, in the suggested order.
   on the CPU. Forward them as features of the desktop crate (Vulkan is
   the path for the maintainer's AMD integrated GPU).
 
+## Safetensors models
+
+[ADR 0001](docs/adr/0001-safetensors-engine.md) chose candle to run
+them; the spike that backs it is on the `spike/safetensors` branch
+(`spikes/candle-chat`).
+
+- **Run safetensors models with candle.** Approach: a new adapter crate,
+  `libria-candle`, behind `InferenceEngine`. A closed list of
+  architectures, read from `config.json`'s `model_type` and mapped to
+  `candle-transformers`' implementations: `qwen2` first, then one family
+  at a time, each with a real-model test; any other is refused with an
+  error of its own. F16 weights on the CPU (F32 for a family whose
+  activations overflow F16), memory-mapped (one justified `unsafe`
+  block). The adapter owns the generation loop: tokenizer, sampling, stop
+  tokens from `generation_config.json`, chunks that hold back incomplete
+  UTF-8, a stop between two tokens. The chat template is rendered with
+  minijinja, the same code as the item "Run the model's Jinja chat
+  template". rayon's global thread pool is sized once, one thread per
+  physical core (12 threads gave 21 tokens a second, the default 24 gave
+  12). The memory-fit estimate counts the weights in F16, plus the file
+  while it loads. On the CPU such a model runs about four times slower
+  than its Q4_K_M GGUF, which the user should be told. LoRA adapters
+  (milestone 6) are merged at load time, as the spike does.
+- **Models that are folders.** A safetensors model is a folder:
+  `config.json`, `tokenizer.json`, `tokenizer_config.json`,
+  `generation_config.json`, and its weights in one or more
+  `*.safetensors` files (with `model.safetensors.index.json` when
+  split). The library, the catalogue's file list and the downloads are
+  built around one file per model. Approach: `ModelFormat` gains a
+  safetensors variant, told by the folder's files rather than by the
+  first bytes of one; the catalogue lists a repository's safetensors
+  model as one choice, its size the sum of its weights; a download
+  fetches every file and adds the folder to the library once all are
+  complete with their checksums; import takes a folder. Shares its
+  mechanism with "Download models split into several files".
+
 ## Performance
 
 - **Keep one llama.cpp context per conversation.** Each reply opens a

@@ -191,6 +191,19 @@ on the computer, all from the app, which goes online only when asked.
   writes its reply about twice as fast (`LlamaSettings::threads`, set by
   the desktop app from `sysinfo`).
 
+### Fixed
+
+- While a reply was written, scrolling past the end of the conversation
+  scrolled the whole page, with a second scrollbar, and the message
+  field moved up out of place. The words "Writing…" kept for screen
+  readers sat at the bottom of the conversation, out of the list that
+  should hold them; `.visually-hidden` now pins them to its top corner.
+- A slow scroll up while a reply was written, as with a touchpad, was
+  pulled back to the bottom at each new word: the list followed the
+  reply while the user was within 48 px of its bottom. Now the first
+  move up, however small, stops the following; coming back down near
+  the bottom starts it again.
+
 ### Known limitations
 
 - Models published in several files (`…-00001-of-00003.gguf`) are not

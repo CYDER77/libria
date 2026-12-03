@@ -38,8 +38,10 @@ describe('BottomFollower', () => {
     Object.defineProperties(element, {
       clientHeight: { get: () => 400 },
       scrollHeight: { get: () => height },
+      // Like a browser, the list never shows more than its content: a
+      // list that gets shorter is scrolled back up with it.
       scrollTop: {
-        get: () => scrollTop,
+        get: () => Math.min(scrollTop, height - 400),
         set: (value: number) => {
           scrollTop = Math.min(value, height - 400)
         },
@@ -59,9 +61,14 @@ describe('BottomFollower', () => {
     await flush()
   }
 
+  /** The bottom of the list, where it shows its newest text. */
+  const bottom = () => height - 400
+
   beforeEach(() => {
     height = 1000
     list = makeList()
+    // At its bottom, as the follower keeps a list shown.
+    list.scrollTop = 600
     document.body.append(list)
     follower = new BottomFollower()
     detach = follower.attach(list)
@@ -79,6 +86,60 @@ describe('BottomFollower', () => {
     await newTextArrives()
 
     expect(list.scrollTop).toBe(100)
+  })
+
+  it('stops following as soon as the user scrolls up, by however little', async () => {
+    // A touchpad or a key moves a few pixels at a time: each one is meant.
+    userScrollsTo(590)
+
+    await newTextArrives()
+
+    expect(list.scrollTop).toBe(590)
+  })
+
+  it('stops following as soon as the user turns the wheel up, before the list moves', async () => {
+    list.dispatchEvent(new WheelEvent('wheel', { deltaY: -100 }))
+
+    await newTextArrives()
+
+    expect(list.scrollTop).toBe(600)
+  })
+
+  it('stops following when the move up is seen only as new text arrives', async () => {
+    // The list moved, but its scroll event has not come yet.
+    list.scrollTop = 590
+
+    await newTextArrives()
+
+    expect(list.scrollTop).toBe(590)
+  })
+
+  it('keeps following when the list gets shorter at its bottom', async () => {
+    // The browser scrolls it back up by 50 pixels: not the user's doing.
+    height -= 50
+    list.dispatchEvent(new Event('scroll'))
+
+    await newTextArrives()
+
+    expect(list.scrollTop).toBe(bottom())
+  })
+
+  it('stays still while the user scrolls back down, until near the bottom', async () => {
+    userScrollsTo(100)
+    userScrollsTo(300)
+
+    await newTextArrives()
+
+    expect(list.scrollTop).toBe(300)
+  })
+
+  it('follows again once the user is back near the bottom', async () => {
+    userScrollsTo(100)
+    userScrollsTo(bottom() - 20)
+
+    await newTextArrives()
+
+    expect(list.scrollTop).toBe(bottom())
   })
 
   it('follows again once the user is back at the bottom', async () => {

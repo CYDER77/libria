@@ -381,9 +381,12 @@ src/
 - **Narrow windows.** Below 760 px the sidebar is hidden and opens over
   the conversation; choosing a conversation, Escape or a click beside it
   closes it. The window cannot be narrower than 400 px.
-- **Auto-scroll.** The list follows new text while the user is within
-  48 px of its bottom; once they scroll up, it stays still until they
-  come back down or send a message.
+- **Auto-scroll.** The list follows new text while the user stays at
+  its bottom. The first move up, however small (a wheel turned up, a
+  touchpad, a key), stops it: the direction of the move decides, not
+  the distance to the bottom, so a slow scroll is never pulled back by a
+  reply written faster. It follows again once the user comes back down
+  within 48 px of the bottom, or sends a message.
 
 ### Untrusted replies
 

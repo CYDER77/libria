@@ -82,8 +82,13 @@ open connections.
    block are rendered, the block names its language, and its Copy
    button puts the code on the clipboard. Enter sends, Shift+Enter
    starts a new line.
-10. **Stop.** Ask for a long story; press Stop (or Escape) while it is
-    written. The text so far stays, marked "Stopped before the end".
+10. **Stop.** Ask for a long story. While it is written, scroll up
+    slowly, a few lines with the touchpad: the conversation stays where
+    you are, and new words no longer bring it down. Scroll back down to
+    the end: it follows the reply again; scroll on past its end: it
+    stops there, with one scrollbar, and the message field stays at the
+    bottom of the window. Press Stop (or Escape): the text so far stays,
+    marked "Stopped before the end".
 11. **Untrusted text.** Ask for "a Markdown link to https://example.org"
     and click it: it opens in the default browser, not in the window.
     Ask the model to repeat `<img src=x onerror=alert(1)>` exactly: it

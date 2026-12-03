@@ -34,6 +34,14 @@ function playLayout(list: HTMLElement) {
   })
 }
 
+/** The list at its bottom, as it is kept while it follows, then scrolled to the top by the user. */
+function userScrollsToTheTop(list: HTMLElement) {
+  list.scrollTop = list.scrollHeight - list.clientHeight
+  list.dispatchEvent(new Event('scroll'))
+  list.scrollTop = 0
+  list.dispatchEvent(new Event('scroll'))
+}
+
 describe('the message list', () => {
   it('scrolls back to the newest message when the user sends one, even after scrolling up', async () => {
     const first = [message('user', 'one'), message('assistant', 'two')]
@@ -41,8 +49,7 @@ describe('the message list', () => {
     const list = screen.getByRole('log')
     playLayout(list)
 
-    list.scrollTop = 0
-    list.dispatchEvent(new Event('scroll'))
+    userScrollsToTheTop(list)
     await rerender({ messages: [...first, message('assistant', 'three')] })
     await flush()
     expect(list.scrollTop).toBe(0)
@@ -61,8 +68,7 @@ describe('the message list', () => {
     })
     const list = screen.getByRole('log')
     playLayout(list)
-    list.scrollTop = 0
-    list.dispatchEvent(new Event('scroll'))
+    userScrollsToTheTop(list)
 
     await rerender({
       conversation: 'b',

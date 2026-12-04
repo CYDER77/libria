@@ -35,15 +35,18 @@ prompt for each item, in the suggested order.
   (0.4 s for Qwen3.8-27B): unsupported architecture, named from
   `general.architecture`; if it passes, a damaged file or a lack of
   memory. Each case gets an `ErrorCode` of its own.
-- **Warn before downloading what the engine cannot run.** The
-  catalogue lists every repository tagged `gguf`, a video model or an
-  unknown architecture included (diagnosis, points 2 and 3). The hub
-  gives each repository's task (`pipeline_tag`) and GGUF architecture
-  (`gguf.architecture`). Approach: compare the architecture with those
-  the bundled llama.cpp knows, a list to keep in step with it since
-  llama.cpp has no function that lists them, and mark or hide what
-  cannot run. Later perhaps: read a file's header from the hub (an
-  HTTP range request on its first megabytes) before downloading it.
+- **Read a GGUF file's header from the hub before downloading it.**
+  Discover lists only the repositories that write text, and marks one
+  by the architecture the hub read in its files (`gguf.architecture`).
+  But the hub names no architecture for some chat models (3 of the 200
+  most downloaded GGUF repositories on 2026-12-04), which are not
+  marked; an embedding model of a chat architecture passes for a chat
+  model (`Qwen/Qwen3-Embedding-0.6B-GGUF`: `qwen3`, no task); and a
+  file of a known architecture can still fail: a vision projector, a
+  tensor type the bundled ggml does not know, missing layers
+  (diagnosis, points 1, 2 and 6). Approach: an HTTP range
+  request on each file's first megabytes, read by a header reader
+  shared by libria-hub and libria-llama; one request per file.
 - **Tell the model's reasoning from its answer.** Reasoning models
   (Qwen3.8, Ornith, Inkling 2) write their thinking before the answer.
   Today it is shown, stored and sent back as part of the answer, uses
@@ -312,8 +315,8 @@ Wanted:
    whose layers are named `enc.blk.…` and `dec.blk.…`.
 
 Out of scope: using projectors for images, removing the files already
-in the library (the user does it), the catalogue's repository-level
-checks (item "Warn before downloading").
+in the library (the user does it), reading a file's header from the
+hub before downloading it (item "Read a GGUF file's header").
 
 Ask me before coding: the variant's name and the messages; whether
 point 3 is an incomplete model or "not a chat model"; whether import
@@ -374,53 +377,7 @@ Out of scope: checks before download (item 3), marking unusable models
 in the library before they are loaded (list it as a follow-up).
 ```
 
-### 3. Warn before downloading what the engine cannot run
-
-```text
-Task: show in the catalogue, before any download, whether a
-repository holds a chat model this version of LibrIA can run
-(ROADMAP.md, item "Warn before downloading", diagnosis points 2 and 3).
-
-Context: the search asks the hub for every repository tagged "gguf"
-(`HubCatalog::fetch_models`, `.filter("gguf")`). Met on real ones:
-- `unsloth/MiniMax-H3-GGUF`: a video model for stable-diffusion.cpp,
-  `pipeline_tag` "image-text-to-video", tags "video-generation" and
-  "stable-diffusion.cpp", no `gguf.architecture`; 29.5 GB were queued;
-- `unsloth/Inkling-2-Mini-GGUF`: `gguf.architecture` "inkling2_loop",
-  unknown to the bundled llama.cpp; 15.8 GB were downloaded.
-hf-hub's `ModelInfo` has `pipeline_tag` and `gguf` (a JSON value with
-`architecture`, `total` parameters, `context_length`, even
-`chat_template`). Check whether `full(true)` fills `gguf` in search
-results or whether `expand[]=gguf` is needed: a raw query with
-`expand[]=gguf&expand[]=pipeline_tag` returned both on 2026-12-03.
-A good chat model can lack `pipeline_tag` (`unsloth/Qwen3.8-27B-GGUF`
-has none), so a missing tag must not count against a repository.
-
-Wanted:
-1. `RemoteModel` carries the repository's architecture and task when
-   the hub gives them (domain types; no hf-hub type leaves the
-   adapter).
-2. The inference side says which architectures it runs. llama.cpp has
-   no function that lists them: the list is `LLM_ARCH_NAMES` in the
-   bundled `llama.cpp/src/llama-arch.cpp` (in llama-cpp-sys-2's
-   sources). Propose how libria-llama keeps a copy in step with it
-   (for example a test that compares the two, finding the sources
-   through `cargo metadata`), and how the application reaches it (a
-   port, or a method of `InferenceEngine`) without the catalogue
-   depending on libria-llama.
-3. The models screen marks a repository whose architecture is unknown
-   ("needs a newer LibrIA") or whose task is not text generation, and
-   its files' download button says so (i18n).
-
-Ask me before coding: hide or mark; where the list of architectures
-lives and how it stays up to date; whether to also read each file's
-header from the hub before downloading it (an HTTP range request on
-its first megabytes would catch the projectors, the unknown tensor
-types and the missing layers too, at the cost of one request per file
-and a header reader shared by libria-hub and libria-llama).
-```
-
-### 4. Tell the model's reasoning from its answer
+### 3. Tell the model's reasoning from its answer
 
 ```text
 Task: show a reasoning model's thinking apart from its answer, and
@@ -464,7 +421,7 @@ finished one", "Editable generation settings", and the Jinja item,
 which would let the user turn thinking off.
 ```
 
-### 5. Run the model's Jinja chat template
+### 4. Run the model's Jinja chat template
 
 ```text
 Task: lay out the conversation with the model's own Jinja chat
@@ -498,7 +455,7 @@ Ask me before coding: Jinja first or built-in first; what to do with
 two user messages in a row; which variables to pass, with what values.
 ```
 
-### 6. Flag coarse quantizations
+### 5. Flag coarse quantizations
 
 ```text
 Task: in a repository's file list, help the user avoid quantizations
@@ -523,7 +480,7 @@ Ask me before coding: the levels and their names; whether Unsloth's
 nothing fits.
 ```
 
-### 7. Update llama-cpp-2 for newer architectures
+### 6. Update llama-cpp-2 for newer architectures
 
 ```text
 Task: update `llama-cpp-2` so that the bundled llama.cpp knows newer
@@ -539,13 +496,15 @@ must bundle a llama.cpp from 2026-11-19 or later. If none does, tell me
 which llama.cpp revision the latest release bundles, and stop.
 
 Then: update, read the changelog for API changes, keep `just ci`
-green, run `just test-model`, and retry the Inkling-2-Mini files of
-models-dev/: do they load, and is their chat template accepted (the
-built-in engine does not know it: see the Jinja item)? Update the
-README's "Which models load" section and this item.
+green (libria-llama's architecture test fails until each architecture
+the new llama.cpp adds is sorted into `SUPPORTED_ARCHITECTURES` or
+`NOT_CHAT_ARCHITECTURES`), run `just test-model`, and retry the
+Inkling-2-Mini files of models-dev/: do they load, and is their chat
+template accepted (the built-in engine does not know it: see the Jinja
+item)? Update the README's "Which models load" section and this item.
 ```
 
-### 8. Download models split into several files
+### 7. Download models split into several files
 
 ```text
 Task: download a model split into several files (ROADMAP.md, item

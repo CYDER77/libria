@@ -85,8 +85,14 @@ export const fr: Messages = {
     gatedHint: 'Son éditeur demande d’accepter ses conditions sur Hugging Face.',
     architecture: (architecture) => `Architecture : ${architecture}`,
     architectureUnsupported: (architecture) => `${architecture} : pas encore prise en charge`,
-    architectureUnsupportedHint:
-      'Cette version de LibrIA ne sait pas faire tourner cette architecture au format safetensors.',
+    architectureUnsupportedHint: {
+      gguf: 'Le llama.cpp intégré à cette version de LibrIA ne connaît pas cette architecture : une version plus récente la connaîtra peut-être.',
+      safetensors:
+        'Cette version de LibrIA ne sait pas faire tourner cette architecture au format safetensors.',
+    },
+    notChat: (architecture) => `${architecture} : pas un modèle de conversation`,
+    notChatHint:
+      'LibrIA connaît ce type de modèle mais ne peut pas converser avec : il sert à autre chose, comme la recherche, la voix, les images ou l’aide à un autre modèle.',
     tryAgain: 'Réessayer',
     backToResults: 'Résultats',
     viewOnHub: 'Voir sur Hugging Face',
@@ -101,8 +107,14 @@ export const fr: Messages = {
       'Un modèle safetensors tourne environ quatre fois plus lentement que le même modèle en fichier GGUF quantifié, et prend plus de mémoire.',
     tooLargeUnquantized: (needed, available) =>
       `Non quantifié, ce modèle demande environ ${needed} de mémoire, et ${available} sont libres : il ne se chargera très probablement pas. Cherchez-en une version GGUF quantifiée, bien plus légère.`,
-    architectureWarning: (architecture) =>
-      `Cette version de LibrIA ne sait pas faire tourner l’architecture ${architecture} au format safetensors : le modèle se téléchargerait mais ne se chargerait pas.`,
+    architectureWarning: {
+      gguf: (architecture) =>
+        `Cette version de LibrIA ne connaît pas l’architecture ${architecture} : le fichier GGUF se téléchargerait mais ne se chargerait pas.`,
+      safetensors: (architecture) =>
+        `Cette version de LibrIA ne sait pas faire tourner l’architecture ${architecture} au format safetensors : le modèle se téléchargerait mais ne se chargerait pas.`,
+    },
+    notChatWarning: (architecture) =>
+      `Un modèle de l’architecture ${architecture} n’est pas un modèle de conversation : LibrIA ne pourrait pas converser avec.`,
     fit: {
       fits: 'Tient en mémoire',
       tight: 'Juste',

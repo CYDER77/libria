@@ -3276,6 +3276,7 @@ dependencies = [
  "libria-application",
  "libria-domain",
  "llama-cpp-2",
+ "serde_json",
  "tempfile",
 ]
 

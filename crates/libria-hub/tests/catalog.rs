@@ -31,7 +31,8 @@ fn content() -> CatalogContent {
                 downloads: 2_754,
                 gated: false,
                 formats: vec![ModelFormat::Gguf],
-                architecture: None,
+                safetensors_architecture: None,
+                gguf_architecture: Some("qwen2".to_owned()),
             },
             files: vec![
                 ModelFile::new(
@@ -127,14 +128,140 @@ fn a_search_in_any_format_asks_the_hub_once_per_format() {
 }
 
 #[test]
-fn a_search_asks_for_each_repository_s_configuration_to_name_its_architecture() {
+fn a_search_asks_the_hub_for_each_field_it_reads() {
     let hub = FakeHub::start().with_catalog(&content());
 
     catalog_of(&hub)
         .search("", Some(ModelFormat::Gguf), &first_page())
         .unwrap();
 
-    assert_eq!(hub.requests()[0].parameter("config"), Some("true"));
+    let request = &hub.requests()[0];
+    let mut expanded = request.parameters("expand");
+    expanded.sort_unstable();
+    assert_eq!(
+        expanded,
+        [
+            "config",
+            "downloads",
+            "gated",
+            "gguf",
+            "pipeline_tag",
+            "tags"
+        ]
+    );
+}
+
+/// GGUF repositories, the most downloaded first, one per task of `tasks`
+/// in this order; "none" stands for a repository filed under no task.
+fn gguf_repositories_for(tasks: &[&str]) -> (CatalogContent, Vec<(String, String)>) {
+    let template = content().repositories.remove(0);
+    let mut repositories = Vec::new();
+    let mut filed = Vec::new();
+    for (position, task) in tasks.iter().enumerate() {
+        let id = format!("models/{task}-{position}-GGUF");
+        let mut repository = template.clone();
+        repository.model.repository = RepositoryId::new(&id).unwrap();
+        repository.model.downloads = 1_000 - position as u64;
+        repositories.push(repository);
+        if *task != "none" {
+            filed.push((id, (*task).to_owned()));
+        }
+    }
+    (CatalogContent { repositories }, filed)
+}
+
+fn hub_filing(content: &CatalogContent, filed: &[(String, String)]) -> FakeHub {
+    filed
+        .iter()
+        .fold(FakeHub::start().with_catalog(content), |hub, (id, task)| {
+            hub.filing(id, task)
+        })
+}
+
+#[test]
+fn a_gguf_search_keeps_only_the_repositories_that_write_text_or_say_no_task() {
+    let (content, filed) = gguf_repositories_for(&[
+        "text-generation",
+        "text-to-speech",
+        "image-text-to-text",
+        "automatic-speech-recognition",
+        "none",
+        "text-to-image",
+        "image-text-to-video",
+        "feature-extraction",
+        "any-to-any",
+    ]);
+    let hub = hub_filing(&content, &filed);
+
+    let gguf: Vec<String> = catalog_of(&hub)
+        .search("models/", Some(ModelFormat::Gguf), &first_page())
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|model| model.repository.as_str().to_owned())
+        .collect();
+
+    assert_eq!(
+        gguf,
+        [
+            "models/text-generation-0-GGUF",
+            "models/image-text-to-text-2-GGUF",
+            "models/none-4-GGUF",
+        ]
+    );
+}
+
+#[test]
+fn a_page_short_of_the_repositories_left_out_is_filled_from_the_hub_s_next_pages() {
+    let tasks: Vec<&str> = ["text-to-speech", "text-generation"].repeat(6);
+    let (content, filed) = gguf_repositories_for(&tasks);
+    let hub = hub_filing(&content, &filed).paging_models_by(3);
+    let catalog = catalog_of(&hub);
+    let page = |after: Option<PageCursor>| PageRequest {
+        size: NonZeroUsize::new(4).unwrap(),
+        after,
+    };
+
+    let first = catalog
+        .search("models/", Some(ModelFormat::Gguf), &page(None))
+        .unwrap();
+    let second = catalog
+        .search(
+            "models/",
+            Some(ModelFormat::Gguf),
+            &page(first.next.clone()),
+        )
+        .unwrap();
+
+    let ids = |models: &[RemoteModel]| -> Vec<String> {
+        models
+            .iter()
+            .map(|model| model.repository.as_str().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        ids(&first.items),
+        [
+            "models/text-generation-1-GGUF",
+            "models/text-generation-3-GGUF",
+            "models/text-generation-5-GGUF",
+            "models/text-generation-7-GGUF",
+        ]
+    );
+    assert_eq!(
+        ids(&second.items),
+        [
+            "models/text-generation-9-GGUF",
+            "models/text-generation-11-GGUF",
+        ]
+    );
+    assert_eq!(second.next, None);
+    assert!(
+        hub.requests()
+            .iter()
+            .any(|request| request.parameter("cursor").is_some()),
+        "the hub's next pages were not asked for"
+    );
 }
 
 #[test]
@@ -251,11 +378,11 @@ fn a_hub_refusing_too_many_requests_is_rate_limited() {
         .refusing_too_many_requests();
     let catalog = catalog_of(&hub);
 
-    // hf-hub does not read how long the hub asks to wait when it lists
-    // models; the file listing, asked directly, does.
     assert_eq!(
         catalog.search("", None, &first_page()),
-        Err(CatalogError::RateLimited { retry_after: None })
+        Err(CatalogError::RateLimited {
+            retry_after: Some(Duration::from_secs(7))
+        })
     );
     assert_eq!(
         catalog.list_files(&repository_id()),

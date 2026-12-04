@@ -1,18 +1,18 @@
 use std::time::Duration;
 
-use futures::TryStreamExt;
-use hf_hub::repository::ModelInfo;
 use libria_application::ports::{CatalogError, ModelCatalog, Page, PageCursor, PageRequest};
 use libria_domain::{GitBlobSha1, ModelFile, ModelFormat, RemoteModel, RepositoryId, Sha256};
 use reqwest::header::{HeaderMap, LINK, RETRY_AFTER};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 use crate::client::HubClient;
 use crate::failure::{Failure, describe};
 
 /// The model catalogue of the Hugging Face hub: the repositories the hub
-/// tags "gguf", those it tags "safetensors" and files under text
-/// generation, and their files.
+/// tags "gguf" and files under a task that writes text, or under none;
+/// those it tags "safetensors" and files under text generation; and their
+/// files.
 pub struct HubCatalog {
     client: HubClient,
 }
@@ -29,52 +29,104 @@ impl HubCatalog {
         format!("{}/{}", self.client.endpoint(), repository.as_str())
     }
 
-    /// The models of the hub's search for `format`, from its first result
-    /// to the one at `limit`, most downloaded first.
-    fn fetch_models(
+    /// The address of the first page of the hub's search for `text` in
+    /// `format`, most downloaded first, `limit` results a page.
+    fn search_url(
         &self,
         text: &str,
         format: ModelFormat,
         limit: usize,
-    ) -> Result<Vec<ModelInfo>, Failure> {
-        let search = (!text.is_empty()).then(|| text.to_owned());
-        // The hub tags "gguf" every repository holding a GGUF file, and
-        // "safetensors" every one holding a safetensors file, which many
-        // models other than text generation ones do.
-        let (tag, pipeline_tag) = match format {
-            ModelFormat::Gguf => (GGUF_TAG, None),
-            ModelFormat::Safetensors => (SAFETENSORS_TAG, Some(TEXT_GENERATION)),
+    ) -> Result<reqwest::Url, Failure> {
+        let mut url = hub_url(self.client.endpoint(), &["api", "models"])?;
+        {
+            let mut query = url.query_pairs_mut();
+            if !text.is_empty() {
+                query.append_pair("search", text);
+            }
+            // The hub tags "gguf" every repository holding a GGUF file, and
+            // "safetensors" every one holding a safetensors file, which many
+            // models other than text generation ones do.
+            match format {
+                ModelFormat::Gguf => query.append_pair("filter", GGUF_TAG),
+                ModelFormat::Safetensors => query
+                    .append_pair("filter", SAFETENSORS_TAG)
+                    .append_pair("pipeline_tag", TEXT_GENERATION),
+            };
+            query
+                .append_pair("sort", "downloads")
+                .append_pair("limit", &limit.min(MOST_RESULTS_PER_PAGE).to_string());
+            for field in SEARCH_FIELDS {
+                query.append_pair("expand", field);
+            }
+        }
+        Ok(url)
+    }
+
+    /// Reads the hub's next page of `listing`'s search into it.
+    fn fetch_next(&self, listing: &mut Listing) -> Result<(), Failure> {
+        let Some(url) = listing.next.take() else {
+            return Ok(());
         };
-        self.client.block_on(async {
-            self.client
-                .hub()
-                .list_models()
-                .maybe_search(search)
-                .filter(tag)
-                .maybe_pipeline_tag(pipeline_tag)
-                .sort("downloads")
-                // Without it the hub does not say which repositories are
-                // gated.
-                .full(true)
-                // The configuration names the architecture.
-                .fetch_config(true)
-                .limit(limit)
-                .send()
-                .map_err(|error| Failure::from_hf(&error))?
-                .try_collect()
-                .await
-                .map_err(|error| Failure::from_hf(&error))
-        })
+        let (models, next) = self.client.block_on(self.fetch_page::<HubModel>(&url))?;
+        // An empty page ends the search even if the hub links another, so
+        // that a hub that misbehaves cannot keep it going.
+        if !models.is_empty() {
+            listing.next = next;
+        }
+        listing.models.extend(models);
+        Ok(())
+    }
+
+    /// The entries of the page at `url` of one of the hub's listings, and
+    /// the address of the next page when there is one.
+    async fn fetch_page<T: DeserializeOwned>(
+        &self,
+        url: &reqwest::Url,
+    ) -> Result<(Vec<T>, Option<reqwest::Url>), Failure> {
+        let response = self
+            .client
+            .http()
+            .get(url.clone())
+            .send()
+            .await
+            .map_err(|error| Failure::from_http(&error))?;
+        if !response.status().is_success() {
+            return Err(failure_of(response).await);
+        }
+        let next = next_page(response.headers(), url)?;
+        let entries = response
+            .json()
+            .await
+            .map_err(|error| Failure::from_http(&error))?;
+        Ok((entries, next))
+    }
+
+    /// Every file and folder of `repository`, following the hub's pages.
+    async fn fetch_tree(&self, repository: &RepositoryId) -> Result<Vec<TreeEntry>, Failure> {
+        let mut url = Some(tree_url(self.client.endpoint(), repository)?);
+        let mut entries = Vec::new();
+        while let Some(current) = url {
+            let (page, next) = self.fetch_page(&current).await?;
+            entries.extend(page);
+            url = next;
+        }
+        Ok(entries)
     }
 }
 
 impl ModelCatalog for HubCatalog {
-    /// `hf-hub` follows the hub's own page cursors itself and gives no way
-    /// to ask for a page later, so a cursor here is the number of results
-    /// already given, and each page asks the hub again from the start for
-    /// that many results and the page's. A workaround: later pages cost
-    /// more, and a repository can be given twice, or skipped, when the
-    /// hub's order changes between two pages.
+    /// The search is asked of the hub directly, with the same HTTP client
+    /// `hf-hub` uses: `hf-hub` 1.0.0 cannot ask for the architecture of a
+    /// repository's GGUF files (the hub's `expand` parameter), nor give a
+    /// page of the hub at a time.
+    ///
+    /// A cursor here is a position in the hub's results, those left out
+    /// counted: a page of this catalogue does not end where one of the
+    /// hub's does, since some results are left out and a search in any
+    /// format merges two lists. So each page asks the hub again from its
+    /// first result, and follows the hub's pages until it is full. A
+    /// workaround: later pages cost more, and a repository can be given
+    /// twice, or skipped, when the hub's order changes between two pages.
     ///
     /// The hub cannot search for one tag or another, so a search in any
     /// format asks it once per format and merges the two lists, most
@@ -109,20 +161,27 @@ impl HubCatalog {
         format: ModelFormat,
         page: &PageRequest,
     ) -> Result<Page<RemoteModel>, CatalogError> {
-        let skipped = match &page.after {
+        let at = match &page.after {
             Some(cursor) => position_in(cursor)?,
             None => 0,
         };
-        let end = skipped.saturating_add(page.size.get());
+        let size = page.size.get();
+        let left_out = match format {
+            ModelFormat::Gguf => writes_no_text,
+            // The hub gave only those filed under text generation.
+            ModelFormat::Safetensors => nothing,
+        };
         // One more than the page, to know whether another page follows.
-        let found = self.fetch_models(text, format, end.saturating_add(1))?;
-        let next = (found.len() > end).then(|| PageCursor::new(end.to_string()));
-        let items = found
-            .into_iter()
-            .take(end)
-            .skip(skipped)
-            .filter_map(remote_model)
-            .collect();
+        let first = self.search_url(text, format, at.saturating_add(size).saturating_add(1))?;
+        let mut listing = Listing::new(first, at, left_out);
+        let found = merge(&mut listing, &mut Listing::empty(), size, &mut |listing| {
+            self.fetch_next(listing)
+        })?;
+        let next = listing
+            .current()
+            .is_some()
+            .then(|| PageCursor::new(listing.at.to_string()));
+        let items = found.into_iter().filter_map(remote_model).collect();
         Ok(Page { items, next })
     }
 
@@ -143,59 +202,43 @@ impl HubCatalog {
         let safetensors_limit = safetensors_at
             .saturating_add(size.saturating_mul(2))
             .saturating_add(1);
-        let gguf = self.fetch_models(text, ModelFormat::Gguf, gguf_limit)?;
-        let safetensors = self.fetch_models(text, ModelFormat::Safetensors, safetensors_limit)?;
-        let mut gguf = Listing::new(&gguf, gguf_at, gguf_limit);
-        let mut safetensors = Listing::new(&safetensors, safetensors_at, safetensors_limit);
-        let merged = merge(&mut gguf, &mut safetensors, size);
-        let next = (gguf.may_hold_more() || safetensors.may_hold_more())
+        let mut gguf = Listing::new(
+            self.search_url(text, ModelFormat::Gguf, gguf_limit)?,
+            gguf_at,
+            writes_no_text,
+        );
+        // A repository offering both formats is in both lists: it is given
+        // from the GGUF one.
+        let mut safetensors = Listing::new(
+            self.search_url(text, ModelFormat::Safetensors, safetensors_limit)?,
+            safetensors_at,
+            in_gguf_list,
+        );
+        let merged = merge(&mut gguf, &mut safetensors, size, &mut |listing| {
+            self.fetch_next(listing)
+        })?;
+        let next = (gguf.current().is_some() || safetensors.current().is_some())
             .then(|| PageCursor::new(format!("{},{}", gguf.at, safetensors.at)));
-        let items = merged
-            .into_iter()
-            .cloned()
-            .filter_map(remote_model)
-            .collect();
+        let items = merged.into_iter().filter_map(remote_model).collect();
         Ok(Page { items, next })
     }
+}
 
-    /// Every file and folder of `repository`, following the hub's pages.
-    async fn fetch_tree(&self, repository: &RepositoryId) -> Result<Vec<TreeEntry>, Failure> {
-        let mut url = tree_url(self.client.endpoint(), repository)?;
-        let mut entries = Vec::new();
-        loop {
-            let response = self
-                .client
-                .http()
-                .get(url.clone())
-                .send()
-                .await
-                .map_err(|error| Failure::from_http(&error))?;
-            let next = next_page(response.headers(), &url)?;
-            let status = response.status();
-            if !status.is_success() {
-                return Err(failure_of(response).await);
-            }
-            let page: Vec<TreeEntry> = response
-                .json()
-                .await
-                .map_err(|error| Failure::from_http(&error))?;
-            entries.extend(page);
-            match next {
-                Some(next) => url = next,
-                None => return Ok(entries),
-            }
-        }
-    }
+/// The address of `segments` on the hub at `endpoint`.
+fn hub_url(endpoint: &str, segments: &[&str]) -> Result<reqwest::Url, Failure> {
+    let mut url = reqwest::Url::parse(endpoint).map_err(|error| Failure::Hub(error.to_string()))?;
+    url.path_segments_mut()
+        .map_err(|()| Failure::Hub(format!("{endpoint} cannot take a path")))?
+        .extend(segments);
+    Ok(url)
 }
 
 /// The address listing every file of `repository`, in its folders too.
 fn tree_url(endpoint: &str, repository: &RepositoryId) -> Result<reqwest::Url, Failure> {
-    let mut url = reqwest::Url::parse(endpoint).map_err(|error| Failure::Hub(error.to_string()))?;
-    url.path_segments_mut()
-        .map_err(|()| Failure::Hub(format!("{endpoint} cannot take a path")))?
-        .extend(["api", "models"])
-        .extend(repository.as_str().split('/'))
-        .extend(["tree", "main"]);
+    let mut segments = vec!["api", "models"];
+    segments.extend(repository.as_str().split('/'));
+    segments.extend(["tree", "main"]);
+    let mut url = hub_url(endpoint, &segments)?;
     url.query_pairs_mut().append_pair("recursive", "true");
     Ok(url)
 }
@@ -309,88 +352,168 @@ const SAFETENSORS_TAG: &str = "safetensors";
 /// The task of the models LibrIA chats with, as the hub names it.
 const TEXT_GENERATION: &str = "text-generation";
 
-/// The results of one search of the hub, read from position `at` on.
-struct Listing<'a> {
-    models: &'a [ModelInfo],
-    at: usize,
-    /// Whether the hub gave every result there is: fewer than asked.
-    whole: bool,
+/// The tasks of the GGUF repositories a search keeps, besides those the
+/// hub files under none, as it does many good chat models: writing text
+/// from text, or from images and text, which chat models that also see
+/// images are filed under.
+const TEXT_TASKS: &[&str] = &[TEXT_GENERATION, "image-text-to-text"];
+
+/// The fields of each repository a search asks the hub for, and reads.
+const SEARCH_FIELDS: &[&str] = &[
+    "downloads",
+    "tags",
+    "gated",
+    "pipeline_tag",
+    // The configuration names the safetensors model's architecture.
+    "config",
+    // What the hub read in its GGUF files, their architecture among it.
+    "gguf",
+];
+
+/// The most results the hub gives in one page.
+const MOST_RESULTS_PER_PAGE: usize = 1000;
+
+/// A repository as the hub's search gives it: the fields this catalogue
+/// asks for ([`SEARCH_FIELDS`]). Those that vary in form are kept as JSON,
+/// so that one odd repository does not spoil the whole page.
+#[derive(Debug, Clone, Deserialize)]
+struct HubModel {
+    id: String,
+    downloads: Option<u64>,
+    tags: Option<Vec<String>>,
+    /// `false`, or how access is granted ("auto", "manual").
+    gated: Option<serde_json::Value>,
+    /// The task the hub files it under, if any.
+    pipeline_tag: Option<String>,
+    config: Option<serde_json::Value>,
+    gguf: Option<serde_json::Value>,
 }
 
-impl<'a> Listing<'a> {
-    /// The `models` the hub gave when asked for at most `limit`, read from
-    /// position `at` on.
-    fn new(models: &'a [ModelInfo], at: usize, limit: usize) -> Self {
+/// One search of the hub, read from position `at` on: the results the hub
+/// gave so far, from its first, and the address of its next page when it
+/// has more.
+struct Listing {
+    models: Vec<HubModel>,
+    next: Option<reqwest::Url>,
+    at: usize,
+    /// The results the hub gives that this search leaves out.
+    left_out: fn(&HubModel) -> bool,
+}
+
+impl Listing {
+    /// A search not read yet, whose first page is at `first`, to be read
+    /// from position `at` on, leaving out the results `left_out` says.
+    fn new(first: reqwest::Url, at: usize, left_out: fn(&HubModel) -> bool) -> Self {
         Self {
-            models,
+            models: Vec::new(),
+            next: Some(first),
             at,
-            whole: models.len() < limit,
+            left_out,
+        }
+    }
+
+    /// A search with no result: the other list of a search in one format.
+    fn empty() -> Self {
+        Self {
+            models: Vec::new(),
+            next: None,
+            at: 0,
+            left_out: nothing,
         }
     }
 
     /// The result at the reading position, if the hub gave it.
-    fn current(&self) -> Option<&'a ModelInfo> {
+    fn current(&self) -> Option<&HubModel> {
         self.models.get(self.at)
     }
 
-    /// Moves the reading position past the results that `skip` says the
-    /// other list gives.
-    fn skip_while(&mut self, skip: impl Fn(&ModelInfo) -> bool) {
-        while self.current().is_some_and(&skip) {
+    /// Moves the reading position past the results the search leaves out.
+    fn skip_left_out(&mut self) {
+        while self.current().is_some_and(self.left_out) {
             self.at += 1;
         }
     }
 
-    /// Whether results may follow the reading position: the hub gave more,
-    /// or was not asked for them all.
-    fn may_hold_more(&self) -> bool {
-        self.at < self.models.len() || !self.whole
+    /// Whether the results the hub gave run out before the reading
+    /// position, while it has more.
+    fn needs_next_page(&self) -> bool {
+        self.at >= self.models.len() && self.next.is_some()
     }
 }
 
-/// Merges the GGUF and safetensors results, most downloaded first, the
-/// GGUF one first when downloaded as many times, into at most `size`
-/// results, moving the two reading positions past those it gives. A
-/// repository offering both formats is in both lists: it is given from the
-/// GGUF one, and skipped in the other. The merge stops early when the
-/// results of a list the hub did not give whole run out, since one it did
-/// not give could come next: the next page asks for more.
-fn merge<'a>(
-    gguf: &mut Listing<'a>,
-    safetensors: &mut Listing<'a>,
+/// Reads the hub's next page of a listing into it.
+type FetchNext<'a> = dyn FnMut(&mut Listing) -> Result<(), Failure> + 'a;
+
+/// Merges the results of two lists, most downloaded first, the first
+/// list's when downloaded as many times, into at most `size` results,
+/// moving the reading positions past those it gives and those it leaves
+/// out. When the results a list received run out, `fetch_next` reads its
+/// next page from the hub. Each list ends on a result it keeps, or at its
+/// end: so a list's current result says whether another page follows.
+fn merge(
+    first: &mut Listing,
+    second: &mut Listing,
     size: usize,
-) -> Vec<&'a ModelInfo> {
-    let in_gguf_list = |model: &ModelInfo| has_tag(model, GGUF_TAG);
+    fetch_next: &mut FetchNext<'_>,
+) -> Result<Vec<HubModel>, Failure> {
     let mut merged = Vec::with_capacity(size);
-    while merged.len() < size {
-        safetensors.skip_while(in_gguf_list);
-        let take_gguf = match (gguf.current(), safetensors.current()) {
-            (Some(first), Some(second)) => downloads(first) >= downloads(second),
-            (Some(_), None) if safetensors.whole => true,
-            (None, Some(_)) if gguf.whole => false,
-            _ => break,
-        };
-        let listing = if take_gguf {
-            &mut *gguf
-        } else {
-            &mut *safetensors
+    loop {
+        settle(first, fetch_next)?;
+        settle(second, fetch_next)?;
+        if merged.len() == size {
+            return Ok(merged);
+        }
+        let listing = match (first.current(), second.current()) {
+            (Some(one), Some(other)) if downloads(one) < downloads(other) => &mut *second,
+            (Some(_), _) => &mut *first,
+            (None, Some(_)) => &mut *second,
+            (None, None) => return Ok(merged),
         };
         if let Some(model) = listing.current() {
-            merged.push(model);
+            merged.push(model.clone());
             listing.at += 1;
         }
     }
-    // So that no empty page follows the last results.
-    safetensors.skip_while(in_gguf_list);
-    merged
 }
 
-fn downloads(model: &ModelInfo) -> u64 {
+/// Moves `listing` past the results it leaves out, reading the hub's next
+/// pages with `fetch_next` until a result it keeps is at its reading
+/// position, or the hub has no more.
+fn settle(listing: &mut Listing, fetch_next: &mut FetchNext<'_>) -> Result<(), Failure> {
+    loop {
+        listing.skip_left_out();
+        if !listing.needs_next_page() {
+            return Ok(());
+        }
+        fetch_next(listing)?;
+    }
+}
+
+/// Whether the hub files `model` under a task other than writing text:
+/// speech, images, video, embeddings...
+fn writes_no_text(model: &HubModel) -> bool {
+    model
+        .pipeline_tag
+        .as_deref()
+        .is_some_and(|task| !TEXT_TASKS.contains(&task))
+}
+
+/// Whether `model` is in the GGUF list of a search in any format.
+fn in_gguf_list(model: &HubModel) -> bool {
+    has_tag(model, GGUF_TAG)
+}
+
+/// Leaves out nothing.
+fn nothing(_: &HubModel) -> bool {
+    false
+}
+
+fn downloads(model: &HubModel) -> u64 {
     model.downloads.unwrap_or(0)
 }
 
 /// Whether the hub gives `model` the tag `tag`.
-fn has_tag(model: &ModelInfo, tag: &str) -> bool {
+fn has_tag(model: &HubModel, tag: &str) -> bool {
     model
         .tags
         .as_ref()
@@ -418,45 +541,46 @@ fn position_in(cursor: &PageCursor) -> Result<usize, CatalogError> {
 
 /// The repository a search result stands for, or `None`, logged, when its
 /// id is not "owner/name" (a few old repositories have no owner).
-fn remote_model(info: ModelInfo) -> Option<RemoteModel> {
-    let repository = match RepositoryId::new(&info.id) {
+fn remote_model(model: HubModel) -> Option<RemoteModel> {
+    let repository = match RepositoryId::new(&model.id) {
         Ok(repository) => repository,
         Err(error) => {
-            tracing::warn!(id = %info.id, %error, "repository left out of the search");
+            tracing::warn!(id = %model.id, %error, "repository left out of the search");
             return None;
         }
     };
-    let formats = formats_of(&info);
-    let architecture = architecture_in(info.config.as_ref());
-    let tags = info.tags.unwrap_or_default();
+    let formats = formats_of(&model);
+    let tags = model.tags.unwrap_or_default();
     Some(RemoteModel {
         repository,
         licence: licence_in(&tags),
-        downloads: info.downloads.unwrap_or(0),
-        gated: is_gated(info.gated.as_ref()),
+        downloads: model.downloads.unwrap_or(0),
+        gated: is_gated(model.gated.as_ref()),
         formats,
-        architecture,
+        safetensors_architecture: text_in(model.config.as_ref(), "model_type"),
+        gguf_architecture: text_in(model.gguf.as_ref(), "architecture"),
     })
 }
 
 /// The formats a repository offers, as its search finds it: GGUF when the
 /// hub tags it "gguf", safetensors when it tags it "safetensors" and files
 /// it under text generation.
-fn formats_of(info: &ModelInfo) -> Vec<ModelFormat> {
+fn formats_of(model: &HubModel) -> Vec<ModelFormat> {
     let mut formats = Vec::new();
-    if has_tag(info, GGUF_TAG) {
+    if has_tag(model, GGUF_TAG) {
         formats.push(ModelFormat::Gguf);
     }
-    if has_tag(info, SAFETENSORS_TAG) && info.pipeline_tag.as_deref() == Some(TEXT_GENERATION) {
+    if has_tag(model, SAFETENSORS_TAG) && model.pipeline_tag.as_deref() == Some(TEXT_GENERATION) {
         formats.push(ModelFormat::Safetensors);
     }
     formats
 }
 
-/// The architecture a repository's configuration names (`model_type`), if
-/// the hub gave it.
-fn architecture_in(config: Option<&serde_json::Value>) -> Option<String> {
-    config?.get("model_type")?.as_str().map(str::to_owned)
+/// The text under `key` in `object`, if the hub gave it: the architecture
+/// a repository's configuration names (`model_type`), or the one the hub
+/// read in its GGUF files (`architecture`).
+fn text_in(object: Option<&serde_json::Value>, key: &str) -> Option<String> {
+    object?.get(key)?.as_str().map(str::to_owned)
 }
 
 /// The licence the hub lists among a repository's tags ("license:mit").
@@ -516,16 +640,25 @@ mod tests {
     }
 
     #[test]
-    fn the_architecture_is_the_model_type_of_the_configuration() {
-        let config = json!({ "model_type": "qwen2", "architectures": ["Qwen2ForCausalLM"] });
+    fn the_architectures_are_those_the_configuration_and_the_gguf_files_name() {
+        let config = json!({ "model_type": "qwen3_5", "architectures": ["Qwen3_5ForCausalLM"] });
+        let gguf = json!({ "total": 27_000_000_000_u64, "architecture": "qwen35" });
 
-        assert_eq!(architecture_in(Some(&config)).as_deref(), Some("qwen2"));
-        assert_eq!(architecture_in(Some(&json!({}))), None);
-        assert_eq!(architecture_in(None), None);
+        assert_eq!(
+            text_in(Some(&config), "model_type").as_deref(),
+            Some("qwen3_5")
+        );
+        assert_eq!(
+            text_in(Some(&gguf), "architecture").as_deref(),
+            Some("qwen35")
+        );
+        assert_eq!(text_in(Some(&json!({ "total": 1 })), "architecture"), None);
+        assert_eq!(text_in(None, "architecture"), None);
     }
 
-    /// A search result, with `tags`, downloaded `downloads` times.
-    fn info(id: &str, downloads: u64, tags: &[&str]) -> ModelInfo {
+    /// A search result, with `tags`, downloaded `downloads` times, filed
+    /// under text generation.
+    fn info(id: &str, downloads: u64, tags: &[&str]) -> HubModel {
         serde_json::from_value(json!({
             "id": id,
             "downloads": downloads,
@@ -535,8 +668,39 @@ mod tests {
         .unwrap()
     }
 
-    fn ids(models: &[&ModelInfo]) -> Vec<String> {
+    fn filed_under(task: &str) -> HubModel {
+        HubModel {
+            pipeline_tag: Some(task.to_owned()),
+            ..info("a/model", 1, &["gguf"])
+        }
+    }
+
+    fn ids(models: &[HubModel]) -> Vec<String> {
         models.iter().map(|model| model.id.clone()).collect()
+    }
+
+    /// A listing holding every result of its search, read from the first.
+    fn whole(models: &[HubModel], left_out: fn(&HubModel) -> bool) -> Listing {
+        Listing {
+            models: models.to_vec(),
+            next: None,
+            at: 0,
+            left_out,
+        }
+    }
+
+    /// Fails the test: every listing was given whole.
+    fn no_page_to_fetch(_: &mut Listing) -> Result<(), Failure> {
+        panic!("no listing has a next page")
+    }
+
+    #[test]
+    fn a_search_result_is_read_with_only_its_id() {
+        let model: HubModel = serde_json::from_value(json!({ "_id": "0", "id": "a/b" })).unwrap();
+
+        assert_eq!(formats_of(&model), []);
+        assert!(!writes_no_text(&model));
+        assert_eq!(remote_model(model).map(|model| model.downloads), Some(0));
     }
 
     #[test]
@@ -555,6 +719,26 @@ mod tests {
     }
 
     #[test]
+    fn a_repository_writes_text_when_filed_under_a_text_task_or_none() {
+        let mut no_task = filed_under("text-generation");
+        no_task.pipeline_tag = None;
+
+        assert!(!writes_no_text(&filed_under("text-generation")));
+        assert!(!writes_no_text(&filed_under("image-text-to-text")));
+        assert!(!writes_no_text(&no_task));
+        for task in [
+            "text-to-speech",
+            "automatic-speech-recognition",
+            "text-to-image",
+            "image-text-to-video",
+            "feature-extraction",
+            "any-to-any",
+        ] {
+            assert!(writes_no_text(&filed_under(task)), "{task}");
+        }
+    }
+
+    #[test]
     fn the_merge_gives_the_most_downloaded_first_and_each_repository_once() {
         let gguf = [
             info("a/1", 50, &["gguf"]),
@@ -566,48 +750,81 @@ mod tests {
             info("a/both", 30, &["gguf", "safetensors"]),
             info("b/3", 20, &["safetensors"]),
         ];
-        let mut first = Listing::new(&gguf, 0, 10);
-        let mut second = Listing::new(&safetensors, 0, 10);
+        let mut first = whole(&gguf, nothing);
+        let mut second = whole(&safetensors, in_gguf_list);
 
-        let merged = merge(&mut first, &mut second, 10);
+        let merged = merge(&mut first, &mut second, 10, &mut no_page_to_fetch).unwrap();
 
         assert_eq!(ids(&merged), ["a/1", "b/2", "a/both", "b/3", "a/4"]);
-        assert!(!first.may_hold_more() && !second.may_hold_more());
+        assert!(first.current().is_none() && second.current().is_none());
     }
 
     #[test]
     fn the_merge_stops_at_the_page_size_and_its_positions_resume_it() {
         let gguf = [info("a/1", 50, &["gguf"]), info("a/3", 30, &["gguf"])];
         let safetensors = [info("b/2", 40, &["safetensors"])];
-        let mut first = Listing::new(&gguf, 0, 10);
-        let mut second = Listing::new(&safetensors, 0, 10);
+        let mut first = whole(&gguf, nothing);
+        let mut second = whole(&safetensors, nothing);
 
-        let page = merge(&mut first, &mut second, 2);
-        let mut first = Listing::new(&gguf, first.at, 10);
-        let mut second = Listing::new(&safetensors, second.at, 10);
-        let rest = merge(&mut first, &mut second, 2);
+        let page = merge(&mut first, &mut second, 2, &mut no_page_to_fetch).unwrap();
+        let (gguf_at, safetensors_at) = (first.at, second.at);
+        let mut first = Listing {
+            at: gguf_at,
+            ..whole(&gguf, nothing)
+        };
+        let mut second = Listing {
+            at: safetensors_at,
+            ..whole(&safetensors, nothing)
+        };
+        let rest = merge(&mut first, &mut second, 2, &mut no_page_to_fetch).unwrap();
 
         assert_eq!(ids(&page), ["a/1", "b/2"]);
         assert_eq!(ids(&rest), ["a/3"]);
     }
 
     #[test]
-    fn the_merge_stops_where_a_list_not_given_whole_runs_out() {
-        // Asked for 2, the hub gave 2 safetensors results: a third could be
-        // downloaded more than the next GGUF one.
+    fn the_merge_leaves_out_what_a_list_leaves_out_and_ends_on_a_result_it_keeps() {
+        let gguf = [
+            filed_under("text-to-speech"),
+            info("a/1", 50, &["gguf"]),
+            filed_under("text-to-image"),
+        ];
+        let mut first = whole(&gguf, writes_no_text);
+
+        let merged = merge(&mut first, &mut Listing::empty(), 10, &mut no_page_to_fetch).unwrap();
+
+        assert_eq!(ids(&merged), ["a/1"]);
+        // The last result, left out, is behind it: no page follows.
+        assert_eq!(first.at, 3);
+        assert!(first.current().is_none());
+    }
+
+    #[test]
+    fn the_merge_reads_the_next_page_of_a_list_whose_results_run_out() {
+        // A third safetensors result could be downloaded more than the
+        // next GGUF one: the merge reads the hub's next page to know.
         let gguf = [info("a/1", 50, &["gguf"]), info("a/4", 10, &["gguf"])];
         let safetensors = [
             info("b/2", 40, &["safetensors"]),
             info("b/3", 20, &["safetensors"]),
         ];
-        let mut first = Listing::new(&gguf, 0, 10);
-        let mut second = Listing::new(&safetensors, 0, 2);
+        let mut first = whole(&gguf, nothing);
+        let mut second = Listing {
+            next: Some(reqwest::Url::parse("https://example.com/api/models?cursor=x").unwrap()),
+            ..whole(&safetensors, nothing)
+        };
+        let mut pages_read = 0;
+        let mut fetch_next = |listing: &mut Listing| {
+            pages_read += 1;
+            listing.next = None;
+            listing.models.push(info("b/5", 15, &["safetensors"]));
+            Ok(())
+        };
 
-        let merged = merge(&mut first, &mut second, 10);
+        let merged = merge(&mut first, &mut second, 10, &mut fetch_next).unwrap();
 
-        assert_eq!(ids(&merged), ["a/1", "b/2", "b/3"]);
-        assert!(second.may_hold_more());
-        assert_eq!((first.at, second.at), (1, 2));
+        assert_eq!(ids(&merged), ["a/1", "b/2", "b/3", "b/5", "a/4"]);
+        assert_eq!(pages_read, 1);
     }
 
     #[test]

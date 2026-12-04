@@ -15,16 +15,16 @@ mod system;
 mod views;
 mod worker;
 
-pub use catalogue::Catalogue;
+pub use catalogue::{Catalogue, KnownArchitectures};
 pub use error_code::ErrorCode;
 pub use startup::StartupError;
 pub use system::{engines, startup_environment};
 pub use views::{
-    ChecksumView, ConversationSummaryView, ConversationView, DOWNLOADS_EVENT, DownloadRequestView,
-    DownloadStateView, DownloadView, FailureView, FileChoiceView, FormatView,
+    ArchitectureView, ChecksumView, ConversationSummaryView, ConversationView, DOWNLOADS_EVENT,
+    DownloadRequestView, DownloadStateView, DownloadView, FailureView, FileChoiceView, FormatView,
     GENERATION_STATE_EVENT, GenerationStateView, LIBRARY_EVENT, LocalModelView, MemoryFitView,
     MessageView, ModelOriginView, PackageFileView, RemoteModelView, RepositoryFilesView, RoleView,
-    SearchPageView, StartupProblemView, StateChangeView,
+    SearchPageView, StartupProblemView, StateChangeView, SupportView,
 };
 pub use worker::{ChatWorker, Shutdown, WorkerEvents, WorkerPorts};
 
@@ -134,7 +134,11 @@ fn start_worker(app: &App) -> Result<ChatWorker, StartupError> {
         MachineMemory,
         downloader(),
         move |repository| pages.page_url(repository),
-        libria_candle::SUPPORTED_ARCHITECTURES,
+        KnownArchitectures {
+            gguf: libria_llama::SUPPORTED_ARCHITECTURES,
+            gguf_not_chat: libria_llama::NOT_CHAT_ARCHITECTURES,
+            safetensors: libria_candle::SUPPORTED_ARCHITECTURES,
+        },
     )));
     let ports = WorkerPorts {
         engine: Box::new(engines()),

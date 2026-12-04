@@ -85,22 +85,20 @@ export function remoteModel(
     downloads: 1_000,
     gated: false,
     formats: ['gguf'],
-    architecture: null,
-    architectureSupported: null,
+    architectures: [],
     pageUrl: `https://huggingface.co/${repository}`,
     ...overrides,
   }
 }
 
-/** A repository offering a safetensors model of `architecture`, which LibrIA runs. */
+/** A repository offering a safetensors model of the qwen2 architecture, which LibrIA runs. */
 export function safetensorsRepository(
   repository: string,
   overrides: Partial<RemoteModelView> = {},
 ): RemoteModelView {
   return remoteModel(repository, {
     formats: ['safetensors'],
-    architecture: 'qwen2',
-    architectureSupported: true,
+    architectures: [{ format: 'safetensors', name: 'qwen2', support: 'supported' }],
     ...overrides,
   })
 }

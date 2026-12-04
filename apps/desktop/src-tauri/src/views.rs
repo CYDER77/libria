@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::ErrorCode;
+use crate::catalogue::KnownArchitectures;
 
 /// The name of the event that tells the frontend a conversation changed
 /// [`GenerationState`]; its payload is a [`StateChangeView`]. Mirrored in
@@ -130,13 +131,37 @@ pub struct RemoteModelView {
     pub gated: bool,
     /// The formats it offers models in.
     pub formats: Vec<FormatView>,
-    /// The architecture its configuration names ("qwen2"), if known.
-    pub architecture: Option<String>,
-    /// Whether this version of LibrIA runs that architecture in the
-    /// safetensors format; `None` when the architecture is not known.
-    pub architecture_supported: Option<bool>,
+    /// The architecture of its model in each format it offers whose
+    /// architecture the catalogue names, in the order of `formats`.
+    pub architectures: Vec<ArchitectureView>,
     /// Its page on the catalogue's site, where its licence can be read.
     pub page_url: String,
+}
+
+/// The architecture of a repository's model in one format, and what this
+/// version of LibrIA can do with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ArchitectureView {
+    /// The format of the files it is the architecture of.
+    pub format: FormatView,
+    /// Its name, as those files or their configuration give it ("qwen2").
+    pub name: String,
+    /// What LibrIA can do with it.
+    pub support: SupportView,
+}
+
+/// What this version of LibrIA can do with a model of some architecture,
+/// sent in snake_case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportView {
+    /// The engine of its format runs it: LibrIA can chat with it.
+    Supported,
+    /// No engine of this version runs it; a later one may.
+    Unsupported,
+    /// The engine knows it, but it does not chat: an embedding model, a
+    /// voice, an image encoder, a draft for another model...
+    NotChat,
 }
 
 /// One page of a search, and the cursor that asks for the next one.
@@ -432,10 +457,9 @@ impl From<&ModelOrigin> for ModelOriginView {
 }
 
 impl RemoteModelView {
-    /// The view of `model`, whose page is at `page_url`, saying whether its
-    /// architecture is among the `supported` ones, which the safetensors
-    /// engine runs.
-    pub fn new(model: &RemoteModel, page_url: String, supported: &[&str]) -> Self {
+    /// The view of `model`, whose page is at `page_url`, saying what
+    /// LibrIA can do with its architectures by the `known` ones.
+    pub fn new(model: &RemoteModel, page_url: String, known: &KnownArchitectures) -> Self {
         Self {
             repository: model.repository.as_str().to_owned(),
             author: model.author().to_owned(),
@@ -449,11 +473,18 @@ impl RemoteModelView {
                 .copied()
                 .map(FormatView::from)
                 .collect(),
-            architecture: model.architecture.clone(),
-            architecture_supported: model
-                .architecture
-                .as_deref()
-                .map(|architecture| supported.contains(&architecture)),
+            architectures: model
+                .formats
+                .iter()
+                .filter_map(|&format| {
+                    let name = model.architecture(format)?;
+                    Some(ArchitectureView {
+                        format: format.into(),
+                        name: name.to_owned(),
+                        support: known.support(format, name),
+                    })
+                })
+                .collect(),
             page_url,
         }
     }
@@ -461,18 +492,18 @@ impl RemoteModelView {
 
 impl SearchPageView {
     /// The view of `page`, each repository's page address given by
-    /// `page_url`, and the architectures the safetensors engine runs
-    /// by `supported`.
+    /// `page_url`, and what LibrIA can do with each architecture by the
+    /// `known` ones.
     pub fn new(
         page: Page<RemoteModel>,
         page_url: impl Fn(&RepositoryId) -> String,
-        supported: &[&str],
+        known: &KnownArchitectures,
     ) -> Self {
         Self {
             models: page
                 .items
                 .iter()
-                .map(|model| RemoteModelView::new(model, page_url(&model.repository), supported))
+                .map(|model| RemoteModelView::new(model, page_url(&model.repository), known))
                 .collect(),
             next: page.next.map(|cursor| cursor.as_str().to_owned()),
         }
@@ -839,7 +870,8 @@ mod tests {
             downloads: 120_000,
             gated: true,
             formats: vec![ModelFormat::Gguf],
-            architecture: None,
+            safetensors_architecture: None,
+            gguf_architecture: None,
         };
         let page = Page {
             items: vec![model],
@@ -849,7 +881,7 @@ mod tests {
         let view = SearchPageView::new(
             page,
             |repository| format!("https://hub.example/{}", repository.as_str()),
-            &["qwen2"],
+            &known_architectures(),
         );
 
         assert_eq!(
@@ -863,8 +895,7 @@ mod tests {
                     "downloads": 120_000,
                     "gated": true,
                     "formats": ["gguf"],
-                    "architecture": null,
-                    "architectureSupported": null,
+                    "architectures": [],
                     "pageUrl": "https://hub.example/bartowski/Llama-3.2-3B-Instruct-GGUF",
                 }],
                 "next": "20",
@@ -872,34 +903,66 @@ mod tests {
         );
     }
 
+    fn known_architectures() -> KnownArchitectures {
+        KnownArchitectures {
+            gguf: &["qwen2"],
+            gguf_not_chat: &["bert"],
+            safetensors: &["qwen2"],
+        }
+    }
+
     #[test]
-    fn a_search_result_says_whether_its_architecture_is_supported() {
-        let model = |id: &str, architecture: &str| RemoteModel {
+    fn a_search_result_says_what_libria_can_do_with_each_format_s_architecture() {
+        let model = |id: &str, gguf: &str, safetensors: &str| RemoteModel {
             repository: RepositoryId::new(id).unwrap(),
             licence: None,
             downloads: 0,
             gated: false,
             formats: vec![ModelFormat::Gguf, ModelFormat::Safetensors],
-            architecture: Some(architecture.to_owned()),
+            safetensors_architecture: Some(safetensors.to_owned()),
+            gguf_architecture: Some(gguf.to_owned()),
         };
         let page = Page {
             items: vec![
-                model("Qwen/Qwen2.5", "qwen2"),
-                model("state/Mamba", "mamba"),
+                model("Qwen/Qwen2.5", "qwen2", "qwen2"),
+                model("state/Mamba", "mamba", "mamba"),
+                model("nomic/Embed", "bert", "nomic_bert"),
             ],
             next: None,
         };
 
-        let json =
-            serde_json::to_value(SearchPageView::new(page, |_| String::new(), &["qwen2"])).unwrap();
+        let json = serde_json::to_value(SearchPageView::new(
+            page,
+            |_| String::new(),
+            &known_architectures(),
+        ))
+        .unwrap();
 
         assert_eq!(
             json["models"][0]["formats"],
             serde_json::json!(["gguf", "safetensors"])
         );
-        assert_eq!(json["models"][0]["architecture"], "qwen2");
-        assert_eq!(json["models"][0]["architectureSupported"], true);
-        assert_eq!(json["models"][1]["architectureSupported"], false);
+        assert_eq!(
+            json["models"][0]["architectures"],
+            serde_json::json!([
+                { "format": "gguf", "name": "qwen2", "support": "supported" },
+                { "format": "safetensors", "name": "qwen2", "support": "supported" },
+            ])
+        );
+        assert_eq!(
+            json["models"][1]["architectures"],
+            serde_json::json!([
+                { "format": "gguf", "name": "mamba", "support": "unsupported" },
+                { "format": "safetensors", "name": "mamba", "support": "unsupported" },
+            ])
+        );
+        assert_eq!(
+            json["models"][2]["architectures"],
+            serde_json::json!([
+                { "format": "gguf", "name": "bert", "support": "not_chat" },
+                { "format": "safetensors", "name": "nomic_bert", "support": "unsupported" },
+            ])
+        );
     }
 
     #[test]
@@ -909,7 +972,12 @@ mod tests {
             next: None,
         };
 
-        let json = serde_json::to_value(SearchPageView::new(page, |_| String::new(), &[])).unwrap();
+        let json = serde_json::to_value(SearchPageView::new(
+            page,
+            |_| String::new(),
+            &known_architectures(),
+        ))
+        .unwrap();
 
         assert_eq!(json, serde_json::json!({ "models": [], "next": null }));
     }

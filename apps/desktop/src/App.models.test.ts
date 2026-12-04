@@ -19,7 +19,17 @@ import {
   safetensorsRepository,
 } from './lib/testing/fake-backend'
 
-const QWEN = remoteModel('Qwen/Qwen2.5-0.5B-Instruct-GGUF', { downloads: 1_234_567 })
+const QWEN = remoteModel('Qwen/Qwen2.5-0.5B-Instruct-GGUF', {
+  downloads: 1_234_567,
+  architectures: [{ format: 'gguf', name: 'qwen2', support: 'supported' }],
+})
+/** GGUF models LibrIA cannot chat with: an architecture it does not know, an embedding model. */
+const INKLING = remoteModel('unsloth/Inkling-2-Mini-GGUF', {
+  architectures: [{ format: 'gguf', name: 'inkling2_loop', support: 'unsupported' }],
+})
+const EMBEDDING = remoteModel('nomic-ai/nomic-embed-text-v1.5-GGUF', {
+  architectures: [{ format: 'gguf', name: 'nomic-bert', support: 'not_chat' }],
+})
 const GATED = remoteModel('meta-llama/Llama-3.2-1B-Instruct-GGUF', {
   gated: true,
   licence: 'llama3.2',
@@ -42,8 +52,7 @@ const LARGE = fileChoice('qwen2.5-0.5b-instruct-f16.gguf', 1_300_000_000, {
 /** A safetensors model LibrIA runs, and one whose architecture it cannot run. */
 const QWEN_SAFETENSORS = safetensorsRepository('Qwen/Qwen2.5-1.5B-Instruct')
 const MAMBA = safetensorsRepository('state-spaces/mamba-130m-hf', {
-  architecture: 'mamba',
-  architectureSupported: false,
+  architectures: [{ format: 'safetensors', name: 'mamba', support: 'unsupported' }],
 })
 /** The name a safetensors model is shown by: its repository's. */
 const QWEN_SAFETENSORS_NAME = 'Qwen2.5-1.5B-Instruct'
@@ -228,6 +237,22 @@ describe('Discover', () => {
     expect(mamba.textContent).toContain(en.models.architectureUnsupported('mamba'))
   })
 
+  it('marks the GGUF models LibrIA cannot chat with, and names each architecture', async () => {
+    backend.catalogue = [QWEN, INKLING, EMBEDDING]
+    renderApp()
+    await openModels()
+
+    const qwen = await result(QWEN.repository)
+    const inkling = await result(INKLING.repository)
+    const embedding = await result(EMBEDDING.repository)
+
+    expect(qwen.textContent).toContain('qwen2')
+    expect(qwen.textContent).not.toContain(en.models.architectureUnsupported('qwen2'))
+    expect(qwen.textContent).not.toContain(en.models.notChat('qwen2'))
+    expect(inkling.textContent).toContain(en.models.architectureUnsupported('inkling2_loop'))
+    expect(embedding.textContent).toContain(en.models.notChat('nomic-bert'))
+  })
+
   it('searches the format chosen, then every format again', async () => {
     backend.catalogue = [QWEN, QWEN_SAFETENSORS]
     renderApp()
@@ -406,8 +431,41 @@ describe('a repository', () => {
     await userEvent.click(await result(MAMBA.repository))
 
     await screen.findByText('mamba-130m-hf')
-    expect(fileRow('mamba-130m-hf').textContent).toContain(en.models.architectureWarning('mamba'))
+    expect(fileRow('mamba-130m-hf').textContent).toContain(
+      en.models.architectureWarning.safetensors('mamba'),
+    )
     expect(button(en.models.downloadNamed('mamba-130m-hf'))).toBeDefined()
+  })
+
+  it('warns that a GGUF file LibrIA cannot chat with would download in vain', async () => {
+    backend.catalogue = [QWEN, INKLING, EMBEDDING]
+    for (const model of [INKLING, EMBEDDING]) {
+      backend.repositoryFiles.set(model.repository, {
+        availableMemory: 1_000_000_000,
+        files: [SMALL],
+      })
+    }
+    renderApp()
+
+    await openRepository(INKLING.repository)
+    expect(fileRow(SMALL.name).textContent).toContain(
+      en.models.architectureWarning.gguf('inkling2_loop'),
+    )
+    await userEvent.click(button(en.models.backToResults))
+    await userEvent.click(await result(EMBEDDING.repository))
+    await screen.findByText(SMALL.name)
+    expect(fileRow(SMALL.name).textContent).toContain(en.models.notChatWarning('nomic-bert'))
+    expect(button(en.models.downloadNamed(SMALL.name))).toBeDefined()
+  })
+
+  it('warns of nothing for a GGUF model LibrIA runs', async () => {
+    renderApp()
+    await openRepository()
+
+    expect(fileRow(SMALL.name).textContent).not.toContain(
+      en.models.architectureWarning.gguf('qwen2'),
+    )
+    expect(fileRow(SMALL.name).textContent).not.toContain(en.models.notChatWarning('qwen2'))
   })
 
   it('offers to resume what an earlier download left', async () => {
@@ -462,7 +520,22 @@ describe('the licence', () => {
       name: en.models.licenceQuestion('mamba-130m-hf'),
     })
     expect(plain(dialog.textContent)).toContain(en.models.tooLargeUnquantized('12 GB', '8 GB'))
-    expect(dialog.textContent).toContain(en.models.architectureWarning('mamba'))
+    expect(dialog.textContent).toContain(en.models.architectureWarning.safetensors('mamba'))
+  })
+
+  it('repeats that LibrIA cannot chat with a GGUF model', async () => {
+    backend.catalogue = [EMBEDDING]
+    backend.repositoryFiles.set(EMBEDDING.repository, {
+      availableMemory: 1_000_000_000,
+      files: [SMALL],
+    })
+    renderApp()
+    await openRepository(EMBEDDING.repository)
+
+    await userEvent.click(button(en.models.downloadNamed(SMALL.name)))
+
+    const dialog = screen.getByRole('alertdialog')
+    expect(dialog.textContent).toContain(en.models.notChatWarning('nomic-bert'))
   })
 
   it('downloads every file of a safetensors model once accepted', async () => {

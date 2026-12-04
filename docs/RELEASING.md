@@ -38,7 +38,7 @@ export XDG_DATA_HOME=$(mktemp -d)
 ```
 
 The app's files are then in `$XDG_DATA_HOME/org.libria.desktop`. Each
-step says what to do, then what to see. Steps 3 to 7, 16, 17 and 20 need
+step says what to do, then what to see. Steps 3 to 7, 16 to 18 and 21 need
 the network; "the network check" means running, from another
 terminal, `ss -tnp | grep -i -e libria -e webkit`, which lists the app's
 open connections, and "the memory check" means running
@@ -129,7 +129,20 @@ the memory the app's process takes.
     marked unquantized and "Too large", with a warning giving the memory
     it needs; Download shows that warning again in the licence dialog.
     Cancel it.
-17. **A safetensors download.** Search `qwen2.5-0.5b-instruct`, open
+17. **GGUF marks in Discover.** Choose the GGUF format. Search
+    `minimax-h3`: `unsloth/MiniMax-H3-GGUF`, a video model, is not
+    listed; `realrebelai/MiniMax-H3_GGUFs`, filed under no task, is, and
+    says "wan: not supported yet". Search `inkling-2`:
+    `unsloth/Inkling-2-Mini-GGUF` says "inkling2_loop: not supported
+    yet"; open it: each file warns that this version does not know the
+    inkling2_loop architecture, and Download repeats it in the licence
+    dialog. Cancel it. Search `embeddinggemma`:
+    `ggml-org/embeddinggemma-300M-GGUF` says "gemma-embedding: not a
+    chat model". Search `qwen2.5-0.5b-instruct`:
+    `Qwen/Qwen2.5-0.5B-Instruct-GGUF` is not marked, and names "qwen2".
+    In French, the marks read "pas encore prise en charge" and "pas un
+    modèle de conversation".
+18. **A safetensors download.** Search `qwen2.5-0.5b-instruct`, open
     `Qwen/Qwen2.5-0.5B-Instruct` and download its one choice (about
     1 GB): its progress counts all its files. Once complete, My models
     lists `Qwen2.5-0.5B-Instruct`, in the Safetensors format, and
@@ -137,13 +150,13 @@ the memory the app's process takes.
     holds `model.safetensors`, `config.json`, `generation_config.json`,
     `tokenizer.json` and `tokenizer_config.json`, and nothing else: no
     README, no `.part` file.
-18. **One model in memory.** Use the GGUF model, send a message, and
+19. **One model in memory.** Use the GGUF model, send a message, and
     note the memory check (G). Use the safetensors model: "The model is
     ready", and a message gets its reply, more slowly; the memory check
     gives about G + 0.5 GB, not G + 1 GB: the GGUF model was freed. Use
     the GGUF model again: about G again, within 150 MB. Switch twice more:
     the readings do not grow.
-19. **A refused model leaves none.** Make a copy of the safetensors
+20. **A refused model leaves none.** Make a copy of the safetensors
     model without its tokenizer:
     `cp -r "$XDG_DATA_HOME"/org.libria.desktop/models/Qwen/Qwen2.5-0.5B-Instruct "$XDG_DATA_HOME/broken" && rm "$XDG_DATA_HOME/broken/tokenizer.json"`.
     With the safetensors model in use, "Import a safetensors folder…"
@@ -153,42 +166,42 @@ the memory the app's process takes.
     loaded, not even the one before, and the memory check is back near
     what it was before any model loaded. Remove `broken` from My models:
     the folder stays where it is.
-20. **Pause, then cancel at once.** Download the safetensors model of
+21. **Pause, then cancel at once.** Download the safetensors model of
     `Qwen/Qwen2.5-1.5B-Instruct` (about 3 GB). Once it has started, click
     Pause, then Cancel straight away. Its row disappears; within a
     second, `ls "$XDG_DATA_HOME"/org.libria.desktop/models/Qwen/Qwen2.5-1.5B-Instruct/`
     lists no file (or the folder is gone), and the model never appears
     in My models.
-21. **Window.** Switch EN/FR: every text changes, on the models screen
+22. **Window.** Switch EN/FR: every text changes, on the models screen
     too. Switch the system between light and dark: the theme follows.
     Narrow the window below 760 px: the sidebar opens over the
     conversation and closes with Escape. The window cannot be narrower
     than 400 px.
-22. **Restart.** Close the window and start the app again (same
+23. **Restart.** Close the window and start the app again (same
     `XDG_DATA_HOME`): the conversations are listed and the one open last
     is shown; the model must be chosen again with Use in My models.
-23. **Close during a reply.** Ask for a long story and close the window
+24. **Close during a reply.** Ask for a long story and close the window
     while it is written. The app exits within about 2 seconds. Start it
     again: the story so far is there, marked "Stopped before the end".
     In the data folder, `libria.db` is alone: no `libria.db-wal`, no
     `libria.db-shm`.
-24. **Kill during a reply.** Ask for a long story, then from another
+25. **Kill during a reply.** Ask for a long story, then from another
     terminal run `pkill -9 -f target/release/libria`. Start the app
     again: every conversation is there, the last message has no reply,
     and a new message gets one.
-25. **No token of yours.** Close the app and start it with a token in
+26. **No token of yours.** Close the app and start it with a token in
     its environment:
     `HF_TOKEN=hf_not_yours RUST_LOG=warn,hf_hub=debug ./target/release/libria`.
     The terminal says `implicit token disabled via
     HF_HUB_DISABLE_IMPLICIT_TOKEN`. (Hugging Face accepts an invalid
     token on public models, so a working Discover would prove nothing;
     `crates/libria-hub/tests/privacy.rs` checks that no token is sent.)
-26. **Damaged database.** Close the app, then replace the database:
+27. **Damaged database.** Close the app, then replace the database:
     `printf 'not a database' > "$XDG_DATA_HOME/org.libria.desktop/libria.db"`.
     Start the app: the window says "LibrIA cannot open its
     conversations", with the file's path and what to do, in the system's
     language; the terminal says why. The file is left as it was.
-27. **Clean up.** `rm -rf "$XDG_DATA_HOME"`.
+28. **Clean up.** `rm -rf "$XDG_DATA_HOME"`.
 
 Development builds (`just dev`) keep their conversations in
 `libria-dev.db`, so trying them never touches the built app's

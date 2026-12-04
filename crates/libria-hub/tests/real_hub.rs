@@ -69,6 +69,48 @@ fn first_page() -> PageRequest {
 
 #[test]
 #[ignore = "needs the network: run with `just test-hub`"]
+fn a_gguf_search_gives_the_architecture_the_hub_read_in_its_files() {
+    let catalog = HubCatalog::new(client());
+
+    let found = catalog
+        .search(REPOSITORY, Some(ModelFormat::Gguf), &first_page())
+        .unwrap();
+
+    let model = found
+        .items
+        .iter()
+        .find(|model| model.repository == repository())
+        .expect("the repository is not among the results");
+    assert_eq!(model.architecture(ModelFormat::Gguf), Some("llama"));
+}
+
+#[test]
+#[ignore = "needs the network: run with `just test-hub`"]
+fn a_gguf_search_leaves_out_a_repository_filed_under_text_to_speech() {
+    // Filed under "text-to-speech" on 2026-12-04, and among the most
+    // downloaded GGUF repositories.
+    let speech = RepositoryId::new("audio-cpp/audio.cpp-gguf").unwrap();
+    let catalog = HubCatalog::new(client());
+
+    let found = catalog
+        .search("audio.cpp", Some(ModelFormat::Gguf), &first_page())
+        .unwrap();
+
+    // Repositories filed under no task are kept: some are found, which
+    // shows that the search still finds this kind of repository.
+    assert!(
+        !found.items.is_empty(),
+        "nothing found: pick another repository"
+    );
+    assert!(
+        found.items.iter().all(|model| model.repository != speech),
+        "{:?}",
+        found.items
+    );
+}
+
+#[test]
+#[ignore = "needs the network: run with `just test-hub`"]
 fn a_safetensors_search_finds_a_text_model_with_its_architecture() {
     let catalog = HubCatalog::new(client());
     let wanted = RepositoryId::new(SAFETENSORS_REPOSITORY).unwrap();
@@ -87,7 +129,7 @@ fn a_safetensors_search_finds_a_text_model_with_its_architecture() {
         .find(|model| model.repository == wanted)
         .expect("the repository is not among the results");
     assert!(model.offers(ModelFormat::Safetensors));
-    assert_eq!(model.architecture.as_deref(), Some("qwen2"));
+    assert_eq!(model.architecture(ModelFormat::Safetensors), Some("qwen2"));
 }
 
 #[test]

@@ -10,10 +10,10 @@ use libria_application::ports::{
     ModelCatalog, ModelDownloader, PageCursor, PageRequest, SystemMemory,
 };
 use libria_application::use_cases;
-use libria_domain::RepositoryId;
+use libria_domain::{ModelFormat, RepositoryId};
 
 use crate::error_code::code_of;
-use crate::{ErrorCode, FormatView, RepositoryFilesView, SearchPageView};
+use crate::{ErrorCode, FormatView, RepositoryFilesView, SearchPageView, SupportView};
 
 /// How many repositories a page of results holds: a screenful, give or
 /// take, so the first answer comes quickly.
@@ -25,6 +25,37 @@ const PAGE_SIZE: NonZeroUsize = match NonZeroUsize::new(20) {
 /// Gives the address of a repository's page on the catalogue's site.
 type PageAddress = Box<dyn Fn(&RepositoryId) -> String + Send + Sync>;
 
+/// The architectures the engines of this version of LibrIA know, which
+/// tell, before a download, whether LibrIA can chat with a model of the
+/// catalogue. Each engine's crate gives its own lists.
+#[derive(Debug, Clone, Copy)]
+pub struct KnownArchitectures {
+    /// Those of the GGUF chat models llama.cpp runs.
+    pub gguf: &'static [&'static str],
+    /// Those llama.cpp knows that are no chat models.
+    pub gguf_not_chat: &'static [&'static str],
+    /// Those of the safetensors models candle runs.
+    pub safetensors: &'static [&'static str],
+}
+
+impl KnownArchitectures {
+    /// What LibrIA can do with a model of `architecture` in `format`: an
+    /// architecture neither list names is one this version does not run.
+    pub fn support(&self, format: ModelFormat, architecture: &str) -> SupportView {
+        let (runs, not_chat) = match format {
+            ModelFormat::Gguf => (self.gguf, self.gguf_not_chat),
+            ModelFormat::Safetensors => (self.safetensors, &[][..]),
+        };
+        if runs.contains(&architecture) {
+            SupportView::Supported
+        } else if not_chat.contains(&architecture) {
+            SupportView::NotChat
+        } else {
+            SupportView::Unsupported
+        }
+    }
+}
+
 /// The catalogue, the computer's memory, and a downloader that only
 /// measures the files left by earlier downloads. Shared by every command
 /// (`Sync`), each call blocking until the catalogue answers.
@@ -33,29 +64,28 @@ pub struct Catalogue {
     memory: Box<dyn SystemMemory + Send + Sync>,
     downloads: Box<dyn ModelDownloader + Send + Sync>,
     page_url: PageAddress,
-    supported_architectures: &'static [&'static str],
+    architectures: KnownArchitectures,
 }
 
 impl Catalogue {
     /// A catalogue searching `catalog`, telling files apart by whether
     /// they fit in `memory`, finding what earlier downloads left of them
     /// with `downloads` (on the folder the worker downloads to), naming
-    /// each repository's page with `page_url`, and telling the
-    /// architectures the safetensors engine runs by
-    /// `supported_architectures`.
+    /// each repository's page with `page_url`, and telling what LibrIA
+    /// can do with each architecture by those its engines know.
     pub fn new(
         catalog: impl ModelCatalog + Send + Sync + 'static,
         memory: impl SystemMemory + Send + Sync + 'static,
         downloads: impl ModelDownloader + Send + Sync + 'static,
         page_url: impl Fn(&RepositoryId) -> String + Send + Sync + 'static,
-        supported_architectures: &'static [&'static str],
+        architectures: KnownArchitectures,
     ) -> Self {
         Self {
             catalog: Box::new(catalog),
             memory: Box::new(memory),
             downloads: Box::new(downloads),
             page_url: Box::new(page_url),
-            supported_architectures,
+            architectures,
         }
     }
 
@@ -79,7 +109,7 @@ impl Catalogue {
         Ok(SearchPageView::new(
             page,
             &self.page_url,
-            self.supported_architectures,
+            &self.architectures,
         ))
     }
 
@@ -105,7 +135,7 @@ mod tests {
     use libria_domain::{ModelFile, ModelFormat, RemoteFile, RemoteModel, Sha256};
 
     use super::*;
-    use crate::views::MemoryFitView;
+    use crate::views::{MemoryFitView, RemoteModelView, SupportView};
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -116,7 +146,8 @@ mod tests {
             downloads: 1_000,
             gated: false,
             formats: vec![ModelFormat::Gguf],
-            architecture: None,
+            safetensors_architecture: None,
+            gguf_architecture: None,
         }
     }
 
@@ -143,7 +174,11 @@ mod tests {
             FakeSystemMemory::with_available(10 * GIB),
             downloads,
             page_url,
-            &["qwen2"],
+            KnownArchitectures {
+                gguf: &["qwen2", "llama"],
+                gguf_not_chat: &["bert"],
+                safetensors: &["qwen2"],
+            },
         )
     }
 
@@ -177,10 +212,10 @@ mod tests {
     fn a_search_in_one_format_gives_the_repositories_offering_it_and_their_architecture() {
         let mut safetensors = model("Qwen/Qwen2.5-0.5B-Instruct");
         safetensors.formats = vec![ModelFormat::Safetensors];
-        safetensors.architecture = Some("qwen2".to_owned());
+        safetensors.safetensors_architecture = Some("qwen2".to_owned());
         let mut unsupported = model("state-spaces/mamba-130m");
         unsupported.formats = vec![ModelFormat::Safetensors];
-        unsupported.architecture = Some("mamba".to_owned());
+        unsupported.safetensors_architecture = Some("mamba".to_owned());
         let catalogue = catalogue_of(
             FakeModelCatalog::with_models(vec![
                 model("Qwen/Qwen2.5-0.5B-Instruct-GGUF"),
@@ -197,13 +232,58 @@ mod tests {
         let found: Vec<_> = page
             .models
             .iter()
-            .map(|model| (model.repository.as_str(), model.architecture_supported))
+            .map(|model| (model.repository.as_str(), support_of(model)))
             .collect();
         assert_eq!(
             found,
             [
-                ("Qwen/Qwen2.5-0.5B-Instruct", Some(true)),
-                ("state-spaces/mamba-130m", Some(false)),
+                (
+                    "Qwen/Qwen2.5-0.5B-Instruct",
+                    vec![(FormatView::Safetensors, SupportView::Supported)]
+                ),
+                (
+                    "state-spaces/mamba-130m",
+                    vec![(FormatView::Safetensors, SupportView::Unsupported)]
+                ),
+            ]
+        );
+    }
+
+    fn support_of(model: &RemoteModelView) -> Vec<(FormatView, SupportView)> {
+        model
+            .architectures
+            .iter()
+            .map(|architecture| (architecture.format, architecture.support))
+            .collect()
+    }
+
+    #[test]
+    fn a_gguf_architecture_is_run_unknown_or_known_not_to_chat() {
+        let gguf = |id: &str, architecture: &str| RemoteModel {
+            gguf_architecture: Some(architecture.to_owned()),
+            ..model(id)
+        };
+        let catalogue = catalogue_of(
+            FakeModelCatalog::with_models(vec![
+                gguf("Qwen/Qwen2.5-0.5B-Instruct-GGUF", "qwen2"),
+                gguf("unsloth/Inkling-2-Mini-GGUF", "inkling2_loop"),
+                gguf("nomic-ai/nomic-embed-text-v1.5-GGUF", "bert"),
+                model("someone/Unread-GGUF"),
+            ]),
+            FakeModelDownloader::default(),
+        );
+
+        let page = catalogue.search("", Some(FormatView::Gguf), None).unwrap();
+
+        let found: Vec<_> = page.models.iter().map(support_of).collect();
+        assert_eq!(
+            found,
+            [
+                vec![(FormatView::Gguf, SupportView::Supported)],
+                vec![(FormatView::Gguf, SupportView::Unsupported)],
+                vec![(FormatView::Gguf, SupportView::NotChat)],
+                // The catalogue did not name it: nothing is said.
+                vec![],
             ]
         );
     }

@@ -34,7 +34,8 @@ mod tests {
             downloads: 1_000,
             gated: false,
             formats: vec![ModelFormat::Gguf],
-            architecture: None,
+            safetensors_architecture: None,
+            gguf_architecture: None,
         }
     }
 

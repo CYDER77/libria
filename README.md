@@ -73,7 +73,11 @@ The easiest way is from the app: click **Choose a model…**, which opens
 **My models**, then the **Discover** tab, which searches Hugging Face.
 Search for `qwen2.5-0.5b-instruct`, open
 `Qwen/Qwen2.5-0.5B-Instruct-GGUF`, and click **Download** beside the
-`Q4_K_M` file. Each file says whether it fits in your free memory.
+`Q4_K_M` file. Discover lists only models that write text, and marks
+those LibrIA cannot chat with: "not supported yet" for an architecture
+this version does not run, "not a chat model" for an embedding model, a
+voice or a draft for another model. Each file says whether it fits in
+your free memory.
 Before downloading, LibrIA shows the model's licence: each model has its
 own, which LibrIA's does not cover. Once downloaded, click **Use** in
 **My models**, and wait for its name to appear in the top bar.
@@ -156,9 +160,12 @@ Version 0.4.0 is deliberately small. In particular:
   the model in use before is unloaded too: choose it again with **Use**.
 - **Some recent model families are refused.** LibrIA runs the llama.cpp
   bundled with `llama-cpp-2` 0.1.161, which does not know every model
-  architecture. A model of a newer family, such as LFM3, fails to load
-  with "The inference engine failed", and the log says
-  `unknown model architecture: 'lfm3'`.
+  architecture. A model of a newer family, such as LFM3, is marked "not
+  supported yet" in Discover; imported, it fails to load with "The
+  inference engine failed", and the log says
+  `unknown model architecture: 'lfm3'`. Discover reads the architecture
+  the Hugging Face hub gives for the repository: when the hub names
+  none, nothing is marked.
 - **Some chat templates of GGUF models are not recognised.** The
   conversation is laid out with llama.cpp's built-in template engine. It does not run the
   Jinja template stored in the model file: it recognises 54 known formats

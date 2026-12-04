@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- In `libria-llama`: `SUPPORTED_ARCHITECTURES`, the architectures of the
+  chat models the bundled llama.cpp runs, and `NOT_CHAT_ARCHITECTURES`,
+  those it knows that are no chat models (embeddings, voices, image
+  projectors, OCR, drafts for another model, text diffusion). A test
+  keeps the two in step with llama.cpp's own table, read from the
+  sources of `llama-cpp-sys-2`.
+- In the desktop app: Discover marks a GGUF repository LibrIA cannot
+  chat with, as it did safetensors ones: "not supported yet" for an
+  architecture the bundled llama.cpp does not know, "not a chat model"
+  for one it knows that does not chat. Its files and the licence dialog
+  say so before a download. Each result names the architecture of each
+  format it offers.
+
+### Changed
+
+- Discover lists only the models that write text: a GGUF repository
+  filed under another task (speech, images, video, embeddings…) is left
+  out; one filed under no task, as many chat models are, is kept.
+- In `libria-domain`: `RemoteModel` names the architecture of each
+  format, `gguf_architecture` beside `safetensors_architecture` (renamed
+  from `architecture`), and `RemoteModel::architecture(format)` gives
+  the one of a format it offers. The `ModelCatalog` contract checks both.
+- In `libria-hub`: the search asks the hub directly, with the same HTTP
+  client, rather than through hf-hub, which cannot ask for the GGUF
+  architecture (the hub's `expand` parameter). It follows the hub's
+  pages until a page is full, and a refusal for too many requests now
+  says how long to wait.
+- In the desktop app: the `search_models` command gives each repository's
+  `architectures` (format, name, and `supported`, `unsupported` or
+  `not_chat`) in place of `architecture` and `architectureSupported`.
+
 ## [0.4.0] - 2026-12-04
 
 Safetensors models: found, downloaded and run from the app, with

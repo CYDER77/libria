@@ -66,7 +66,7 @@ macro_rules! model_catalog_contract {
             a_page_holds_at_most_the_requested_number_of_repositories,
             following_the_cursors_gives_every_repository_once_in_order,
             a_result_carries_its_licence_downloads_and_gated_status,
-            a_result_carries_its_formats_and_architecture,
+            a_result_carries_its_formats_and_architectures,
             a_search_for_one_format_lists_only_the_repositories_offering_it,
             a_search_for_any_format_lists_each_repository_once_in_order,
             following_the_cursors_of_any_format_gives_every_repository_once_in_order,
@@ -99,7 +99,8 @@ fn file(name: &str, size_bytes: u64, checksum_byte: u8) -> ModelFile {
     ModelFile::new(name, size_bytes, sha256(checksum_byte)).unwrap()
 }
 
-/// A public repository under the Apache licence, with one GGUF file.
+/// A public repository under the Apache licence, with one GGUF file of
+/// the `qwen2` architecture.
 fn repository(id: &str) -> CatalogRepository {
     CatalogRepository {
         model: RemoteModel {
@@ -108,7 +109,8 @@ fn repository(id: &str) -> CatalogRepository {
             downloads: 1_000,
             gated: false,
             formats: vec![ModelFormat::Gguf],
-            architecture: None,
+            safetensors_architecture: None,
+            gguf_architecture: Some("qwen2".to_owned()),
         },
         files: vec![file("model-Q4_K_M.gguf", 4_000, 0xab)],
     }
@@ -120,7 +122,8 @@ fn safetensors_repository(id: &str, downloads: u64) -> CatalogRepository {
     let mut repository = repository(id);
     repository.model.downloads = downloads;
     repository.model.formats = vec![ModelFormat::Safetensors];
-    repository.model.architecture = Some("qwen2".to_owned());
+    repository.model.safetensors_architecture = Some("qwen2".to_owned());
+    repository.model.gguf_architecture = None;
     repository.files = vec![file("model.safetensors", 9_000, 0x5e)];
     repository
 }
@@ -137,15 +140,18 @@ fn gguf_repository(id: &str, downloads: u64) -> CatalogRepository {
 fn mixed_repositories() -> CatalogContent {
     let mut both = safetensors_repository("Qwen/Qwen2.5-7B-Instruct", 800);
     both.model.formats = vec![ModelFormat::Gguf, ModelFormat::Safetensors];
+    both.model.gguf_architecture = Some("qwen2".to_owned());
     both.files
         .push(file("qwen2.5-7b-instruct-q4_k_m.gguf", 4_000, 0x4b));
+    let mut llama = gguf_repository("bartowski/Llama-3.2-3B-Instruct-GGUF", 600);
+    llama.model.gguf_architecture = Some("llama".to_owned());
     CatalogContent {
         repositories: vec![
             gguf_repository("Qwen/Qwen2.5-0.5B-Instruct-GGUF", 1_000),
             safetensors_repository("Qwen/Qwen2.5-0.5B-Instruct", 900),
             both,
             safetensors_repository("Qwen/Qwen2.5-1.5B-Instruct", 700),
-            gguf_repository("bartowski/Llama-3.2-3B-Instruct-GGUF", 600),
+            llama,
         ],
     }
 }
@@ -298,9 +304,10 @@ pub fn a_result_carries_its_licence_downloads_and_gated_status<C: ModelCatalog>(
     assert_eq!(page.items, models(&content));
 }
 
-/// Each result says which formats it offers, and the architecture its
-/// configuration names, when it has one.
-pub fn a_result_carries_its_formats_and_architecture<C: ModelCatalog>(
+/// Each result says which formats it offers, and the architecture of its
+/// model in each of them: the one its GGUF files name, the one its
+/// configuration names for its safetensors model.
+pub fn a_result_carries_its_formats_and_architectures<C: ModelCatalog>(
     new_catalog: &impl Fn(CatalogContent) -> C,
 ) {
     let content = mixed_repositories();

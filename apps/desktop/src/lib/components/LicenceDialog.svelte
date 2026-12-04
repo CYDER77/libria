@@ -5,7 +5,7 @@
   models, and a box the user must tick before Download can be clicked. A
   repository with restricted access gets a warning: the download will
   likely be refused. So do an unquantized model too large for the free
-  memory and an architecture LibrIA cannot run, as on the repository's
+  memory and a model LibrIA cannot chat with, as on the repository's
   page: the user may still download them. Like ConfirmDialog, the rest of the window is inert meanwhile
   (App.svelte); the focus starts on Cancel, and Escape or a click beside it
   cancels.
@@ -15,7 +15,7 @@
   import { i18n } from '../i18n'
   import { formatBytes } from '../models/format'
   import { choiceName } from '../models/names'
-  import { cannotRun, tooLargeUnquantized } from '../models/warnings'
+  import { architectureWarning, tooLargeUnquantized } from '../models/warnings'
 
   interface Props {
     model: RemoteModelView
@@ -32,6 +32,7 @@
 
   const m = $derived(i18n.m.models)
   const locale = $derived(i18n.locale)
+  const cannotChat = $derived(architectureWarning(model, file, m))
   let accepted = $state(false)
 
   /** Focuses Cancel as the dialog opens; gives the focus back to what had it once closed. */
@@ -95,8 +96,8 @@
         )}
       </p>
     {/if}
-    {#if cannotRun(model, file) && model.architecture !== null}
-      <p class="danger">{m.architectureWarning(model.architecture)}</p>
+    {#if cannotChat !== null}
+      <p class="danger">{cannotChat}</p>
     {/if}
 
     {#if model.licence !== null}

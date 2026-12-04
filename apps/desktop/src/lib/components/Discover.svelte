@@ -14,7 +14,7 @@
   import type { CatalogueSearch } from '../models/catalogue.svelte'
   import { formatCount } from '../models/format'
   import type { ModelsSession } from '../models/models.svelte'
-  import { architectureUnsupported } from '../models/warnings'
+  import { architectureNames, unusableArchitectures } from '../models/warnings'
   import RepositoryView from './RepositoryView.svelte'
 
   interface Props {
@@ -102,19 +102,28 @@
                 {#if model.gated}
                   <span class="badge warning" title={m.gatedHint}>{m.gated}</span>
                 {/if}
-                {#if architectureUnsupported(model)}
-                  <span class="badge danger" title={m.architectureUnsupportedHint}>
-                    {m.architectureUnsupported(model.architecture)}
-                  </span>
-                {/if}
+                {#each unusableArchitectures(model) as architecture (architecture.format)}
+                  {#if architecture.support === 'not_chat'}
+                    <span class="badge danger" title={m.notChatHint}>
+                      {m.notChat(architecture.name)}
+                    </span>
+                  {:else}
+                    <span
+                      class="badge danger"
+                      title={m.architectureUnsupportedHint[architecture.format]}
+                    >
+                      {m.architectureUnsupported(architecture.name)}
+                    </span>
+                  {/if}
+                {/each}
               </span>
               <span class="meta">
                 <span>{m.by(model.author)}</span>
                 <span>· {m.downloads(formatCount(model.downloads, i18n.locale))}</span>
                 <span>· {model.licence ?? m.noLicence}</span>
-                {#if model.architecture !== null}
-                  <span>· {model.architecture}</span>
-                {/if}
+                {#each architectureNames(model) as name (name)}
+                  <span>· {name}</span>
+                {/each}
               </span>
             </button>
           </li>

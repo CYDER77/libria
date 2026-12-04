@@ -207,9 +207,11 @@ missing, origin }`, `name` being its file's or folder's, `format` `gguf`
 or `safetensors`, and `origin` either `{ kind: "downloaded", repository,
 file, licence }` or `{ kind: "imported" }`. A page of repositories is `{
 models: [{ repository, author, name, licence, downloads, gated, formats,
-architecture, architectureSupported, pageUrl }], next }`,
-`architectureSupported` saying whether candle runs that architecture
-(null when unknown); a repository's models are `{ availableMemory,
+architectures, pageUrl }], next }`, `architectures` holding `{ format,
+name, support }` for each format whose architecture the catalogue names,
+`support` being `supported`, `unsupported` (no engine of this version
+runs it) or `not_chat` (llama.cpp knows it, but it is no chat model); a
+repository's models are `{ availableMemory,
 files: [{ name, format, sizeBytes, quantization, unquantized,
 memoryFit, memoryNeeded, partialBytes, files }] }`, `memoryFit` being
 `fits`, `tight`, `too_large` or null when the memory is unknown, and
@@ -379,14 +381,20 @@ src/
 - **Discover** searches once the user stops typing for 300 ms, in the
   format chosen (All formats, GGUF, Safetensors), and keeps only the
   latest answer; an empty field lists the most downloaded repositories.
-  Each shows its formats and architecture, marked "not supported yet"
-  when candle cannot run it. A repository lists its models, smallest
+  Only models that write text are listed: speech, image, video and
+  embedding repositories are left out. Each shows its formats and
+  architecture, marked "not supported yet" when no engine of this
+  version runs it (an architecture newer than the bundled llama.cpp, or
+  one candle does not run), or "not a chat model" when llama.cpp knows
+  it but LibrIA cannot chat with it (embeddings, voices, drafts for
+  another model…). Nothing is marked when the hub does not name the
+  architecture. A repository lists its models, smallest
   first: each GGUF file, and its safetensors model as one choice named
   after the repository, with their format, quantization (or
   "Unquantized"), size, number of files, a hint against the free memory
   ("Fits in memory", "Tight", "Too large"), and what each can do now.
   An unquantized model too large for the free memory gets a warning
-  with the memory it needs, an unsupported architecture another; a note
+  with the memory it needs, a model LibrIA cannot chat with another; a note
   says a safetensors model runs about four times slower than a
   quantized GGUF file.
 - **Licence first.** Every download, resumed ones included, opens a

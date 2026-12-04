@@ -69,7 +69,12 @@ pub struct RemoteModel {
     /// "qwen2" or "llama"), when it has one: the family of networks its
     /// safetensors model belongs to, which decides whether an engine runs
     /// it.
-    pub architecture: Option<String>,
+    pub safetensors_architecture: Option<String>,
+    /// The architecture its GGUF files name (`general.architecture`, such
+    /// as "qwen2" or "gemma3"), when the catalogue reads it: the family of
+    /// networks its GGUF model belongs to. Not always the same name as the
+    /// safetensors one for the same family.
+    pub gguf_architecture: Option<String>,
 }
 
 impl RemoteModel {
@@ -81,6 +86,18 @@ impl RemoteModel {
     /// Whether it has files in `format`.
     pub fn offers(&self, format: ModelFormat) -> bool {
         self.formats.contains(&format)
+    }
+
+    /// The architecture of its model in `format`, when it offers that
+    /// format and the catalogue names the architecture.
+    pub fn architecture(&self, format: ModelFormat) -> Option<&str> {
+        if !self.offers(format) {
+            return None;
+        }
+        match format {
+            ModelFormat::Gguf => self.gguf_architecture.as_deref(),
+            ModelFormat::Safetensors => self.safetensors_architecture.as_deref(),
+        }
     }
 }
 
@@ -126,7 +143,8 @@ mod tests {
             downloads: 120_000,
             gated: false,
             formats: vec![ModelFormat::Gguf],
-            architecture: None,
+            safetensors_architecture: None,
+            gguf_architecture: None,
         }
     }
 
@@ -145,5 +163,31 @@ mod tests {
         assert!(llama().offers(ModelFormat::Gguf));
         assert!(!llama().offers(ModelFormat::Safetensors));
         assert!(both.offers(ModelFormat::Safetensors));
+    }
+
+    #[test]
+    fn a_remote_model_names_the_architecture_of_each_format_it_offers() {
+        let both = RemoteModel {
+            formats: vec![ModelFormat::Gguf, ModelFormat::Safetensors],
+            safetensors_architecture: Some("qwen3_5".to_owned()),
+            gguf_architecture: Some("qwen35".to_owned()),
+            ..llama()
+        };
+
+        assert_eq!(both.architecture(ModelFormat::Gguf), Some("qwen35"));
+        assert_eq!(both.architecture(ModelFormat::Safetensors), Some("qwen3_5"));
+        assert_eq!(llama().architecture(ModelFormat::Gguf), None);
+    }
+
+    #[test]
+    fn a_remote_model_has_no_architecture_in_a_format_it_does_not_offer() {
+        // The hub gives the configuration of a repository holding only
+        // GGUF files: the original model's.
+        let gguf_only = RemoteModel {
+            safetensors_architecture: Some("qwen3_5".to_owned()),
+            ..llama()
+        };
+
+        assert_eq!(gguf_only.architecture(ModelFormat::Safetensors), None);
     }
 }

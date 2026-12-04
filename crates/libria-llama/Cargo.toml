@@ -28,6 +28,9 @@ llama-cpp-2 = { version = "0.1.161", default-features = false, features = ["open
 libria-application = { workspace = true, features = ["test-support"] }
 # A fresh folder per test for the damaged and missing model files.
 tempfile = "3.27.0"
+# Reads `cargo metadata`, which tells where llama.cpp's sources are, so
+# that a test compares the architectures listed here with theirs.
+serde_json = "1.0.154"
 
 [lints]
 workspace = true

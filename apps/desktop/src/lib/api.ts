@@ -113,16 +113,31 @@ export interface RemoteModelView {
   gated: boolean
   /** The formats it offers models in. */
   formats: ModelFormat[]
-  /** The architecture its configuration names ("qwen2"), if known. */
-  architecture: string | null
   /**
-   * Whether this version of LibrIA runs that architecture in the
-   * safetensors format; null when the architecture is not known.
+   * The architecture of its model in each format it offers whose
+   * architecture the catalogue names, in the order of `formats`.
    */
-  architectureSupported: boolean | null
+  architectures: ArchitectureView[]
   /** Its page on Hugging Face, where its licence can be read. */
   pageUrl: string
 }
+
+/** The architecture of a repository's model in one format. Mirrors `ArchitectureView`. */
+export interface ArchitectureView {
+  /** The format of the files it is the architecture of. */
+  format: ModelFormat
+  /** Its name, as those files or their configuration give it ("qwen2"). */
+  name: string
+  /** What LibrIA can do with it. */
+  support: ArchitectureSupport
+}
+
+/**
+ * What this version of LibrIA can do with a model of some architecture:
+ * chat with it, not yet (no engine runs it), or never (the engine knows it,
+ * but it is no chat model: embeddings, speech, drafts…). Mirrors `SupportView`.
+ */
+export type ArchitectureSupport = 'supported' | 'unsupported' | 'not_chat'
 
 /** One page of a search. Mirrors `SearchPageView`. */
 export interface SearchPage {

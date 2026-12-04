@@ -93,8 +93,13 @@ export const en = {
     gatedHint: 'Its publisher asks users to accept terms on Hugging Face first.',
     architecture: (architecture: string) => `Architecture: ${architecture}`,
     architectureUnsupported: (architecture: string) => `${architecture}: not supported yet`,
-    architectureUnsupportedHint:
-      'This version of LibrIA cannot run this architecture in the safetensors format.',
+    architectureUnsupportedHint: {
+      gguf: 'The llama.cpp built into this version of LibrIA does not know this architecture: a later version may.',
+      safetensors: 'This version of LibrIA cannot run this architecture in the safetensors format.',
+    } satisfies Record<ModelFormat, string>,
+    notChat: (architecture: string) => `${architecture}: not a chat model`,
+    notChatHint:
+      'LibrIA knows this kind of model but cannot chat with it: it is made for something else, such as search, speech, images or helping another model.',
     tryAgain: 'Try again',
     // A repository
     backToResults: 'Results',
@@ -109,8 +114,14 @@ export const en = {
       'A safetensors model runs about four times slower than the same model as a quantized GGUF file, and takes more memory.',
     tooLargeUnquantized: (needed: string, available: string) =>
       `Unquantized, this model needs about ${needed} of memory, and ${available} are free: it will most likely not load. Look for a quantized GGUF version of it, which is much smaller.`,
-    architectureWarning: (architecture: string) =>
-      `This version of LibrIA cannot run the ${architecture} architecture in the safetensors format: the model would download but not load.`,
+    architectureWarning: {
+      gguf: (architecture: string) =>
+        `This version of LibrIA does not know the ${architecture} architecture: the GGUF file would download but not load.`,
+      safetensors: (architecture: string) =>
+        `This version of LibrIA cannot run the ${architecture} architecture in the safetensors format: the model would download but not load.`,
+    } satisfies Record<ModelFormat, (architecture: string) => string>,
+    notChatWarning: (architecture: string) =>
+      `A model of the ${architecture} architecture is not a chat model: LibrIA could not chat with it.`,
     fit: {
       fits: 'Fits in memory',
       tight: 'Tight',

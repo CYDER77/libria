@@ -17,7 +17,7 @@
   import { formatBytes, formatPercent } from '../models/format'
   import type { ModelsSession } from '../models/models.svelte'
   import { choiceName } from '../models/names'
-  import { cannotRun, tooLargeUnquantized } from '../models/warnings'
+  import { architectureNames, architectureWarning, tooLargeUnquantized } from '../models/warnings'
 
   interface Props {
     opened: OpenedRepository
@@ -56,8 +56,8 @@
   <h2>{model.repository}</h2>
   <p class="meta">
     <span>{model.licence === null ? m.noLicence : m.licence(model.licence)}</span>
-    {#if model.architecture !== null}
-      <span>· {m.architecture(model.architecture)}</span>
+    {#if architectureNames(model).length > 0}
+      <span>· {m.architecture(architectureNames(model).join(', '))}</span>
     {/if}
     {#if model.gated}
       <span class="badge warning" title={m.gatedHint}>{m.gated}</span>
@@ -89,6 +89,7 @@
       {#each opened.files as file (file.name)}
         {@const status = models.statusOf(model.repository, file)}
         {@const name = choiceName(model.repository, file)}
+        {@const cannotChat = architectureWarning(model, file, m)}
         <li class="file">
           <div class="about">
             <span class="name" class:folder={file.format === 'safetensors'}>{name}</span>
@@ -201,8 +202,8 @@
               )}
             </p>
           {/if}
-          {#if cannotRun(model, file) && model.architecture !== null}
-            <p class="caution">{m.architectureWarning(model.architecture)}</p>
+          {#if cannotChat !== null}
+            <p class="caution">{cannotChat}</p>
           {/if}
 
           {#if status.kind === 'download' && status.download.failure !== null}

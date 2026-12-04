@@ -1,7 +1,9 @@
 <!--
-  One download of My models: the file, its progress, its speed and the
-  time it has left while it runs, or why it failed, and the buttons that
-  pause, resume, retry or cancel it. Cancelling asks for no confirmation:
+  One download of My models: the model (a GGUF file, or a safetensors
+  model named after its repository, with its number of files), its
+  progress over all its files, its speed and the time it has left while it
+  runs, or why it failed, and the buttons that pause, resume, retry or
+  cancel it. Cancelling asks for no confirmation:
   what is lost is only a download, which can be asked again.
 -->
 <script lang="ts">
@@ -9,6 +11,7 @@
   import { i18n } from '../i18n'
   import { failureMessage } from '../models/failure'
   import { formatBytes, formatDuration, formatSpeed } from '../models/format'
+  import { choiceName } from '../models/names'
 
   interface Props {
     download: DownloadView
@@ -26,15 +29,22 @@
   const m = $derived(i18n.m.models)
   const locale = $derived(i18n.locale)
   const running = $derived(download.state === 'downloading')
+  const name = $derived(
+    choiceName(download.repository, { format: download.format, name: download.file }),
+  )
 </script>
 
 <div class="download">
   <div class="title">
-    <span class="name">{download.file}</span>
+    <span class="name" class:folder={download.format === 'safetensors'}>{name}</span>
+    <span class="badge">{m.formats[download.format]}</span>
+    {#if download.fileCount > 1}
+      <span class="repository">{m.fileCount(download.fileCount)}</span>
+    {/if}
     <span class="repository">{download.repository}</span>
   </div>
 
-  <progress max={download.sizeBytes} value={download.downloadedBytes} aria-label={download.file}
+  <progress max={download.sizeBytes} value={download.downloadedBytes} aria-label={name}
   ></progress>
 
   <div class="line">
@@ -62,19 +72,19 @@
 
     <div class="buttons">
       {#if download.state === 'paused'}
-        <button type="button" class="button" aria-label={m.resumeNamed(download.file)} onclick={onResume}>
+        <button type="button" class="button" aria-label={m.resumeNamed(name)} onclick={onResume}>
           {m.resume}
         </button>
       {:else if download.state === 'failed'}
-        <button type="button" class="button" aria-label={m.retryNamed(download.file)} onclick={onResume}>
+        <button type="button" class="button" aria-label={m.retryNamed(name)} onclick={onResume}>
           {m.retry}
         </button>
       {:else}
-        <button type="button" class="button" aria-label={m.pauseNamed(download.file)} onclick={onPause}>
+        <button type="button" class="button" aria-label={m.pauseNamed(name)} onclick={onPause}>
           {m.pause}
         </button>
       {/if}
-      <button type="button" class="button" aria-label={m.cancelNamed(download.file)} onclick={onCancel}>
+      <button type="button" class="button" aria-label={m.cancelNamed(name)} onclick={onCancel}>
         {i18n.m.models.cancel}
       </button>
     </div>
@@ -106,6 +116,13 @@
     font-size: 0.85rem;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  /* A safetensors model is named after its repository, not a file. */
+  .name.folder {
+    font-family: inherit;
+    font-size: 0.9rem;
+    font-weight: 560;
   }
 
   .repository {

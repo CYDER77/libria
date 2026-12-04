@@ -21,7 +21,7 @@ pub fn reconcile_library(
 mod tests {
     use std::path::Path;
 
-    use libria_domain::Timestamp;
+    use libria_domain::{ModelFormat, Timestamp};
 
     use super::*;
     use crate::contract::model_library::LibraryDisk;
@@ -52,10 +52,12 @@ mod tests {
 
         let missing = reconcile_library(&mut library).unwrap();
 
-        let mut deleted = LocalModel::imported("/home/me/deleted.gguf", 64, at(2)).unwrap();
+        let mut deleted =
+            LocalModel::imported("/home/me/deleted.gguf", 64, ModelFormat::Gguf, at(2)).unwrap();
         deleted.set_missing(true);
         assert_eq!(missing, [deleted.clone()]);
-        let kept = LocalModel::imported("/home/me/kept.gguf", 64, at(1)).unwrap();
+        let kept =
+            LocalModel::imported("/home/me/kept.gguf", 64, ModelFormat::Gguf, at(1)).unwrap();
         assert_eq!(library.list(), Ok(vec![kept, deleted]));
     }
 

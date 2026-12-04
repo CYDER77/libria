@@ -9,11 +9,11 @@ use std::time::{Duration, UNIX_EPOCH};
 use futures::StreamExt;
 use hf_hub::repository::download::HFByteStream;
 use libria_application::ports::{DownloadError, DownloadOutcome, DownloadedFile, ModelDownloader};
-use libria_domain::{DownloadProgress, RemoteFile, Sha256, Timestamp};
-use sha2::Digest;
+use libria_domain::{Checksum, DownloadProgress, RemoteFile, Timestamp};
 
 use crate::client::HubClient;
 use crate::failure::Failure;
+use crate::hasher::FileHasher;
 use crate::saved_hash;
 
 /// How often a download waiting for the hub (its answer, or the next piece
@@ -180,8 +180,13 @@ impl ModelDownloader for HubDownloader {
         fs4::available_space(existing).map_err(storage)
     }
 
-    fn partial_size(&self, file: &RemoteFile) -> Result<u64, DownloadError> {
-        size_of(&partial_path(&self.final_path(file)?)).map_err(storage)
+    fn bytes_on_disk(&self, file: &RemoteFile) -> Result<u64, DownloadError> {
+        let final_path = self.final_path(file)?;
+        let total = file.file.size_bytes();
+        if is_left_complete(&final_path, total).map_err(storage)? {
+            return Ok(total);
+        }
+        size_of(&partial_path(&final_path)).map_err(storage)
     }
 
     fn download(
@@ -191,11 +196,12 @@ impl ModelDownloader for HubDownloader {
     ) -> Result<DownloadOutcome, DownloadError> {
         let final_path = self.final_path(file)?;
         let total = file.file.size_bytes();
+        let expected = file.file.checksum();
         if is_left_complete(&final_path, total).map_err(storage)? {
-            return check_left_complete(final_path, total, on_progress);
+            return check_left_complete(final_path, expected, total, on_progress);
         }
         let Some(mut partial) =
-            PartialFile::read_back(partial_path(&final_path), total, on_progress)?
+            PartialFile::read_back(partial_path(&final_path), expected, total, on_progress)?
         else {
             return Ok(DownloadOutcome::Cancelled);
         };
@@ -216,8 +222,8 @@ impl ModelDownloader for HubDownloader {
             return Ok(DownloadOutcome::Cancelled);
         }
         let took_up_a_saved_state = partial.took_up_a_saved_state;
-        let sha256 = partial.finish(&final_path).map_err(storage)?;
-        if took_up_a_saved_state && sha256 != *file.file.sha256() {
+        let checksum = partial.finish(&final_path).map_err(storage)?;
+        if took_up_a_saved_state && checksum != *expected {
             // A saved state that does not match the bytes kept (a file
             // changed behind the app's back) must not cost the download:
             // the whole file decides.
@@ -225,11 +231,11 @@ impl ModelDownloader for HubDownloader {
                 file = file.file.name(),
                 "the checksum saved for the partial download did not match: reading the file back"
             );
-            return check_left_complete(final_path, total, on_progress);
+            return check_left_complete(final_path, expected, total, on_progress);
         }
         Ok(DownloadOutcome::Complete(DownloadedFile {
             path: final_path,
-            sha256,
+            checksum,
         }))
     }
 
@@ -298,15 +304,20 @@ fn written_at(metadata: &Metadata) -> io::Result<Timestamp> {
     Ok(Timestamp::from_unix_millis(millis))
 }
 
-/// A file being downloaded: its bytes on disk so far, and the SHA-256 of
-/// those bytes, computed as they are written. The file is only created
-/// when its first bytes arrive, so a download refused by the hub leaves
-/// nothing behind. The computation is saved beside it now and then, and
-/// when the download stops, for the next one to take up.
+/// A file being downloaded: its bytes on disk so far, and the checksum of
+/// those bytes, of the kind the hub publishes for the file, computed as
+/// they are written. The file is only created when its first bytes
+/// arrive, so a download refused by the hub leaves nothing behind. A
+/// SHA-256 computation is saved beside it now and then, and when the
+/// download stops, for the next one to take up.
 struct PartialFile {
     path: PathBuf,
     file: Option<File>,
-    hasher: sha2::Sha256,
+    hasher: FileHasher,
+    /// The checksum the hub published, whose kind the computation is of.
+    expected: Checksum,
+    /// The file's size, which a Git blob id covers.
+    total: u64,
     written: u64,
     /// How many bytes the state saved on disk covers.
     saved: u64,
@@ -317,18 +328,22 @@ struct PartialFile {
 
 impl PartialFile {
     /// The partial file at `path`, if an earlier download left one, read
-    /// back for the checksum; `None` when `on_progress`, asked meanwhile
-    /// with the bytes kept of the file's `total`, says to stop. More bytes
-    /// than the file has cannot be its start: they are deleted.
+    /// back for a checksum of the kind of `expected`; `None` when
+    /// `on_progress`, asked meanwhile with the bytes kept of the file's
+    /// `total`, says to stop. More bytes than the file has cannot be its
+    /// start: they are deleted.
     fn read_back(
         path: PathBuf,
+        expected: &Checksum,
         total: u64,
         on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
     ) -> Result<Option<Self>, DownloadError> {
         let mut partial = Self {
             path,
             file: None,
-            hasher: sha2::Sha256::new(),
+            hasher: FileHasher::like(expected, total),
+            expected: expected.clone(),
+            total,
             written: 0,
             saved: 0,
             took_up_a_saved_state: false,
@@ -361,24 +376,32 @@ impl PartialFile {
         Ok(Some(partial))
     }
 
-    /// Takes up the computation saved for the first bytes of the file, if
-    /// one was saved for at most the `kept` bytes there: the bytes after
-    /// it are then all that is read back.
+    /// Takes up the SHA-256 computation saved for the first bytes of the
+    /// file, if one was saved for at most the `kept` bytes there: the
+    /// bytes after it are then all that is read back.
     fn take_up_saved_state(&mut self, kept: u64) {
+        if !matches!(self.hasher, FileHasher::Sha256(_)) {
+            return;
+        }
         if let Some(saved) = saved_hash::load(&self.path).filter(|saved| saved.covered <= kept) {
-            self.hasher = saved.hasher;
+            self.hasher = FileHasher::Sha256(saved.hasher);
             self.saved = saved.covered;
             self.took_up_a_saved_state = true;
         }
     }
 
-    /// Saves the computation of the bytes written so far, once they are on
-    /// the disk, so that a state never covers bytes the disk may not have.
+    /// Saves the SHA-256 computation of the bytes written so far, once
+    /// they are on the disk, so that a state never covers bytes the disk
+    /// may not have. A Git blob id is not saved: its file is small, and
+    /// read back.
     fn save_state(&mut self) -> io::Result<()> {
+        let FileHasher::Sha256(hasher) = &self.hasher else {
+            return Ok(());
+        };
         if let Some(file) = &self.file {
             file.sync_data()?;
         }
-        saved_hash::save(&self.path, self.written, &self.hasher)?;
+        saved_hash::save(&self.path, self.written, hasher)?;
         self.saved = self.written;
         Ok(())
     }
@@ -422,7 +445,7 @@ impl PartialFile {
         self.file = None;
         remove_if_present(&self.path)?;
         saved_hash::remove(&self.path)?;
-        self.hasher = sha2::Sha256::new();
+        self.hasher = FileHasher::like(&self.expected, self.total);
         self.written = 0;
         self.saved = 0;
         self.took_up_a_saved_state = false;
@@ -430,8 +453,8 @@ impl PartialFile {
     }
 
     /// Makes sure every byte is on the disk, gives the file its own name,
-    /// `final_path`, and gives the SHA-256 of its content.
-    fn finish(self, final_path: &Path) -> io::Result<Sha256> {
+    /// `final_path`, and gives the checksum of its content.
+    fn finish(self, final_path: &Path) -> io::Result<Checksum> {
         if let Some(file) = self.file {
             file.sync_data()?;
         }
@@ -440,7 +463,7 @@ impl PartialFile {
         if let Err(error) = saved_hash::remove(&self.path) {
             tracing::warn!(path = %self.path.display(), "could not delete the checksum saved for a download: {error}");
         }
-        sha256_of(self.hasher)
+        self.hasher.finish()
     }
 }
 
@@ -451,23 +474,24 @@ fn is_left_complete(final_path: &Path, total: u64) -> io::Result<bool> {
     Ok(size_of(final_path)? == total && final_path.is_file())
 }
 
-/// Reads back the complete file at `final_path` for its SHA-256, which
-/// costs no download; the caller compares it with the catalogue's.
-/// Reports all its `total` bytes once read, and asks `on_progress` again
-/// meanwhile, stopping when it says so.
+/// Reads back the complete file at `final_path` for a checksum of the
+/// kind of `expected`, which costs no download; the caller compares the
+/// two. Reports all its `total` bytes once read, and asks `on_progress`
+/// again meanwhile, stopping when it says so.
 fn check_left_complete(
     final_path: PathBuf,
+    expected: &Checksum,
     total: u64,
     on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
 ) -> Result<DownloadOutcome, DownloadError> {
-    let mut hasher = sha2::Sha256::new();
+    let mut hasher = FileHasher::like(expected, total);
     let read = hash_file(&final_path, &mut hasher, 0, (total, total), on_progress)?;
     if read.is_none() || report(on_progress, total, total)?.is_break() {
         return Ok(DownloadOutcome::Cancelled);
     }
     Ok(DownloadOutcome::Complete(DownloadedFile {
         path: final_path,
-        sha256: sha256_of(hasher).map_err(storage)?,
+        checksum: hasher.finish().map_err(storage)?,
     }))
 }
 
@@ -478,7 +502,7 @@ fn check_left_complete(
 /// `None` once it says to stop.
 fn hash_file(
     path: &Path,
-    hasher: &mut sha2::Sha256,
+    hasher: &mut FileHasher,
     from: u64,
     shown: (u64, u64),
     on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
@@ -499,16 +523,6 @@ fn hash_file(
             return Ok(None);
         }
     }
-}
-
-/// The checksum `hasher` has computed.
-fn sha256_of(hasher: sha2::Sha256) -> io::Result<Sha256> {
-    let hex: String = hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    Sha256::from_hex(&hex).map_err(io::Error::other)
 }
 
 /// Where `final_path` is kept while incomplete: beside it, with `.part`

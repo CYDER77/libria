@@ -1,18 +1,20 @@
-use libria_domain::RemoteModel;
+use libria_domain::{ModelFormat, RemoteModel};
 
 use crate::ApplicationError;
 use crate::ports::{ModelCatalog, Page, PageRequest};
 
-/// Use case: the user looks for models to download, by name. Gives one
-/// page of the repositories whose name contains `text` (all of them when
-/// it is blank); the page's cursor asks for the next one. Spaces around
-/// `text` are ignored.
+/// Use case: the user looks for models to download, by name, in one
+/// format or in any. Gives one page of the repositories whose name
+/// contains `text` (all of them when it is blank) and that offer a model
+/// in `format` (any format LibrIA loads when it is `None`); the page's
+/// cursor asks for the next one. Spaces around `text` are ignored.
 pub fn search_models(
     catalog: &dyn ModelCatalog,
     text: &str,
+    format: Option<ModelFormat>,
     page: &PageRequest,
 ) -> Result<Page<RemoteModel>, ApplicationError> {
-    Ok(catalog.search(text.trim(), page)?)
+    Ok(catalog.search(text.trim(), format, page)?)
 }
 
 #[cfg(test)]
@@ -31,6 +33,9 @@ mod tests {
             licence: Some("apache-2.0".to_owned()),
             downloads: 1_000,
             gated: false,
+            formats: vec![ModelFormat::Gguf],
+            safetensors_architecture: None,
+            gguf_architecture: None,
         }
     }
 
@@ -65,7 +70,7 @@ mod tests {
         let mut pages = Vec::new();
         let mut request = first_page(size);
         loop {
-            let page = search_models(catalog, text, &request).unwrap();
+            let page = search_models(catalog, text, None, &request).unwrap();
             let next = page.next.clone();
             pages.push(page);
             match next {
@@ -77,7 +82,7 @@ mod tests {
 
     #[test]
     fn the_first_page_holds_at_most_the_page_size_and_a_cursor_to_the_next() {
-        let page = search_models(&catalog(), "qwen", &first_page(2)).unwrap();
+        let page = search_models(&catalog(), "qwen", None, &first_page(2)).unwrap();
 
         assert_eq!(
             ids(&page),
@@ -119,7 +124,7 @@ mod tests {
 
     #[test]
     fn a_page_larger_than_the_matches_holds_them_all_without_a_cursor() {
-        let page = search_models(&catalog(), "llama", &first_page(10)).unwrap();
+        let page = search_models(&catalog(), "llama", None, &first_page(10)).unwrap();
 
         assert_eq!(ids(&page), ["bartowski/Llama-3.2-3B-Instruct-GGUF"]);
         assert_eq!(page.next, None);
@@ -127,7 +132,7 @@ mod tests {
 
     #[test]
     fn the_search_ignores_case_and_outer_spaces() {
-        let page = search_models(&catalog(), "  LLAMA \n", &first_page(10)).unwrap();
+        let page = search_models(&catalog(), "  LLAMA \n", None, &first_page(10)).unwrap();
 
         assert_eq!(ids(&page), ["bartowski/Llama-3.2-3B-Instruct-GGUF"]);
     }
@@ -144,10 +149,30 @@ mod tests {
 
     #[test]
     fn a_search_that_matches_nothing_gives_an_empty_last_page() {
-        let page = search_models(&catalog(), "mistral", &first_page(10)).unwrap();
+        let page = search_models(&catalog(), "mistral", None, &first_page(10)).unwrap();
 
         assert_eq!(page.items, vec![]);
         assert_eq!(page.next, None);
+    }
+
+    #[test]
+    fn a_search_in_one_format_lists_only_the_repositories_offering_it() {
+        let mut safetensors = model("Qwen/Qwen2.5-0.5B-Instruct");
+        safetensors.formats = vec![ModelFormat::Safetensors];
+        let catalog = FakeModelCatalog::with_models(vec![
+            model("Qwen/Qwen2.5-0.5B-Instruct-GGUF"),
+            safetensors,
+        ]);
+
+        let page = search_models(
+            &catalog,
+            "qwen",
+            Some(ModelFormat::Safetensors),
+            &first_page(10),
+        )
+        .unwrap();
+
+        assert_eq!(ids(&page), ["Qwen/Qwen2.5-0.5B-Instruct"]);
     }
 
     #[test]
@@ -158,7 +183,7 @@ mod tests {
         };
 
         assert!(matches!(
-            search_models(&catalog(), "qwen", &request),
+            search_models(&catalog(), "qwen", None, &request),
             Err(ApplicationError::Catalog(CatalogError::Unavailable(_)))
         ));
     }
@@ -169,7 +194,7 @@ mod tests {
         let catalog = FakeModelCatalog::failing(failure.clone());
 
         assert_eq!(
-            search_models(&catalog, "qwen", &first_page(2)),
+            search_models(&catalog, "qwen", None, &first_page(2)),
             Err(ApplicationError::Catalog(failure))
         );
     }

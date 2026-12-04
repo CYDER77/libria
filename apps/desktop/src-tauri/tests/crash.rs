@@ -48,6 +48,8 @@ impl InferenceEngine for EndlessEngine {
         Ok(())
     }
 
+    fn unload_model(&mut self) {}
+
     fn loaded_model(&self) -> Option<&ModelDescriptor> {
         None
     }

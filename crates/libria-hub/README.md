@@ -21,12 +21,24 @@ repository's page, where the user reads its licence.
   called. `HubCatalog::new(client)` and
   `HubDownloader::new(client, models_dir)` share it.
 - **Search** lists the repositories the hub tags `gguf` (every repository
-  holding a GGUF file), most downloaded first, with their licence (read
-  from the `license:` tag), download count and gated status.
-- **Listing a repository's files** gives its GGUF files, folders
-  included, with their size and the SHA-256 the hub publishes. A GGUF
-  file stored in Git rather than Git LFS has no published SHA-256 and is
-  left out.
+  holding a GGUF file) and files under a task that writes text
+  (`text-generation`, `image-text-to-text`) or under none, as many good
+  chat models are; those it tags `safetensors` and files under text
+  generation (`pipeline_tag=text-generation`, asked of the hub); or
+  both, most downloaded first. Speech, image, video and embedding models
+  are left out: the hub filters by one task at a time, so the GGUF
+  repositories of other tasks are left out here, and the search reads on
+  through the hub's pages until its page is full. Each result comes with
+  its formats, licence (read from the `license:` tag), download count,
+  gated status and the architecture of each format: the one the hub read
+  in its GGUF files (`gguf.architecture`), and the `model_type` of its
+  `config.json` for its safetensors model.
+- **Listing a repository's files** gives every file, folders included,
+  with its size and its checksum: the SHA-256 the hub publishes for a
+  file stored with Git LFS (model weights), the Git blob id for a small
+  file stored in Git itself (`config.json`, the tokenizer). The
+  application picks the models from them. A file whose checksum the hub
+  does not give right is left out.
 - **Downloading** writes `<models_dir>/<owner>/<name>/<path in the
   repository>`, never into the Hugging Face cache other tools share. The
   caller chooses `models_dir`. While incomplete, the file is
@@ -35,14 +47,17 @@ repository's page, where the user reads its licence.
   While nothing arrives (the hub is slow or silent), the progress is
   asked again every quarter second, so a pause or a cancel never waits
   for the network. The next download asks the hub only for the missing
-  bytes (an HTTP `Range` request) and computes the SHA-256 of the whole
-  file, kept bytes included. A complete file already there, of the catalogue's
-  size, is read back for its SHA-256 without asking the hub: the app may
-  have closed after a download, before its model entered the library. A
+  bytes (an HTTP `Range` request) and computes the checksum of the whole
+  file, kept bytes included: its SHA-256, or its Git blob id (the SHA-1
+  of `blob <size>\0` then its bytes) for a file kept in Git. A complete
+  file already there, of the catalogue's size, is read back for its
+  checksum without asking the hub: the app may have closed after a
+  download, before its model entered the library. `bytes_on_disk` counts
+  such a file whole, a partial one by its size. A
   repository or file name that would lead out of the models folder
   (`..`, an absolute path) is refused before anything is asked, written
   or deleted.
-- **The checksum of the kept bytes is saved** beside the partial file,
+- **The SHA-256 of the kept bytes is saved** beside the partial file,
   in `<file>.part.state`, when a download stops or fails and every
   128 MiB, so that a resume does not read back gigabytes it already
   hashed: it reads only the bytes after the saved state (at most
@@ -53,6 +68,8 @@ repository's page, where the user reads its licence.
   bytes than the file has. Should the final SHA-256 still differ from
   the catalogue's after taking up a saved state, the whole file is read
   back before anything is decided: a bad state never costs a download.
+  The Git blob id of a file kept in Git is not saved: such files weigh a
+  few megabytes, and are read back.
   Reading bytes back asks the progress again after each mebibyte, so it
   can be stopped too. The state is deleted with its file (once
   complete, cancelled or abandoned).
@@ -97,12 +114,36 @@ repository's page, where the user reads its licence.
   So `list_files` asks `GET /api/models/{id}/tree/main?recursive=true`
   itself, with the same HTTP client. Not retried, unlike hf-hub's
   requests. To revisit when hf-hub is fixed.
-- **Search cursors are positions.** The hub pages its search with its
-  own cursors, but hf-hub follows them itself and exposes none. A cursor
-  here is the number of results already given: each page asks the hub
-  for that many results plus the page, and skips the first ones. A
-  workaround: later pages cost more, and a repository can be given twice,
-  or skipped, if the hub's order changes between two pages.
+- **The search bypasses hf-hub too.** hf-hub 1.0.0's model listing
+  cannot ask for the architecture of a repository's GGUF files: the hub
+  gives it only through its `expand` parameter, which hf-hub does not
+  send. So `search` asks `GET /api/models` itself, with the same HTTP
+  client, the fields it reads named one by one (`expand=downloads`,
+  `tags`, `gated`, `pipeline_tag`, `config`, `gguf`), and follows the
+  hub's pages through their `Link` header, as the file listing does. Not
+  retried, unlike hf-hub's requests; the wait the hub asks for when it
+  refuses too many requests (`Retry-After`) now reaches the app. To
+  revisit when hf-hub can ask for these fields.
+- **Search cursors are positions.** A page of this catalogue does not
+  end where one of the hub's does: some results are left out, and a
+  search in any format merges two lists. So a cursor here is a position
+  in the hub's results, those left out counted: each page asks the hub
+  again from its first result, for that many results plus the page, and
+  reads on through the hub's pages until its page is full. A workaround:
+  later pages cost more, and a repository can be given twice, or
+  skipped, if the hub's order changes between two pages.
+- **A search in both formats is two searches, merged.** The hub's search
+  takes one tag, and cannot ask for one tag or another. So a search in
+  any format asks for the GGUF repositories and the safetensors ones,
+  and merges them, most downloaded first; a repository offering both is
+  given once. Its cursor holds a position in each list ("12,8"). A
+  workaround with the same costs as the positions above, twice; to
+  replace if the hub ever searches several tags at once.
+- **SHA-1 for the small files.** The hub publishes no SHA-256 for a file
+  stored in Git rather than Git LFS, only its Git blob id, a SHA-1. SHA-1
+  is broken against a forger, but here it only checks that the bytes
+  received over HTTPS are those the hub listed, as Git does: the same
+  trust as the SHA-256 of the weights, given by the same hub.
 - **Timeouts.** reqwest sets none by default, so the crate gives hf-hub
   its own client with a connection timeout and a read timeout (silence
   between two reads), not a total timeout: a model download can rightly
@@ -110,9 +151,11 @@ repository's page, where the user reads its licence.
   files today, go through `hf-xet` instead, whose own HTTP client
   `HubOptions` does not reach: hf-hub 1.0.0 passes it no settings, so it
   keeps its defaults (60 seconds to connect, 300 seconds of silence).
-- **The file listing follows the next page only on the hub's site.** The
-  hub gives the next page of a listing in a `Link` header; one leading
-  elsewhere (another host, port or scheme) is refused as `Unavailable`.
+- **The search and the file listing follow the next page only on the
+  hub's site.** The hub gives the next page of a listing in a `Link`
+  header; one leading elsewhere (another host, port or scheme) is
+  refused as `Unavailable`. An empty page ends a search, whatever its
+  `Link` says.
 - **Tokens and telemetry: none, through the environment.** hf-hub reads
   a token by itself from `HF_TOKEN` or `~/.cache/huggingface/token`
   (left by Hugging Face's command-line tool) and sends it with every
@@ -136,10 +179,12 @@ repository's page, where the user reads its licence.
 
 - `tests/support/mod.rs` is a fake hub: a small HTTP server on
   127.0.0.1, written on `std::net`, that answers like the real hub
-  (search, file listing, `HEAD` and `GET` with ranges, 401 for a missing
-  or private repository, 401 `GatedRepo` for a gated file) and can be
-  told to answer 429, stay silent, drop a connection mid-file or ignore
-  ranges. It records every request.
+  (search with only the fields `expand` names, in pages linked by a
+  `Link` header, file listing, `HEAD` and `GET` with ranges, 401 for a
+  missing or private repository, 401 `GatedRepo` for a gated file) and
+  can be told to answer 429, stay silent, drop a connection mid-file,
+  ignore ranges, file a repository under a task or give small pages. It
+  records every request.
 - `tests/contract.rs` runs the `ModelCatalog` and `ModelDownloader`
   contract suites of `libria-application` against it, the same ones the
   in-memory fakes run, so the two cannot drift apart.
@@ -157,6 +202,9 @@ repository's page, where the user reads its licence.
   that neither a search nor a download sends an `Authorization` header.
 
 `just test-hub` runs `tests/real_hub.rs` against huggingface.co (network
-needed): search, file listing, a download cancelled, resumed and checked,
-and a missing file, all on `ggml-org/tiny-llamas`, whose
-`stories260K.gguf` weighs about 1 MB.
+needed): search with the GGUF architecture, file listing, a download
+cancelled, resumed and checked, and a missing file, all on
+`ggml-org/tiny-llamas`, whose `stories260K.gguf` weighs about 1 MB; a
+safetensors search and a small file kept in Git, on
+`Qwen/Qwen2.5-0.5B-Instruct`; and a GGUF search that leaves out a
+repository filed under `text-to-speech`.

@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use libria_application::contract::model_catalog::CatalogContent;
 use libria_application::contract::model_downloader::ServedFile;
+use libria_domain::{Checksum, ModelFile, ModelFormat};
 use libria_hub::HubOptions;
 use serde_json::{Value, json};
 
@@ -70,6 +71,16 @@ impl Request {
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
     }
+
+    /// Every value of the query parameter `name`, which may be given more
+    /// than once, in their order.
+    pub fn parameters(&self, name: &str) -> Vec<&str> {
+        self.query
+            .iter()
+            .filter(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
 }
 
 /// A repository the hub knows.
@@ -82,7 +93,34 @@ struct Repository {
     /// Whether the hub tags it "gguf", as it does every repository with a
     /// GGUF file.
     gguf: bool,
+    /// Whether the hub tags it "safetensors", as it does every repository
+    /// with a safetensors file.
+    safetensors: bool,
+    /// The task the hub files it under, such as "text-generation".
+    pipeline_tag: Option<String>,
+    /// The `model_type` of its config.json, when it has one.
+    model_type: Option<String>,
+    /// The architecture its GGUF files name, when the hub read one.
+    gguf_architecture: Option<String>,
     files: Vec<HostedFile>,
+}
+
+impl Repository {
+    /// A public repository `id`, tagged "gguf" only, with no file yet.
+    fn gguf(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            licence: None,
+            downloads: 0,
+            gated: false,
+            gguf: true,
+            safetensors: false,
+            pipeline_tag: None,
+            model_type: None,
+            gguf_architecture: None,
+            files: Vec::new(),
+        }
+    }
 }
 
 /// A file of a repository.
@@ -92,6 +130,10 @@ struct HostedFile {
     size: u64,
     /// The SHA-256 the hub publishes, for files stored with Git LFS.
     lfs_sha256: Option<String>,
+    /// The Git blob id the hub publishes for a file stored in Git itself;
+    /// for a file stored with Git LFS, the hub's id is that of its pointer,
+    /// which nothing reads.
+    git_oid: String,
     /// The bytes served, for files a test downloads.
     content: Option<Vec<u8>>,
     /// Where the next download of the file loses its connection, once.
@@ -110,7 +152,12 @@ enum Mood {
 
 #[derive(Debug)]
 struct State {
+    /// The hub's address, which the links to its next pages start with.
+    endpoint: String,
     repositories: Vec<Repository>,
+    /// The most repositories one page of a search gives, whatever the
+    /// limit asked for.
+    models_per_page: usize,
     mood: Mood,
     ignores_ranges: bool,
     /// The byte of every file after which the hub stops sending.
@@ -132,7 +179,9 @@ impl FakeHub {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let state = Arc::new(Mutex::new(State {
+            endpoint: format!("http://{address}"),
             repositories: Vec::new(),
+            models_per_page: 1000,
             mood: Mood::Normal,
             ignores_ranges: false,
             stalls_at: None,
@@ -165,38 +214,54 @@ impl FakeHub {
         format!("http://{}", self.address)
     }
 
-    /// The same hub, holding the repositories and files of `content`. As
-    /// on the real hub, each repository also has files that are not GGUF,
-    /// and another repository with no GGUF file at all is there too: the
+    /// The same hub, holding the repositories and files of `content`,
+    /// tagged with the formats each one offers. As on the real hub, other
+    /// repositories are there too, more downloaded: one with neither
+    /// format, one of safetensors files for a task other than text
+    /// generation, and one of GGUF files that speak rather than write. The
     /// catalogue must leave them out.
     pub fn with_catalog(self, content: &CatalogContent) -> Self {
         {
             let mut state = self.state();
             for repository in &content.repositories {
-                let mut files = noise_files();
-                files.extend(repository.files.iter().map(|file| HostedFile {
-                    path: file.name().to_owned(),
-                    size: file.size_bytes(),
-                    lfs_sha256: Some(file.sha256().as_hex().to_owned()),
-                    content: None,
-                    drops_at: None,
-                }));
+                let model = &repository.model;
+                let safetensors = model.formats.contains(&ModelFormat::Safetensors);
                 state.repositories.push(Repository {
-                    id: repository.model.repository.as_str().to_owned(),
-                    licence: repository.model.licence.clone(),
-                    downloads: repository.model.downloads,
-                    gated: repository.model.gated,
-                    gguf: true,
-                    files,
+                    id: model.repository.as_str().to_owned(),
+                    licence: model.licence.clone(),
+                    downloads: model.downloads,
+                    gated: model.gated,
+                    gguf: model.formats.contains(&ModelFormat::Gguf),
+                    safetensors,
+                    pipeline_tag: safetensors.then(|| "text-generation".to_owned()),
+                    model_type: model.safetensors_architecture.clone(),
+                    gguf_architecture: model.gguf_architecture.clone(),
+                    files: repository.files.iter().map(hosted).collect(),
                 });
             }
             state.repositories.push(Repository {
-                id: "noise/Not-A-GGUF-Model".to_owned(),
                 licence: Some("mit".to_owned()),
                 downloads: 9_999_999,
-                gated: false,
                 gguf: false,
+                pipeline_tag: Some("text-generation".to_owned()),
                 files: noise_files(),
+                ..Repository::gguf("noise/Not-A-Model")
+            });
+            state.repositories.push(Repository {
+                downloads: 8_888_888,
+                gguf: false,
+                safetensors: true,
+                pipeline_tag: Some("image-classification".to_owned()),
+                model_type: Some("vit".to_owned()),
+                files: noise_files(),
+                ..Repository::gguf("noise/Image-Classifier")
+            });
+            state.repositories.push(Repository {
+                downloads: 7_777_777,
+                pipeline_tag: Some("text-to-speech".to_owned()),
+                gguf_architecture: Some("qwen3tts".to_owned()),
+                files: noise_files(),
+                ..Repository::gguf("noise/Text-To-Speech-GGUF")
             });
         }
         self
@@ -209,11 +274,10 @@ impl FakeHub {
             for served in files {
                 let id = served.file.repository.as_str();
                 let hosted = HostedFile {
-                    path: served.file.file.name().to_owned(),
                     size: served.content.len() as u64,
-                    lfs_sha256: Some(served.file.file.sha256().as_hex().to_owned()),
                     content: Some(served.content.clone()),
                     drops_at: served.connection_drops_at,
+                    ..hosted(&served.file.file)
                 };
                 repository_mut(&mut state, id).files.push(hosted);
             }
@@ -223,7 +287,8 @@ impl FakeHub {
 
     /// The same hub, where `repository` also has a file at `path` of
     /// `size` bytes, published with `lfs_sha256` when it is stored with Git
-    /// LFS. The repository is created, tagged "gguf", when missing.
+    /// LFS, and with a Git blob id of 40 "2" otherwise. The repository is
+    /// created, tagged "gguf", when missing.
     pub fn with_file(
         self,
         repository: &str,
@@ -234,11 +299,21 @@ impl FakeHub {
         repository_mut(&mut self.state(), repository)
             .files
             .push(HostedFile {
-                path: path.to_owned(),
-                size,
                 lfs_sha256: lfs_sha256.map(str::to_owned),
-                content: None,
-                drops_at: None,
+                ..plain(path, size)
+            });
+        self
+    }
+
+    /// The same hub, where `repository` also has a file at `path` of
+    /// `size` bytes, stored in Git, whose blob id the hub gives as
+    /// `git_oid`. The repository is created, tagged "gguf", when missing.
+    pub fn with_git_file(self, repository: &str, path: &str, size: u64, git_oid: &str) -> Self {
+        repository_mut(&mut self.state(), repository)
+            .files
+            .push(HostedFile {
+                git_oid: git_oid.to_owned(),
+                ..plain(path, size)
             });
         self
     }
@@ -247,6 +322,20 @@ impl FakeHub {
     /// refused without the publisher's approval.
     pub fn gating(self, repository: &str) -> Self {
         repository_mut(&mut self.state(), repository).gated = true;
+        self
+    }
+
+    /// The same hub, where the hub files `repository` under `task` (its
+    /// `pipeline_tag`, such as "text-to-speech").
+    pub fn filing(self, repository: &str, task: &str) -> Self {
+        repository_mut(&mut self.state(), repository).pipeline_tag = Some(task.to_owned());
+        self
+    }
+
+    /// The same hub, giving at most `count` repositories per page of a
+    /// search, then a link to the next page.
+    pub fn paging_models_by(self, count: usize) -> Self {
+        self.state().models_per_page = count;
         self
     }
 
@@ -297,15 +386,31 @@ impl Drop for FakeHub {
     }
 }
 
-/// The files most repositories have besides their models.
-fn noise_files() -> Vec<HostedFile> {
-    let plain = |path: &str, size| HostedFile {
+/// A file stored in Git, with nothing to serve.
+fn plain(path: &str, size: u64) -> HostedFile {
+    HostedFile {
         path: path.to_owned(),
         size,
         lfs_sha256: None,
+        git_oid: "2".repeat(40),
         content: None,
         drops_at: None,
-    };
+    }
+}
+
+/// The file of a catalogue, hosted with the checksum it has: in Git LFS
+/// for a SHA-256, in Git itself for a Git blob id.
+fn hosted(file: &ModelFile) -> HostedFile {
+    let mut hosted = plain(file.name(), file.size_bytes());
+    match file.checksum() {
+        Checksum::Sha256(sha256) => hosted.lfs_sha256 = Some(sha256.as_hex().to_owned()),
+        Checksum::GitBlobSha1(blob) => blob.as_hex().clone_into(&mut hosted.git_oid),
+    }
+    hosted
+}
+
+/// The files most repositories have besides their models.
+fn noise_files() -> Vec<HostedFile> {
     vec![
         plain(".gitattributes", 1_519),
         plain("README.md", 4_856),
@@ -321,14 +426,7 @@ fn repository_mut<'a>(state: &'a mut State, id: &str) -> &'a mut Repository {
     let position = match state.repositories.iter().position(|r| r.id == id) {
         Some(position) => position,
         None => {
-            state.repositories.push(Repository {
-                id: id.to_owned(),
-                licence: None,
-                downloads: 0,
-                gated: false,
-                gguf: true,
-                files: Vec::new(),
-            });
+            state.repositories.push(Repository::gguf(id));
             state.repositories.len() - 1
         }
     };
@@ -391,60 +489,112 @@ fn route(stream: &mut TcpStream, request: &Request, state: &Mutex<State>) {
 }
 
 /// `GET /api/models`: the repositories whose id contains `search`, only
-/// those tagged with `filter` when given, at most `limit`. Whether they are
-/// gated comes only with `full=true`, as on the real hub.
+/// those tagged with `filter` and filed under `pipeline_tag` when given,
+/// in the order they were given: the tests give them in the order the real
+/// hub sorts them. As on the real hub, a page holds `limit` of them at
+/// most, and a `Link` header leads to the next one, whose `cursor` is the
+/// hub's own: here, how many results come before it. And each result has
+/// its id and the fields `expand` asks for, no other.
 fn list_models(stream: &mut TcpStream, request: &Request, state: &Mutex<State>) {
     let search = request.parameter("search").unwrap_or("").to_lowercase();
-    let only_gguf = request.parameter("filter") == Some("gguf");
-    let full = request.parameter("full") == Some("true");
+    let filter = request.parameter("filter");
+    let pipeline_tag = request.parameter("pipeline_tag");
+    let expand = request.parameters("expand");
+    let skipped: usize = request
+        .parameter("cursor")
+        .map_or(0, |cursor| cursor.parse().unwrap());
+    let state = state.lock().unwrap();
     let limit: usize = request
         .parameter("limit")
-        .map_or(1000, |limit| limit.parse().unwrap());
-    let state = state.lock().unwrap();
-    let items: Vec<Value> = state
+        .map_or(1000, |limit| limit.parse().unwrap())
+        .min(state.models_per_page);
+    let found: Vec<&Repository> = state
         .repositories
         .iter()
-        .filter(|repository| !only_gguf || repository.gguf)
+        .filter(|repository| filter.is_none_or(|tag| tags_of(repository).iter().any(|t| t == tag)))
+        .filter(|repository| {
+            pipeline_tag.is_none_or(|wanted| repository.pipeline_tag.as_deref() == Some(wanted))
+        })
         .filter(|repository| repository.id.to_lowercase().contains(&search))
-        .take(limit)
-        .map(|repository| model_json(repository, full))
         .collect();
+    let items: Vec<Value> = found
+        .iter()
+        .skip(skipped)
+        .take(limit)
+        .map(|repository| model_json(repository, &expand))
+        .collect();
+    let next = skipped + items.len();
+    let link = (next < found.len()).then(|| next_page_link(&state.endpoint, request, next));
     drop(state);
-    respond_json(stream, 200, &json!(items));
+    let headers: Vec<(&str, String)> = link.into_iter().map(|link| ("Link", link)).collect();
+    respond(stream, 200, &headers, json!(items).to_string().as_bytes());
 }
 
-fn model_json(repository: &Repository, full: bool) -> Value {
+/// The `Link` header to the page of `request` that starts after `next`
+/// results.
+fn next_page_link(endpoint: &str, request: &Request, next: usize) -> String {
+    let mut query: Vec<String> = request
+        .query
+        .iter()
+        .filter(|(key, _)| key != "cursor")
+        .map(|(key, value)| format!("{}={}", encode(key), encode(value)))
+        .collect();
+    query.push(format!("cursor={next}"));
+    format!(
+        "<{endpoint}{}?{}>; rel=\"next\"",
+        request.path,
+        query.join("&")
+    )
+}
+
+/// The tags the hub gives `repository`.
+fn tags_of(repository: &Repository) -> Vec<String> {
     let mut tags = Vec::new();
     if repository.gguf {
         tags.push("gguf".to_owned());
+    }
+    if repository.safetensors {
+        tags.push("safetensors".to_owned());
+    }
+    if let Some(pipeline_tag) = &repository.pipeline_tag {
+        tags.push(pipeline_tag.clone());
     }
     if let Some(licence) = &repository.licence {
         tags.push(format!("license:{licence}"));
     }
     tags.push("region:us".to_owned());
+    tags
+}
+
+/// A search result for `repository`: its id, and the fields `expand` names.
+fn model_json(repository: &Repository, expand: &[&str]) -> Value {
     let mut model = json!({
         "_id": "0".repeat(24),
         "id": repository.id,
-        "modelId": repository.id,
-        "likes": 3,
-        "private": false,
-        "downloads": repository.downloads,
-        "tags": tags,
-        "createdAt": "2024-09-19T01:56:27.000Z",
     });
-    if full {
-        let gated = if repository.gated {
-            json!("manual")
-        } else {
-            json!(false)
+    for field in expand {
+        let value = match *field {
+            "downloads" => json!(repository.downloads),
+            "tags" => json!(tags_of(repository)),
+            "gated" if repository.gated => json!("manual"),
+            "gated" => json!(false),
+            "pipeline_tag" => match &repository.pipeline_tag {
+                Some(pipeline_tag) => json!(pipeline_tag),
+                None => continue,
+            },
+            "config" => match &repository.model_type {
+                Some(model_type) => {
+                    json!({ "model_type": model_type, "architectures": ["SomeModel"] })
+                }
+                None => json!({}),
+            },
+            "gguf" if repository.gguf => match &repository.gguf_architecture {
+                Some(architecture) => json!({ "total": 494_032_768, "architecture": architecture }),
+                None => json!({ "total": 494_032_768 }),
+            },
+            _ => continue,
         };
-        let siblings: Vec<Value> = repository
-            .files
-            .iter()
-            .map(|file| json!({ "rfilename": file.path }))
-            .collect();
-        model["gated"] = gated;
-        model["siblings"] = json!(siblings);
+        model[*field] = value;
     }
     model
 }
@@ -479,7 +629,7 @@ fn list_tree(stream: &mut TcpStream, request: &Request, id: &str, state: &Mutex<
         }
         let mut entry = json!({
             "type": "file",
-            "oid": "2".repeat(40),
+            "oid": file.git_oid,
             "size": file.size,
             "path": file.path,
         });
@@ -521,7 +671,12 @@ fn resolve(
         drop(state);
         return not_found(stream, "Entry not found");
     };
-    let sha256 = file.lfs_sha256.clone().unwrap_or_default();
+    // The hub tags a file with its checksum: the SHA-256 of one in Git LFS,
+    // the blob id of one in Git.
+    let etag = file
+        .lfs_sha256
+        .clone()
+        .unwrap_or_else(|| file.git_oid.clone());
     let drops_at = if head { None } else { file.drops_at.take() };
     drop(state);
 
@@ -536,7 +691,7 @@ fn resolve(
         None => (200, 0, total),
     };
     let mut headers = vec![
-        ("ETag", format!("\"{sha256}\"")),
+        ("ETag", format!("\"{etag}\"")),
         ("X-Repo-Commit", "3".repeat(40)),
         ("Accept-Ranges", "bytes".to_owned()),
         ("Content-Type", "application/octet-stream".to_owned()),
@@ -704,6 +859,19 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
         range: header("range"),
         authorization: header("authorization"),
     })
+}
+
+/// `text` with every byte but letters, digits and `-._~` as a `%XX`
+/// escape, as a query parameter is written.
+fn encode(text: &str) -> String {
+    text.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(byte).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
 }
 
 /// Decodes the `%XX` escapes of `text`, and `+` as a space in a query.

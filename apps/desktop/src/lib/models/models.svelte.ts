@@ -149,9 +149,22 @@ export class ModelsSession {
 
   /** Asks the user for a GGUF file and adds it to the library where it is, without loading it. */
   async importFile(): Promise<void> {
+    await this.#import(() => this.#backend.chooseModelFile())
+  }
+
+  /**
+   * Asks the user for a safetensors model's folder and adds it to the
+   * library where it is, without loading it.
+   */
+  async importFolder(): Promise<void> {
+    await this.#import(() => this.#backend.chooseModelFolder())
+  }
+
+  /** Imports the path `choose` resolves with, unless the user cancelled. */
+  async #import(choose: () => Promise<string | null>): Promise<void> {
     this.#error = null
     try {
-      const path = await this.#backend.chooseModelFile()
+      const path = await choose()
       if (path !== null) {
         await this.#backend.importModel(path)
       }
@@ -161,7 +174,7 @@ export class ModelsSession {
     await this.#refresh()
   }
 
-  /** Takes `model` out of the library; a downloaded one's file is deleted. */
+  /** Takes `model` out of the library; a downloaded one's files are deleted. */
   async remove(model: LocalModelView): Promise<void> {
     this.#error = null
     try {
@@ -175,14 +188,16 @@ export class ModelsSession {
     await this.#refresh()
   }
 
-  /** Downloads `file` of `model`, whose licence the user has accepted. */
+  /**
+   * Downloads the model `file` of `model`, every file it is made of,
+   * whose licence the user has accepted.
+   */
   async download(model: RemoteModelView, file: FileChoice): Promise<void> {
     await this.#act(() =>
       this.#backend.startDownload({
         repository: model.repository,
-        name: file.name,
-        sizeBytes: file.sizeBytes,
-        sha256: file.sha256,
+        format: file.format,
+        files: file.files,
         licence: model.licence,
       }),
     )

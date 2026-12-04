@@ -18,7 +18,9 @@
 use std::ops::ControlFlow;
 use std::path::Path;
 
-use libria_domain::{DownloadProgress, ModelFile, RemoteFile, RepositoryId, Sha256, Timestamp};
+use libria_domain::{
+    Checksum, DownloadProgress, GitBlobSha1, ModelFile, RemoteFile, RepositoryId, Sha256, Timestamp,
+};
 
 use crate::ports::{DownloadError, DownloadOutcome, DownloadedFile, ModelDownloader};
 
@@ -26,7 +28,7 @@ use crate::ports::{DownloadError, DownloadOutcome, DownloadedFile, ModelDownload
 /// content.
 ///
 /// The fields are public because it is plain data: the rules build them
-/// so that the file's size and SHA-256 are those of its content.
+/// so that the file's size and checksum are those of its content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServedFile {
     /// The file, as the catalogue describes it.
@@ -57,10 +59,11 @@ pub struct ServedFile {
 macro_rules! model_downloader_contract {
     ($new_downloader:expr) => {
         $crate::model_downloader_contract!(@rules $new_downloader;
-            a_file_never_downloaded_has_no_partial_bytes,
+            a_file_never_downloaded_has_no_bytes_on_disk,
             a_complete_download_gives_the_path_and_the_sha256_of_the_file,
+            a_file_kept_in_git_gives_its_git_blob_id,
             the_progress_is_reported_as_the_bytes_arrive_up_to_the_file_size,
-            a_complete_file_is_not_a_partial_one,
+            a_complete_file_has_all_its_bytes_on_disk,
             a_file_left_complete_is_finished_without_downloading_again,
             a_cancelled_download_keeps_the_bytes_reported_so_far,
             the_next_download_continues_after_the_partial_bytes,
@@ -102,13 +105,25 @@ fn second_content() -> Vec<u8> {
 /// The SHA-256 of [`second_content`].
 const SECOND_SHA256: &str = "d90bd091ec548f787b4d39d2847c5a4706066bb0606b39fc0fab6c150730ff56";
 
+/// The content of a small file kept in Git: a model's configuration.
+fn config_content() -> Vec<u8> {
+    b"{\"model_type\": \"qwen2\", \"hidden_size\": 896}\n".to_vec()
+}
+
+/// The Git blob id of [`config_content`], as `git hash-object` gives it.
+const CONFIG_BLOB: &str = "691f1cf4eca6fa4865727d25337367d171a0826d";
+
 fn served(repository: &str, name: &str, content: Vec<u8>, sha256: &str) -> ServedFile {
-    let file = ModelFile::new(
-        name,
-        content.len() as u64,
-        Sha256::from_hex(sha256).unwrap(),
-    )
-    .unwrap();
+    served_with(repository, name, content, Sha256::from_hex(sha256).unwrap())
+}
+
+fn served_with(
+    repository: &str,
+    name: &str,
+    content: Vec<u8>,
+    checksum: impl Into<Checksum>,
+) -> ServedFile {
+    let file = ModelFile::new(name, content.len() as u64, checksum).unwrap();
     ServedFile {
         file: RemoteFile {
             repository: RepositoryId::new(repository).unwrap(),
@@ -136,6 +151,17 @@ fn second_file() -> ServedFile {
         "Q8_0/Qwen3-8B-Q8_0.gguf",
         second_content(),
         SECOND_SHA256,
+    )
+}
+
+/// The configuration of a safetensors model, which the catalogue keeps in
+/// Git and checks by its Git blob id.
+fn config_file() -> ServedFile {
+    served_with(
+        "Qwen/Qwen2.5-0.5B-Instruct",
+        "config.json",
+        config_content(),
+        GitBlobSha1::from_hex(CONFIG_BLOB).unwrap(),
     )
 }
 
@@ -185,13 +211,13 @@ fn complete(result: Result<DownloadOutcome, DownloadError>) -> DownloadedFile {
 }
 
 /// Nothing is on disk for a file no download has started.
-pub fn a_file_never_downloaded_has_no_partial_bytes<D: ModelDownloader>(
+pub fn a_file_never_downloaded_has_no_bytes_on_disk<D: ModelDownloader>(
     new_downloader: &impl Fn(Vec<ServedFile>) -> D,
 ) {
     let file = first_file();
     let downloader = new_downloader(vec![file.clone()]);
 
-    assert_eq!(downloader.partial_size(&file.file), Ok(0));
+    assert_eq!(downloader.bytes_on_disk(&file.file), Ok(0));
 }
 
 /// A complete download gives the path it wrote, which ends with the file's
@@ -210,7 +236,25 @@ pub fn a_complete_download_gives_the_path_and_the_sha256_of_the_file<D: ModelDow
         "{}",
         downloaded.path.display()
     );
-    assert_eq!(&downloaded.sha256, file.file.file.sha256());
+    assert_eq!(&downloaded.checksum, file.file.file.checksum());
+}
+
+/// A file whose checksum the catalogue gives as a Git blob id is checked
+/// that way: its download gives the Git blob id of the bytes written.
+pub fn a_file_kept_in_git_gives_its_git_blob_id<D: ModelDownloader>(
+    new_downloader: &impl Fn(Vec<ServedFile>) -> D,
+) {
+    let file = config_file();
+    let mut downloader = new_downloader(vec![file.clone()]);
+
+    let (result, _) = download_all(&mut downloader, &file.file);
+
+    let downloaded = complete(result);
+    assert_eq!(
+        downloaded.checksum,
+        Checksum::GitBlobSha1(GitBlobSha1::from_hex(CONFIG_BLOB).unwrap())
+    );
+    assert!(downloaded.path.ends_with("config.json"));
 }
 
 /// The progress is reported several times, never goes back, always counts
@@ -230,8 +274,8 @@ pub fn the_progress_is_reported_as_the_bytes_arrive_up_to_the_file_size<D: Model
     assert_eq!(downloaded.last(), Some(&first_size()));
 }
 
-/// Once a file is complete, it is no longer a partial one.
-pub fn a_complete_file_is_not_a_partial_one<D: ModelDownloader>(
+/// Once a file is complete, every one of its bytes is on disk.
+pub fn a_complete_file_has_all_its_bytes_on_disk<D: ModelDownloader>(
     new_downloader: &impl Fn(Vec<ServedFile>) -> D,
 ) {
     let file = first_file();
@@ -240,7 +284,7 @@ pub fn a_complete_file_is_not_a_partial_one<D: ModelDownloader>(
     let (result, _) = download_all(&mut downloader, &file.file);
 
     complete(result);
-    assert_eq!(downloader.partial_size(&file.file), Ok(0));
+    assert_eq!(downloader.bytes_on_disk(&file.file), Ok(first_size()));
 }
 
 /// A file an earlier download left complete is not downloaded again: the
@@ -274,7 +318,7 @@ pub fn a_cancelled_download_keeps_the_bytes_reported_so_far<D: ModelDownloader>(
     let reported = download_and_cancel(&mut downloader, &file.file);
 
     assert!(0 < reported && reported < first_size(), "{reported}");
-    assert_eq!(downloader.partial_size(&file.file), Ok(reported));
+    assert_eq!(downloader.bytes_on_disk(&file.file), Ok(reported));
 }
 
 /// The next download of a partly downloaded file starts after the bytes
@@ -295,7 +339,7 @@ pub fn the_next_download_continues_after_the_partial_bytes<D: ModelDownloader>(
             .all(|progress| progress.downloaded_bytes() >= kept),
         "{kept} bytes kept, reported {reported:?}"
     );
-    assert_eq!(&complete(result).sha256, file.file.file.sha256());
+    assert_eq!(&complete(result).checksum, file.file.file.checksum());
 }
 
 /// A download whose connection drops fails with a network error, and
@@ -313,7 +357,7 @@ pub fn a_dropped_connection_fails_and_keeps_the_bytes_received<D: ModelDownloade
         matches!(result, Err(DownloadError::Network(_))),
         "{result:?}"
     );
-    assert_eq!(downloader.partial_size(&file.file), Ok(64 * 1024));
+    assert_eq!(downloader.bytes_on_disk(&file.file), Ok(64 * 1024));
 }
 
 /// After a dropped connection, the next download continues the file and
@@ -334,7 +378,7 @@ pub fn the_download_after_a_dropped_connection_completes_the_file<D: ModelDownlo
             .all(|progress| progress.downloaded_bytes() >= 64 * 1024),
         "{reported:?}"
     );
-    assert_eq!(&complete(result).sha256, file.file.file.sha256());
+    assert_eq!(&complete(result).checksum, file.file.file.checksum());
 }
 
 /// Discarding a partly downloaded file deletes its bytes.
@@ -347,7 +391,7 @@ pub fn discarding_a_partial_file_deletes_its_bytes<D: ModelDownloader>(
 
     downloader.discard(&file.file).unwrap();
 
-    assert_eq!(downloader.partial_size(&file.file), Ok(0));
+    assert_eq!(downloader.bytes_on_disk(&file.file), Ok(0));
 }
 
 /// Discarding a file that has nothing on disk does nothing, and is not an
@@ -369,11 +413,11 @@ pub fn files_are_kept_apart<D: ModelDownloader>(new_downloader: &impl Fn(Vec<Ser
     let mut downloader = new_downloader(vec![first.clone(), second.clone()]);
     let kept = download_and_cancel(&mut downloader, &first.file);
 
-    assert_eq!(downloader.partial_size(&second.file), Ok(0));
+    assert_eq!(downloader.bytes_on_disk(&second.file), Ok(0));
     let (result, _) = download_all(&mut downloader, &second.file);
 
-    assert_eq!(&complete(result).sha256, second.file.file.sha256());
-    assert_eq!(downloader.partial_size(&first.file), Ok(kept));
+    assert_eq!(&complete(result).checksum, second.file.file.checksum());
+    assert_eq!(downloader.bytes_on_disk(&first.file), Ok(kept));
 }
 
 /// The free space of the disk downloads are written to can be read.
@@ -416,8 +460,8 @@ pub fn partial_files_written_before_the_cutoff_are_discarded_and_named<D: ModelD
 
     assert_eq!(discarded.len(), 2, "{discarded:?}");
     assert_ne!(discarded[0], discarded[1]);
-    assert_eq!(downloader.partial_size(&first.file), Ok(0));
-    assert_eq!(downloader.partial_size(&second.file), Ok(0));
+    assert_eq!(downloader.bytes_on_disk(&first.file), Ok(0));
+    assert_eq!(downloader.bytes_on_disk(&second.file), Ok(0));
 }
 
 /// A partial file last written after the cutoff is kept, for the next
@@ -432,7 +476,7 @@ pub fn partial_files_written_after_the_cutoff_are_kept<D: ModelDownloader>(
     let discarded = downloader.discard_partials_written_before(far_past());
 
     assert_eq!(discarded, Ok(vec![]));
-    assert_eq!(downloader.partial_size(&file.file), Ok(kept));
+    assert_eq!(downloader.bytes_on_disk(&file.file), Ok(kept));
 }
 
 /// A complete file, however old, is never taken for a partial one.
@@ -446,6 +490,7 @@ pub fn complete_files_are_never_discarded_as_partial_ones<D: ModelDownloader>(
     let discarded = downloader.discard_partials_written_before(far_future());
 
     assert_eq!(discarded, Ok(vec![]));
+    assert_eq!(downloader.bytes_on_disk(&file.file), Ok(first_size()));
 }
 
 /// With nothing ever downloaded, there is nothing to discard, and that is

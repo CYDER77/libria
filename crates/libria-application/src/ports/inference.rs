@@ -14,6 +14,12 @@ pub trait InferenceEngine {
     /// loaded before.
     fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), InferenceError>;
 
+    /// Frees the model loaded, if any, so that it no longer takes memory;
+    /// replies are refused until another one loads. Unloading with no
+    /// model loaded does nothing. This lets several engines share the
+    /// machine with one model in memory at a time.
+    fn unload_model(&mut self);
+
     /// The model that replies would use now, or `None` when no model is
     /// loaded. After a failed load this says which model, if any, is still
     /// in memory.
@@ -46,7 +52,9 @@ pub enum InferenceError {
     /// The model file does not exist or cannot be read.
     #[error("model file not found or not readable")]
     ModelNotFound,
-    /// The model's format is one this engine cannot load.
+    /// The model is in a format this engine does not run (for the engine
+    /// registry: one no engine of it runs), or its file is not in the
+    /// format it claims.
     #[error("model format not supported by this engine")]
     UnsupportedFormat,
     /// The model file holds only part of a model, not all its layers: a
@@ -54,6 +62,26 @@ pub enum InferenceError {
     /// model it goes with. It cannot write a reply on its own.
     #[error("the model file holds only part of a model")]
     IncompleteModel,
+    /// The model is a folder that lacks a file it needs. Holds the file's
+    /// name within the folder, such as `tokenizer.json` or one part of
+    /// the weights, so that the user can be told which one.
+    #[error("the model folder lacks {0}")]
+    MissingModelFile(String),
+    /// The model's architecture, the family of networks it belongs to, is
+    /// not one this engine runs. Holds its name as the model states it,
+    /// such as `qwen2` or `mamba`.
+    #[error("model architecture {0:?} not supported by this engine")]
+    UnsupportedArchitecture(String),
+    /// The model needs more memory than the computer has to spare, so it
+    /// was not loaded: trying would push everything else out to disk and
+    /// freeze the computer. Both counts are in bytes, the need estimated.
+    #[error("the model needs {needed_bytes} bytes of memory, {available_bytes} are free")]
+    NotEnoughMemory {
+        /// What loading the model and writing a reply would take.
+        needed_bytes: u64,
+        /// What the computer had to spare when the model was to load.
+        available_bytes: u64,
+    },
     /// A reply was asked for before any model was loaded.
     #[error("no model is loaded")]
     NoModelLoaded,

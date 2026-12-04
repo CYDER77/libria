@@ -36,18 +36,24 @@ needed). No rusqlite type appears in its public API: callers only see
 - `list` gives the models in the order they were added; `add` stores a
   model as given, in place of one at the same path, which keeps its
   place.
-- `import` adds a file the user already has, where it is, without
-  copying it. It first opens the file and reads its first bytes: no file
-  (or a folder) is `FileNotFound`, a file that does not start with
-  `GGUF` is `UnsupportedFormat`, whatever its extension. The size is
-  read from the disk.
-- `remove` deletes the file of a downloaded model (one already gone is
-  no error), never an imported one, in one transaction with the row:
-  when the file cannot be deleted, the model stays and the call fails.
-- `reconcile` looks for every model's file and records in the
-  `missing` column whether it is gone; models are never removed by it,
-  so one whose file comes back (a drive plugged in again) is found
-  again.
+- `import` adds a model the user already has, where it is, without
+  copying it: a GGUF file, or a safetensors model's folder. A file is
+  opened and its first bytes read: a file that does not start with
+  `GGUF` is `UnsupportedFormat`, whatever its extension. A folder must
+  hold `config.json` and at least one `*.safetensors` file directly in
+  it (links followed, as in a Hugging Face cache), or it is
+  `UnsupportedFormat` too; its size is that of the files directly in
+  it. Nothing there, or nothing readable, is `FileNotFound`.
+- `remove` deletes the files the library wrote for a downloaded model
+  (one already gone is no error), then a safetensors model's folder once
+  empty, never an imported model's files, in one transaction with the
+  row: when a file cannot be deleted, the model stays and the call
+  fails, and removing it again deletes what is left. A file the user put
+  in a downloaded model's folder stays, and so does the folder.
+- `reconcile` looks for every model's file (GGUF) or folder
+  (safetensors) and records in the `missing` column whether it is gone;
+  models are never removed by it, so one whose file comes back (a drive
+  plugged in again) is found again.
 - Paths are stored as UTF-8 text; a path that is not valid UTF-8 is a
   `Storage` error. The window only ever sends UTF-8 paths.
 - Every other failure becomes `LibraryError::Storage`, with details
@@ -59,19 +65,23 @@ needed). No rusqlite type appears in its public API: callers only see
   connection of its own.
 - `replace` writes the downloads the user asked for and that have not
   ended, in order, in place of the earlier list, in one transaction;
-  `load` gives them back. Each is the catalogue's file (repository, file
-  name, size, SHA-256) and the licence the user accepted. How far a
-  download went is not stored: its partial file on disk says it.
+  `load` gives them back. Each is the catalogue's model (repository,
+  format, and each file's name, size and checksum) and the licence the
+  user accepted. How far a download went is not stored: its files on
+  disk say it.
 - Every failure, a stored row that breaks a domain rule included,
   becomes `DownloadListError::Storage`, with details meant for the log.
 
 ## Schema
 
-Four tables. Migration 1 (`src/migrations/001_conversations.sql`)
+Six tables. Migration 1 (`src/migrations/001_conversations.sql`)
 creates the first two, migration 2
 (`src/migrations/002_no_reply_in_progress.sql`) changes them, migration
-3 (`src/migrations/003_models.sql`) adds the third, and migration 4
-(`src/migrations/004_downloads.sql`) the fourth:
+3 (`src/migrations/003_models.sql`) adds the third, migration 4
+(`src/migrations/004_downloads.sql`) the fourth, and migration 5
+(`src/migrations/005_model_files.sql`) moves the files of models and
+downloads to the last two, every model and download kept until then
+becoming a GGUF file:
 
 - `conversations`: one row per conversation: id (UUID text), title,
   creation and update times (milliseconds since the Unix epoch), name of
@@ -86,17 +96,22 @@ creates the first two, migration 2
   interrupted. Deleting a conversation deletes its messages
   (`ON DELETE CASCADE`).
 - `models`: one row per model of the library, numbered in the order they
-  were added, with its path (unique), size, time added and whether its
-  file was missing last time. A downloaded model also has the catalogue
-  file it came from (repository, file name, SHA-256) and its licence;
-  for an imported one these are NULL, and `CHECK` constraints make them
-  all set or all NULL.
+  were added, with its path (unique; a file or a folder), format
+  (`gguf` or `safetensors`), size, time added and whether it was missing
+  last time. A downloaded model also has the repository it came from and
+  its licence; for an imported one these are NULL.
+- `model_files`: the files the library wrote for a downloaded model, in
+  order, the main one first: name in the repository, size, and the
+  checksum the catalogue gave, a SHA-256 or a Git blob id (a `CHECK`
+  makes exactly one set). Removing a model removes its rows
+  (`ON DELETE CASCADE`).
 - `downloads`: one row per download asked for and not ended, numbered
-  in the order asked, with the catalogue's file (repository, file name,
-  size, SHA-256; one row per repository and file name) and the licence
+  in the order asked, with the repository, the format and the licence
   accepted, NULL when the repository declared none.
+- `download_files`: the files of each download, as `model_files` holds
+  a model's.
 
-All four are `STRICT` tables: SQLite refuses a value of the wrong type rather
+All six are `STRICT` tables: SQLite refuses a value of the wrong type rather
 than storing it anyway.
 
 ## Migrations
@@ -128,8 +143,8 @@ was released: users' files have already run it.
   reported as a port error.
 - `src/schema.rs` tests the migrations: run twice, partly applied,
   failing halfway, newer than the app, migration 2 on a file at
-  version 1, migration 3 on a file at version 2, and migration 4 on a
-  file at version 3.
+  version 1, migration 3 on a file at version 2, migration 4 on a file
+  at version 3, and migration 5 on a file at version 4.
 - `tests/downloads.rs` reopens the list, and shares its file with the
   library.
 - `tests/sqlite.rs` also opens files as they may be found: an empty

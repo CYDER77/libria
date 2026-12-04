@@ -1,9 +1,13 @@
-use libria_domain::{MemoryFit, ModelFile, RemoteFile, RepositoryId, estimate_memory_fit};
+use libria_domain::{
+    MemoryFit, ModelPackage, RemotePackage, RepositoryId, estimate_memory_fit,
+    estimate_memory_needed,
+};
 
+use super::download::bytes_on_disk;
 use crate::ApplicationError;
 use crate::ports::{ModelCatalog, ModelDownloader, SystemMemory};
 
-/// The files of a repository, as the user chooses among them, and the
+/// The models of a repository, as the user chooses among them, and the
 /// memory the estimates were made for.
 ///
 /// The fields are public because it is plain data: no rule links them.
@@ -12,36 +16,40 @@ pub struct RepositoryFiles {
     /// The memory the computer had to spare when the files were listed,
     /// or `None` when the system did not say.
     pub available_memory: Option<u64>,
-    /// The files, smallest first.
+    /// The models, smallest first.
     pub files: Vec<FileChoice>,
 }
 
-/// One file the user may download, with what helps them choose it.
+/// One model the user may download, with what helps them choose it.
 ///
 /// The fields are public because it is plain data: no rule links them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileChoice {
-    /// The file: its name, size, quantization and checksum.
-    pub file: ModelFile,
+    /// The model: its format and its files, each with its name, size and
+    /// checksum, the main one first.
+    pub package: ModelPackage,
     /// Whether it is likely to fit in the memory to spare, or `None` when
     /// the system did not say how much there is.
     pub memory_fit: Option<MemoryFit>,
-    /// The bytes an earlier download left on disk, which the next one
-    /// continues from; 0 when there are none.
+    /// The memory it likely needs once loaded (see
+    /// [`estimate_memory_needed`]), to compare with the memory to spare.
+    pub memory_needed: u64,
+    /// The bytes of its files earlier downloads left on disk, which the
+    /// next one continues from; 0 when there are none.
     pub partial_bytes: u64,
 }
 
 /// Use case: the user opens a repository of the catalogue to choose a
-/// file, often among several quantizations of one model. Gives the files
-/// a model can be loaded from, smallest first, each with whether it is
-/// likely to fit in the memory the computer has to spare now (see
-/// [`estimate_memory_fit`]) and the bytes an earlier download left.
+/// model, often among several quantizations of one. Gives the models that
+/// can be loaded from it, smallest first: each GGUF file, and the
+/// safetensors model with the files it needs, the others left out (see
+/// [`ModelPackage::in_repository`]). Each comes with whether it is likely
+/// to fit in the memory the computer has to spare now (see
+/// [`estimate_memory_fit`]), counting its weights only, and the bytes
+/// earlier downloads left.
 ///
-/// The parts of a model split into several files are left out: one part
-/// alone cannot be loaded, and downloading them together is not supported
-/// yet. So are the multi-token prediction heads, which only speed up the
-/// model they go with and cannot chat alone. A partial file that cannot be
-/// measured counts as none: the download itself will say what is wrong.
+/// A file on disk that cannot be measured counts as none: the download
+/// itself will say what is wrong.
 pub fn list_model_files(
     catalog: &dyn ModelCatalog,
     memory: &dyn SystemMemory,
@@ -49,24 +57,23 @@ pub fn list_model_files(
     repository: &RepositoryId,
 ) -> Result<RepositoryFiles, ApplicationError> {
     let available_memory = memory.available_bytes();
-    let mut files: Vec<FileChoice> = catalog
-        .list_files(repository)?
+    let mut files: Vec<FileChoice> = ModelPackage::in_repository(&catalog.list_files(repository)?)
         .into_iter()
-        .filter(|file| !file.is_split_part() && !file.is_multi_token_prediction_head())
-        .map(|file| {
-            let remote = RemoteFile {
+        .map(|package| {
+            let remote = RemotePackage {
                 repository: repository.clone(),
-                file,
+                package,
             };
             FileChoice {
                 memory_fit: available_memory
-                    .map(|memory| estimate_memory_fit(remote.file.size_bytes(), memory)),
-                partial_bytes: downloader.partial_size(&remote).unwrap_or(0),
-                file: remote.file,
+                    .map(|memory| estimate_memory_fit(remote.package.weights_bytes(), memory)),
+                memory_needed: estimate_memory_needed(remote.package.weights_bytes()),
+                partial_bytes: bytes_on_disk(downloader, &remote),
+                package: remote.package,
             }
         })
         .collect();
-    files.sort_by_key(|choice| choice.file.size_bytes());
+    files.sort_by_key(|choice| choice.package.size_bytes());
     Ok(RepositoryFiles {
         available_memory,
         files,
@@ -75,7 +82,7 @@ pub fn list_model_files(
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::{Quantization, Sha256};
+    use libria_domain::{GitBlobSha1, ModelFile, ModelFormat, Quantization, RemoteFile, Sha256};
 
     use super::*;
     use crate::fakes::{FakeModelCatalog, FakeModelDownloader, FakeSystemMemory};
@@ -112,7 +119,7 @@ mod tests {
         listed
             .files
             .iter()
-            .map(|choice| choice.file.name())
+            .map(|choice| choice.package.name())
             .collect()
     }
 
@@ -133,7 +140,7 @@ mod tests {
         let labels: Vec<_> = listed
             .files
             .iter()
-            .map(|choice| choice.file.quantization().map(Quantization::label))
+            .map(|choice| choice.package.quantization().map(Quantization::label))
             .collect();
         assert_eq!(labels, [Some("Q4_K_M"), Some("Q8_0"), Some("F16")]);
     }
@@ -202,6 +209,140 @@ mod tests {
             .map(|choice| choice.partial_bytes)
             .collect();
         assert_eq!(partial_bytes, [1_400, 0]);
+    }
+
+    /// A small file kept in Git, of `size_bytes` bytes.
+    fn small(name: &str, size_bytes: u64) -> ModelFile {
+        ModelFile::new(
+            name,
+            size_bytes,
+            GitBlobSha1::from_hex(&"cd".repeat(20)).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// The files of a repository holding a safetensors model of 15 GiB of
+    /// weights, in two parts, and two GGUF files of the same model.
+    fn mixed_repository() -> Vec<ModelFile> {
+        vec![
+            small(".gitattributes", 1_500),
+            small("README.md", 6_000),
+            small("config.json", 700),
+            small("generation_config.json", 200),
+            file("model-00001-of-00002.safetensors", 8 * GIB),
+            file("model-00002-of-00002.safetensors", 7 * GIB),
+            small("model.safetensors.index.json", 28_000),
+            small("tokenizer.json", 7_000_000),
+            small("tokenizer_config.json", 7_000),
+            file("qwen2.5-7b-instruct-q4_k_m.gguf", 4 * GIB),
+            file("qwen2.5-7b-instruct-q8_0.gguf", 8 * GIB),
+        ]
+    }
+
+    #[test]
+    fn a_safetensors_model_is_one_choice_holding_the_files_it_needs_and_no_other() {
+        let catalog = catalog_with(mixed_repository());
+
+        let listed = list(
+            &catalog,
+            FakeSystemMemory::unknown(),
+            &FakeModelDownloader::default(),
+        );
+
+        let safetensors = listed
+            .files
+            .iter()
+            .find(|choice| choice.package.format() == ModelFormat::Safetensors)
+            .unwrap();
+        let names: Vec<&str> = safetensors
+            .package
+            .files()
+            .iter()
+            .map(ModelFile::name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "model.safetensors.index.json",
+                "config.json",
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "generation_config.json",
+                "model-00001-of-00002.safetensors",
+                "model-00002-of-00002.safetensors",
+            ]
+        );
+        assert_eq!(
+            safetensors.package.size_bytes(),
+            15 * GIB + 28_000 + 700 + 7_000_000 + 7_000 + 200
+        );
+    }
+
+    #[test]
+    fn the_gguf_files_and_the_safetensors_model_of_a_repository_come_smallest_first() {
+        let catalog = catalog_with(mixed_repository());
+
+        let listed = list(
+            &catalog,
+            FakeSystemMemory::unknown(),
+            &FakeModelDownloader::default(),
+        );
+
+        assert_eq!(
+            names(&listed),
+            [
+                "qwen2.5-7b-instruct-q4_k_m.gguf",
+                "qwen2.5-7b-instruct-q8_0.gguf",
+                "model.safetensors.index.json",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_memory_a_safetensors_model_needs_counts_its_weights_only() {
+        let catalog = catalog_with(vec![
+            small("config.json", 700),
+            file("model.safetensors", 8 * GIB),
+            small("tokenizer.json", 2 * GIB),
+            small("tokenizer_config.json", 7_000),
+        ]);
+
+        // 8 GiB of weights and a fifth more fit in 10 GiB; with the
+        // tokenizer counted, 10 GiB alone would not leave that fifth.
+        let listed = list(
+            &catalog,
+            FakeSystemMemory::with_available(10 * GIB),
+            &FakeModelDownloader::default(),
+        );
+
+        assert_eq!(listed.files[0].memory_fit, Some(MemoryFit::Fits));
+        assert_eq!(
+            listed.files[0].memory_needed,
+            estimate_memory_needed(8 * GIB)
+        );
+    }
+
+    #[test]
+    fn a_model_partly_downloaded_before_gives_the_bytes_of_all_its_files_on_disk() {
+        let files = vec![
+            small("config.json", 700),
+            file("model.safetensors", 4_000),
+            small("tokenizer.json", 2_000),
+            small("tokenizer_config.json", 300),
+        ];
+        let catalog = catalog_with(files.clone());
+        let on_disk = |file: &ModelFile| RemoteFile {
+            repository: repository(),
+            file: file.clone(),
+        };
+        let downloader = FakeModelDownloader::default()
+            .with_partial_file(&on_disk(&files[1]), 4_000)
+            .with_partial_file(&on_disk(&files[0]), 700)
+            .with_partial_file(&on_disk(&files[2]), 500);
+
+        let listed = list(&catalog, FakeSystemMemory::unknown(), &downloader);
+
+        assert_eq!(listed.files[0].partial_bytes, 5_200);
     }
 
     #[test]

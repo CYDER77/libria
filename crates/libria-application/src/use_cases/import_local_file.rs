@@ -5,13 +5,15 @@ use libria_domain::LocalModel;
 use crate::ApplicationError;
 use crate::ports::{Clock, ModelLibrary};
 
-/// Use case: the user adds a model file they already have to the library.
-/// The file stays where it is, and stays theirs: the library never
-/// deletes it. A file already in the library is not added twice.
+/// Use case: the user adds a model they already have to the library: a
+/// GGUF file, or the folder of a safetensors model. It stays where it is,
+/// and stays theirs: the library never deletes it. A model already in the
+/// library is not added twice.
 ///
-/// Returns a library `FileNotFound` error when there is no file at `path`
-/// or it cannot be read, and `UnsupportedFormat` when it is not a GGUF
-/// file: the library checks it before adding it.
+/// Returns a library `FileNotFound` error when there is nothing at `path`
+/// or it cannot be read, and `UnsupportedFormat` when it is neither a
+/// GGUF file nor a safetensors model's folder: the library checks it
+/// before adding it.
 pub fn import_local_file(
     library: &mut dyn ModelLibrary,
     clock: &dyn Clock,
@@ -22,7 +24,7 @@ pub fn import_local_file(
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::{ModelOrigin, Timestamp};
+    use libria_domain::{ModelFormat, ModelOrigin, Timestamp};
 
     use super::*;
     use crate::contract::model_library::LibraryDisk;
@@ -48,6 +50,21 @@ mod tests {
         assert_eq!(model.origin(), &ModelOrigin::Imported);
         assert_eq!(model.added_at(), Timestamp::from_unix_millis(7_000));
         assert_eq!(library.list(), Ok(vec![model]));
+    }
+
+    #[test]
+    fn an_imported_safetensors_folder_enters_the_library_as_one_model() {
+        let folder = Path::new("/home/me/Qwen2.5-0.5B-Instruct");
+        let mut library = FakeModelLibrary::default()
+            .with_file(folder.join("config.json"), b"{}")
+            .with_file(folder.join("model.safetensors"), b"weights");
+
+        let model = import_local_file(&mut library, &clock(), folder).unwrap();
+
+        assert_eq!(model.path(), folder);
+        assert_eq!(model.format(), ModelFormat::Safetensors);
+        assert_eq!(model.size_bytes(), 9);
+        assert_eq!(model.origin(), &ModelOrigin::Imported);
     }
 
     #[test]

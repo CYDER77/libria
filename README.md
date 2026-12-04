@@ -1,14 +1,14 @@
 # LibrIA
 
 LibrIA is an open-source desktop app to chat with large language models
-running locally. You pick a model file (GGUF first), open one or more
-conversations, and everything runs on your machine.
+running locally. You pick a model (a GGUF file or a safetensors folder),
+open one or more conversations, and everything runs on your machine.
 
-**Status:** version 0.3.0 finds and downloads GGUF chat models from
-Hugging Face, keeps a library of the models on your computer, and holds
-several conversations with one of them, kept on your disk and listed in
-a sidebar, in English or French, on the CPU (see the
-[changelog](CHANGELOG.md)). Read the [known
+**Status:** version 0.4.0 finds and downloads chat models from Hugging
+Face, in GGUF or in safetensors (Qwen2 and Qwen2.5 so far), keeps a
+library of the models on your computer, and holds several conversations
+with one of them, kept on your disk and listed in a sidebar, in English
+or French, on the CPU (see the [changelog](CHANGELOG.md)). Read the [known
 limitations](#known-limitations) before you start.
 
 ## Quick start
@@ -59,7 +59,9 @@ detailed messages, start it with `RUST_LOG=info ./target/release/libria`.
 
 ### 4. Choose a model
 
-LibrIA needs a **chat** (instruct) model in **GGUF** format. Base models,
+LibrIA needs a **chat** (instruct) model, either a **GGUF** file, run
+by llama.cpp, or a **safetensors** model, a folder in Hugging Face's
+layout, run by candle (Qwen2 and Qwen2.5 only so far). Base models,
 which have no chat template, are refused with a message saying so.
 
 For a first try, this small model is enough on any machine:
@@ -71,7 +73,11 @@ The easiest way is from the app: click **Choose a model…**, which opens
 **My models**, then the **Discover** tab, which searches Hugging Face.
 Search for `qwen2.5-0.5b-instruct`, open
 `Qwen/Qwen2.5-0.5B-Instruct-GGUF`, and click **Download** beside the
-`Q4_K_M` file. Each file says whether it fits in your free memory.
+`Q4_K_M` file. Discover lists only models that write text, and marks
+those LibrIA cannot chat with: "not supported yet" for an architecture
+this version does not run, "not a chat model" for an embedding model, a
+voice or a draft for another model. Each file says whether it fits in
+your free memory.
 Before downloading, LibrIA shows the model's licence: each model has its
 own, which LibrIA's does not cover. Once downloaded, click **Use** in
 **My models**, and wait for its name to appear in the top bar.
@@ -80,8 +86,17 @@ Linux. A download goes on while you chat, can be paused, and survives
 closing the app: it waits, paused, in **My models** until you resume
 it.
 
-A file you already have works too: **My models**, **Import a file…**,
-then **Use**. To fetch it from the command line:
+Safetensors models are in Discover too: under the search field, pick
+the **Safetensors** (or **All formats**) format, and open
+`Qwen/Qwen2.5-0.5B-Instruct`. The repository offers one choice, the
+whole model (about 1 GB: weights, configuration and tokenizer),
+downloaded as one. Unquantized, a
+safetensors model takes about two bytes of memory per weight and writes
+more slowly than a `Q4_K_M` GGUF file of the same model.
+
+A model you already have works too: **My models**, **Import a GGUF
+file…** or **Import a safetensors folder…**, then **Use**. To
+fetch the GGUF file from the command line:
 
 ```sh
 mkdir -p ~/models
@@ -107,7 +122,7 @@ are a good balance between size and quality.
 
 ## Known limitations
 
-Version 0.3.0 is deliberately small. In particular:
+Version 0.4.0 is deliberately small. In particular:
 
 - **A full context window ends a conversation.** The model reads at
   most 4096 tokens (the whole conversation plus its reply). Once the
@@ -135,21 +150,32 @@ Version 0.3.0 is deliberately small. In particular:
 - **A reply cut short by a limit looks complete.** A reply stops at 2048
   tokens, or earlier when the context window is full; it is then shown
   as finished, not as "Stopped before the end".
+- **Safetensors models: Qwen2 and Qwen2.5 only.** Discover marks the
+  other architectures as "not supported yet", and they are refused when
+  they load. Safetensors weights are not quantized: a 7-billion-weight
+  model needs about 15 GB of memory, and LibrIA refuses to load a model
+  that does not fit in the memory to spare.
+- **A refused model leaves none loaded.** When a model is refused as it
+  loads (a damaged file, a folder that lacks a file, too little memory…),
+  the model in use before is unloaded too: choose it again with **Use**.
 - **Some recent model families are refused.** LibrIA runs the llama.cpp
   bundled with `llama-cpp-2` 0.1.161, which does not know every model
-  architecture. A model of a newer family, such as LFM3, fails to load
-  with "The inference engine failed", and the log says
-  `unknown model architecture: 'lfm3'`.
-- **Some chat templates are not recognised.** The conversation is laid
-  out with llama.cpp's built-in template engine. It does not run the
+  architecture. A model of a newer family, such as LFM3, is marked "not
+  supported yet" in Discover; imported, it fails to load with "The
+  inference engine failed", and the log says
+  `unknown model architecture: 'lfm3'`. Discover reads the architecture
+  the Hugging Face hub gives for the repository: when the hub names
+  none, nothing is marked.
+- **Some chat templates of GGUF models are not recognised.** The
+  conversation is laid out with llama.cpp's built-in template engine. It does not run the
   Jinja template stored in the model file: it recognises 54 known formats
   (ChatML as used by Qwen, Llama 3, Mistral, Gemma 1 to 3, Phi, DeepSeek…)
   by their markers. A model with a newer format, such as Gemma 4, is
   refused when it loads with "The chat template of this model is not
   supported".
-- **CPU only.** The inference adapter can use a GPU (`cuda` and `vulkan`
-  features of `libria-llama`), but the desktop app does not enable them
-  yet.
+- **CPU only.** The inference adapters can use a GPU (the `cuda` and
+  `vulkan` features of `libria-llama`, `cuda` and `metal` of
+  `libria-candle`), but the desktop app does not enable them yet.
 - **Fixed settings.** Temperature, top_p and the reply length use their
   defaults (0.8, 0.95 and 2048 tokens); they cannot be changed yet.
 
@@ -194,8 +220,9 @@ The code follows a hexagonal (ports and adapters) architecture:
   model on disk, reconcile the library with the disk, delete abandoned
   downloads), the generation queue that lets several conversations
   share one model (one reply at a time, first asked first written), the
-  download queue (one file at a time, first asked first fetched), and
-  ports (traits: inference engine, conversation repository, clock, id
+  download queue (one file at a time, first asked first fetched), the
+  engine registry (one inference engine per model format, one model in
+  memory at a time), and ports (traits: inference engine, conversation repository, clock, id
   generator, reply listener, model catalogue, model downloader, model
   library, list of downloads, system memory), depends on the domain
   only. In-memory
@@ -204,13 +231,18 @@ The code follows a hexagonal (ports and adapters) architecture:
 - `crates/libria-llama`: inference adapter that runs GGUF models with
   llama.cpp, on the CPU or, with the `cuda` or `vulkan` feature, on the
   GPU. See its [README](crates/libria-llama/README.md).
+- `crates/libria-candle`: inference adapter that runs safetensors models
+  (Hugging Face's folders) with candle, on the CPU or, with the `cuda` or
+  `metal` feature, on the GPU. Qwen2 and Qwen2.5 only so far. See its
+  [README](crates/libria-candle/README.md).
 - `crates/libria-store`: storage adapter that keeps conversations, the
   library of model files and the unfinished downloads in a SQLite file,
   with versioned schema migrations. See its [README](crates/libria-store/README.md).
 - `crates/libria-hub`: model catalogue adapter that searches the Hugging
-  Face hub for GGUF models and downloads their files into a models
-  folder, resuming an interrupted download and checking its SHA-256. See
-  its [README](crates/libria-hub/README.md).
+  Face hub for GGUF and safetensors models and downloads their files
+  into a models folder, resuming an interrupted download and checking
+  each file's SHA-256 (or Git blob id for the small files kept in Git).
+  See its [README](crates/libria-hub/README.md).
 - `apps/desktop`: the Tauri desktop app. One thread owns the
   conversations, the library of models and the downloads (stored by
   `libria-store`), the generation and download queues, and always
@@ -232,6 +264,10 @@ just dev          # start the desktop app, reloading on save
 just build        # build the release app into target/release/libria
 just ci           # format, clippy, tests, frontend checks and cargo-deny
 just test-model   # tests with a real model, read from LIBRIA_TEST_MODEL
+just test-safetensors  # tests with a real safetensors model folder,
+                       # read from LIBRIA_TEST_SAFETENSORS_MODEL
+just test-both-formats  # chats with a GGUF model, then a safetensors
+                        # one, in the desktop worker (both variables)
 just test-hub     # tests against the real Hugging Face hub (network)
 ```
 

@@ -5,20 +5,21 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use libria_application::ports::{DownloadList, ModelLibrary, SavedDownload};
-use libria_domain::{ModelFile, RemoteFile, RepositoryId, Sha256};
+use libria_domain::{ModelFile, ModelFormat, ModelPackage, RemotePackage, RepositoryId, Sha256};
 use libria_store::{SqliteDownloadList, SqliteModelLibrary};
 use tempfile::TempDir;
 
 fn qwen() -> SavedDownload {
+    let file = ModelFile::new(
+        "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+        491_400_032,
+        Sha256::from_hex(&"ab".repeat(32)).unwrap(),
+    )
+    .unwrap();
     SavedDownload {
-        file: RemoteFile {
+        package: RemotePackage {
             repository: RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct-GGUF").unwrap(),
-            file: ModelFile::new(
-                "qwen2.5-0.5b-instruct-q4_k_m.gguf",
-                491_400_032,
-                Sha256::from_hex(&"ab".repeat(32)).unwrap(),
-            )
-            .unwrap(),
+            package: ModelPackage::new(ModelFormat::Gguf, vec![file]).unwrap(),
         },
         licence: Some("apache-2.0".to_owned()),
     }

@@ -21,13 +21,13 @@ pub fn find_local_model(
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::Timestamp;
+    use libria_domain::{ModelFormat, Timestamp};
 
     use super::*;
     use crate::fakes::FakeModelLibrary;
 
     fn model(path: &str) -> LocalModel {
-        LocalModel::imported(path, 64, Timestamp::from_unix_millis(0)).unwrap()
+        LocalModel::imported(path, 64, ModelFormat::Gguf, Timestamp::from_unix_millis(0)).unwrap()
     }
 
     fn library() -> FakeModelLibrary {

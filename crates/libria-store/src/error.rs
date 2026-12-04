@@ -32,10 +32,13 @@ pub(crate) enum StoreError {
     /// A stored message has a role this app does not know.
     #[error("a stored message has an unknown role: {0:?}")]
     UnknownRole(String),
+    /// A stored model or download has a format this app does not know.
+    #[error("a stored model has an unknown format: {0:?}")]
+    UnknownFormat(String),
     /// A model's path is not valid UTF-8, and paths are stored as text.
     #[error("the path {} is not valid UTF-8", .0.display())]
     PathNotUtf8(PathBuf),
-    /// A model's file could not be deleted.
+    /// A model's file, or its folder, could not be deleted.
     #[error("could not delete the model file {}: {source}", path.display())]
     Delete {
         /// The file the library tried to delete.

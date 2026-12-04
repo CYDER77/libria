@@ -14,6 +14,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("migrations/002_no_reply_in_progress.sql"),
     include_str!("migrations/003_models.sql"),
     include_str!("migrations/004_downloads.sql"),
+    include_str!("migrations/005_model_files.sql"),
 ];
 
 /// Applies the `migrations` the database at `connection` lacks, all in
@@ -82,10 +83,17 @@ mod tests {
 
         migrate(&mut connection, MIGRATIONS).unwrap();
 
-        assert_eq!(version(&connection), 4);
+        assert_eq!(version(&connection), 5);
         assert_eq!(
             tables(&connection),
-            ["conversations", "downloads", "messages", "models"]
+            [
+                "conversations",
+                "download_files",
+                "downloads",
+                "messages",
+                "model_files",
+                "models"
+            ]
         );
     }
 
@@ -167,7 +175,7 @@ mod tests {
             )
             .unwrap();
 
-        migrate(&mut connection, MIGRATIONS).unwrap();
+        migrate(&mut connection, &MIGRATIONS[..4]).unwrap();
 
         assert_eq!(version(&connection), 4);
         assert_eq!(
@@ -187,6 +195,189 @@ mod tests {
         assert_eq!(kept, "/kept.gguf");
     }
 
+    /// Every row of `query`, each as its columns in text.
+    fn rows(connection: &Connection, query: &str) -> Vec<Vec<Option<String>>> {
+        let mut statement = connection.prepare(query).unwrap();
+        let count = statement.column_count();
+        statement
+            .query_map([], |row| {
+                (0..count)
+                    .map(|index| row.get::<_, rusqlite::types::Value>(index))
+                    .map(|value| {
+                        value.map(|value| match value {
+                            rusqlite::types::Value::Null => None,
+                            rusqlite::types::Value::Integer(number) => Some(number.to_string()),
+                            rusqlite::types::Value::Text(text) => Some(text),
+                            other => Some(format!("{other:?}")),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn text(values: &[Option<&str>]) -> Vec<Option<String>> {
+        values
+            .iter()
+            .map(|value| value.map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn migration_5_moves_each_model_s_file_to_a_table_of_files_in_gguf_format() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        migrate(&mut connection, &MIGRATIONS[..4]).unwrap();
+        connection
+            .execute_batch(&format!(
+                "INSERT INTO models (id, path, size_bytes, added_at, missing) \
+                     VALUES (3, '/home/me/imported.gguf', 8, 10, 0); \
+                 INSERT INTO models (id, path, size_bytes, added_at, missing, \
+                         source_repository, file_name, sha256, licence) \
+                     VALUES (7, '/models/qwen.gguf', 64, 20, 1, \
+                         'Qwen/Qwen2.5-0.5B-Instruct-GGUF', 'qwen.gguf', '{}', 'apache-2.0');",
+                "ab".repeat(32)
+            ))
+            .unwrap();
+
+        migrate(&mut connection, MIGRATIONS).unwrap();
+
+        assert_eq!(
+            columns(&connection, "models"),
+            [
+                "id",
+                "path",
+                "format",
+                "size_bytes",
+                "added_at",
+                "missing",
+                "source_repository",
+                "licence"
+            ]
+        );
+        assert_eq!(
+            rows(&connection, "SELECT * FROM models ORDER BY id"),
+            [
+                text(&[
+                    Some("3"),
+                    Some("/home/me/imported.gguf"),
+                    Some("gguf"),
+                    Some("8"),
+                    Some("10"),
+                    Some("0"),
+                    None,
+                    None
+                ]),
+                text(&[
+                    Some("7"),
+                    Some("/models/qwen.gguf"),
+                    Some("gguf"),
+                    Some("64"),
+                    Some("20"),
+                    Some("1"),
+                    Some("Qwen/Qwen2.5-0.5B-Instruct-GGUF"),
+                    Some("apache-2.0")
+                ]),
+            ]
+        );
+        assert_eq!(
+            rows(&connection, "SELECT * FROM model_files"),
+            [text(&[
+                Some("7"),
+                Some("0"),
+                Some("qwen.gguf"),
+                Some("64"),
+                Some(&"ab".repeat(32)),
+                None
+            ])]
+        );
+    }
+
+    #[test]
+    fn migration_5_moves_each_download_s_file_to_a_table_of_files_in_gguf_format() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        migrate(&mut connection, &MIGRATIONS[..4]).unwrap();
+        connection
+            .execute(
+                "INSERT INTO downloads (id, repository, file_name, size_bytes, sha256, licence) \
+                 VALUES (4, 'Qwen/Qwen2.5-0.5B-Instruct-GGUF', 'qwen.gguf', 64, ?1, NULL)",
+                ["cd".repeat(32)],
+            )
+            .unwrap();
+
+        migrate(&mut connection, MIGRATIONS).unwrap();
+
+        assert_eq!(
+            rows(&connection, "SELECT * FROM downloads"),
+            [text(&[
+                Some("4"),
+                Some("Qwen/Qwen2.5-0.5B-Instruct-GGUF"),
+                Some("gguf"),
+                None
+            ])]
+        );
+        assert_eq!(
+            rows(&connection, "SELECT * FROM download_files"),
+            [text(&[
+                Some("4"),
+                Some("0"),
+                Some("qwen.gguf"),
+                Some("64"),
+                Some(&"cd".repeat(32)),
+                None
+            ])]
+        );
+    }
+
+    #[test]
+    fn after_migration_5_a_model_s_files_go_with_it() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", true)
+            .unwrap();
+        migrate(&mut connection, MIGRATIONS).unwrap();
+        connection
+            .execute_batch(&format!(
+                "INSERT INTO models (id, path, format, size_bytes, added_at, missing, \
+                         source_repository) \
+                     VALUES (1, '/models/qwen', 'safetensors', 9, 0, 0, 'Qwen/Qwen2.5'); \
+                 INSERT INTO model_files VALUES (1, 0, 'model.safetensors', 8, '{}', NULL); \
+                 INSERT INTO model_files VALUES (1, 1, 'config.json', 1, NULL, '{}'); \
+                 DELETE FROM models;",
+                "ab".repeat(32),
+                "cd".repeat(20)
+            ))
+            .unwrap();
+
+        assert!(rows(&connection, "SELECT * FROM model_files").is_empty());
+    }
+
+    #[test]
+    fn after_migration_5_a_file_has_exactly_one_checksum() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        migrate(&mut connection, MIGRATIONS).unwrap();
+        connection
+            .execute(
+                "INSERT INTO models (id, path, format, size_bytes, added_at, missing) \
+                 VALUES (1, '/models/qwen', 'safetensors', 9, 0, 0)",
+                [],
+            )
+            .unwrap();
+
+        let neither = connection.execute(
+            "INSERT INTO model_files VALUES (1, 0, 'a', 1, NULL, NULL)",
+            [],
+        );
+        let both = connection.execute(
+            "INSERT INTO model_files VALUES (1, 0, 'a', 1, ?1, ?2)",
+            ["ab".repeat(32), "cd".repeat(20)],
+        );
+
+        assert!(neither.is_err());
+        assert!(both.is_err());
+    }
+
     #[test]
     fn migrating_twice_is_harmless() {
         let mut connection = Connection::open_in_memory().unwrap();
@@ -202,7 +393,7 @@ mod tests {
         let second_run = migrate(&mut connection, MIGRATIONS);
 
         assert!(second_run.is_ok(), "{second_run:?}");
-        assert_eq!(version(&connection), 4);
+        assert_eq!(version(&connection), 5);
         let count: i64 = connection
             .query_row("SELECT COUNT(*) FROM conversations", [], |row| row.get(0))
             .unwrap();

@@ -13,7 +13,9 @@
 // treats `#[test]` functions as tests; here too, failing loudly is the point.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use libria_domain::{ModelFile, RemoteFile, RepositoryId, Sha256};
+use libria_domain::{
+    GitBlobSha1, ModelFile, ModelFormat, ModelPackage, RemotePackage, RepositoryId, Sha256,
+};
 
 use crate::ports::{DownloadList, SavedDownload};
 
@@ -35,6 +37,7 @@ macro_rules! download_list_contract {
         $crate::download_list_contract!(@rules $new_list;
             a_new_list_holds_no_download,
             the_downloads_kept_come_back_in_order_with_all_they_carry,
+            a_model_of_several_files_comes_back_with_each_file_in_order,
             keeping_downloads_replaces_those_kept_before,
             keeping_no_download_empties_the_list,
         );
@@ -49,20 +52,43 @@ macro_rules! download_list_contract {
     };
 }
 
-/// A download of `name`, in a folder of `repository`, of `size_bytes`
-/// bytes, under `licence`.
+/// A download of the GGUF file `name`, in a folder of `repository`, of
+/// `size_bytes` bytes, under `licence`.
 fn download(repository: &str, name: &str, size_bytes: u64, licence: Option<&str>) -> SavedDownload {
+    let file = ModelFile::new(
+        name,
+        size_bytes,
+        Sha256::from_hex(&format!("{size_bytes:064x}")).unwrap(),
+    )
+    .unwrap();
     SavedDownload {
-        file: RemoteFile {
+        package: RemotePackage {
             repository: RepositoryId::new(repository).unwrap(),
-            file: ModelFile::new(
-                name,
-                size_bytes,
-                Sha256::from_hex(&format!("{size_bytes:064x}")).unwrap(),
-            )
-            .unwrap(),
+            package: ModelPackage::new(ModelFormat::Gguf, vec![file]).unwrap(),
         },
         licence: licence.map(str::to_owned),
+    }
+}
+
+/// The download of a safetensors model whose weights are in two parts, its
+/// small files checked by their Git blob id.
+fn safetensors() -> SavedDownload {
+    let blob = |byte: u8| GitBlobSha1::from_hex(&format!("{byte:02x}").repeat(20)).unwrap();
+    let sha256 = |byte: u8| Sha256::from_hex(&format!("{byte:02x}").repeat(32)).unwrap();
+    let files = vec![
+        ModelFile::new("model.safetensors.index.json", 27_752, blob(1)).unwrap(),
+        ModelFile::new("config.json", 663, blob(2)).unwrap(),
+        ModelFile::new("tokenizer.json", 7_031_645, blob(3)).unwrap(),
+        ModelFile::new("tokenizer_config.json", 7_305, blob(4)).unwrap(),
+        ModelFile::new("model-00001-of-00002.safetensors", 3_945_441_440, sha256(5)).unwrap(),
+        ModelFile::new("model-00002-of-00002.safetensors", 3_864_726_352, sha256(6)).unwrap(),
+    ];
+    SavedDownload {
+        package: RemotePackage {
+            repository: RepositoryId::new("Qwen/Qwen2.5-7B-Instruct").unwrap(),
+            package: ModelPackage::new(ModelFormat::Safetensors, files).unwrap(),
+        },
+        licence: Some("apache-2.0".to_owned()),
     }
 }
 
@@ -101,9 +127,20 @@ pub fn a_new_list_holds_no_download(list: impl DownloadList) {
 }
 
 /// The downloads kept come back in the order given, each with its
-/// repository, file name, size, SHA-256 and licence, or lack of one.
+/// repository, format, file name, size, checksum and licence, or lack of
+/// one.
 pub fn the_downloads_kept_come_back_in_order_with_all_they_carry(mut list: impl DownloadList) {
     let downloads = [large(), qwen(), llama()];
+
+    list.replace(&downloads).unwrap();
+
+    assert_eq!(list.load(), Ok(downloads.to_vec()));
+}
+
+/// A model made of several files comes back with each of them, in order,
+/// each with its own size and checksum of either kind.
+pub fn a_model_of_several_files_comes_back_with_each_file_in_order(mut list: impl DownloadList) {
+    let downloads = [qwen(), safetensors(), llama()];
 
     list.replace(&downloads).unwrap();
 

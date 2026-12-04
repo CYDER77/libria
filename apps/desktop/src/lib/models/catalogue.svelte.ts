@@ -1,12 +1,19 @@
 // The Discover tab's state and actions: searching the catalogue as the
-// user types, and opening a repository to choose one of its files. Kept
-// out of the components so that it can be tested without rendering.
+// user types, in the format chosen, and opening a repository to choose one
+// of its models. Kept out of the components so that it can be tested
+// without rendering.
 //
 // Each search and each listing goes over the network and may answer late:
 // only the answer to the latest request is kept, so an old answer never
 // replaces a newer one.
 
-import { errorCode, type ErrorCode, type FileChoice, type RemoteModelView } from '../api'
+import {
+  errorCode,
+  type ErrorCode,
+  type FileChoice,
+  type ModelFormat,
+  type RemoteModelView,
+} from '../api'
 import type { Backend } from '../backend'
 
 /**
@@ -30,6 +37,8 @@ export interface OpenedRepository {
 export class CatalogueSearch {
   #backend: Backend
   #text = $state('')
+  /** The format searched; null for any. */
+  #format = $state<ModelFormat | null>(null)
   /** The text of the results shown; null before the first answer. */
   #searchedText = $state<string | null>(null)
   #results = $state<RemoteModelView[]>([])
@@ -52,6 +61,11 @@ export class CatalogueSearch {
   /** The text in the search field, as typed. */
   get text(): string {
     return this.#text
+  }
+
+  /** The format the repositories found offer; null for any. */
+  get format(): ModelFormat | null {
+    return this.#format
   }
 
   /** The repositories found, in the catalogue's order: the most downloaded first. */
@@ -103,6 +117,16 @@ export class CatalogueSearch {
     }, SEARCH_DELAY_MS)
   }
 
+  /** Searches the text typed again, at once, in `format` (null for any), unless it is the one shown. */
+  async chooseFormat(format: ModelFormat | null): Promise<void> {
+    if (format === this.#format) {
+      return
+    }
+    this.#format = format
+    clearTimeout(this.#timer)
+    await this.#search(this.#text.trim())
+  }
+
   /** Searches the text typed again, at once. */
   async retry(): Promise<void> {
     clearTimeout(this.#timer)
@@ -116,7 +140,7 @@ export class CatalogueSearch {
     this.#searching = true
     this.#error = null
     try {
-      const page = await this.#backend.searchModels(text, null)
+      const page = await this.#backend.searchModels(text, this.#format, null)
       if (search === this.#searches) {
         this.#results = page.models
         this.#next = page.next
@@ -147,7 +171,7 @@ export class CatalogueSearch {
     this.#searching = true
     this.#error = null
     try {
-      const page = await this.#backend.searchModels(text, after)
+      const page = await this.#backend.searchModels(text, this.#format, after)
       if (search === this.#searches) {
         this.#results = [...this.#results, ...page.models]
         this.#next = page.next

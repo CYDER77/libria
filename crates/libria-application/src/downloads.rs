@@ -1,5 +1,6 @@
-//! The model files the user asked to download, and the order they come
-//! in: one at a time, first asked first downloaded. Each one is queued,
+//! The models the user asked to download, and the order they come in: one
+//! at a time, first asked first downloaded, each with all its files (one
+//! GGUF file, or the files of a safetensors model). Each one is queued,
 //! downloading, paused or failed until it ends, complete or cancelled.
 //!
 //! [`DownloadQueue`] only keeps the books (what waits, what is being
@@ -13,29 +14,30 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use libria_domain::{DownloadProgress, RemoteFile, RepositoryId};
+use libria_domain::{DownloadProgress, RemotePackage, RepositoryId};
 
 use crate::ApplicationError;
 
-/// Names a download: the file's repository and its path in it. The user
-/// downloads a file at most once at a time.
+/// Names a download: the model's repository and the path of its main file
+/// in it (see [`ModelPackage::name`](libria_domain::ModelPackage::name)).
+/// The user downloads a model at most once at a time.
 ///
 /// The fields are public because it is plain data: each one checks its
 /// own rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadKey {
-    /// The repository the file belongs to.
+    /// The repository the model belongs to.
     pub repository: RepositoryId,
-    /// The file's path inside its repository.
+    /// The path of the model's main file inside its repository.
     pub file_name: String,
 }
 
 impl DownloadKey {
-    /// The key of `file`.
-    pub fn of(file: &RemoteFile) -> Self {
+    /// The key of `package`.
+    pub fn of(package: &RemotePackage) -> Self {
         Self {
-            repository: file.repository.clone(),
-            file_name: file.file.name().to_owned(),
+            repository: package.repository.clone(),
+            file_name: package.package.name().to_owned(),
         }
     }
 }
@@ -50,24 +52,24 @@ pub enum DownloadState {
     /// The user paused it: what arrived is kept on disk until it is
     /// resumed or cancelled.
     Paused,
-    /// It stopped on an error. What arrived is kept on disk, except when
-    /// the file turned out damaged; resuming it tries again.
+    /// It stopped on an error. What arrived is kept on disk, except a file
+    /// that turned out damaged; resuming it tries again.
     Failed(ApplicationError),
 }
 
 /// One download the user asked for, as the screen shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Download {
-    file: RemoteFile,
+    package: RemotePackage,
     licence: Option<String>,
     state: DownloadState,
     progress: DownloadProgress,
 }
 
 impl Download {
-    /// The file being downloaded.
-    pub fn file(&self) -> &RemoteFile {
-        &self.file
+    /// The model being downloaded: its repository and its files.
+    pub fn package(&self) -> &RemotePackage {
+        &self.package
     }
 
     /// The licence its repository declared, as the user accepted it.
@@ -80,7 +82,8 @@ impl Download {
         &self.state
     }
 
-    /// The bytes on disk so far, out of the file's size, as last reported.
+    /// The bytes on disk so far, out of the size of all the model's files,
+    /// as last reported.
     pub fn progress(&self) -> DownloadProgress {
         self.progress
     }
@@ -144,7 +147,7 @@ impl DownloadSignal {
 #[derive(Debug)]
 pub struct DownloadJob {
     pub(crate) id: DownloadId,
-    pub(crate) file: RemoteFile,
+    pub(crate) package: RemotePackage,
     pub(crate) licence: Option<String>,
     pub(crate) signal: DownloadSignal,
 }
@@ -161,7 +164,7 @@ impl DownloadJob {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinishedDownload {
     pub(crate) id: DownloadId,
-    pub(crate) file: RemoteFile,
+    pub(crate) package: RemotePackage,
     pub(crate) licence: Option<String>,
     pub(crate) ended: Result<Ended, ApplicationError>,
 }
@@ -176,7 +179,8 @@ impl FinishedDownload {
 /// How a download that did not fail stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Ended {
-    /// Every byte is on disk, at this path, and checked.
+    /// Every byte of every file is on disk and checked; the model is at
+    /// this path: its GGUF file, or its safetensors folder.
     Complete(PathBuf),
     /// Paused: what arrived is kept.
     Paused,
@@ -302,7 +306,7 @@ impl DownloadQueue {
         self.changed = true;
         Some(DownloadJob {
             id: entry.id,
-            file: entry.download.file.clone(),
+            package: entry.download.package.clone(),
             licence: entry.download.licence.clone(),
             signal,
         })
@@ -317,48 +321,48 @@ impl DownloadQueue {
         }
     }
 
-    /// Queues the download of `file`, of a repository published under
-    /// `licence`, which an earlier download left `partial_bytes` of on
-    /// disk; or resumes it when it is paused or failed. A file queued or
+    /// Queues the download of `package`, of a repository published under
+    /// `licence`, of which earlier downloads left `partial_bytes` on disk;
+    /// or resumes it when it is paused or failed. A model queued or
     /// downloading already is not asked twice.
     pub(crate) fn request(
         &mut self,
-        file: RemoteFile,
+        package: RemotePackage,
         licence: Option<String>,
         partial_bytes: u64,
     ) {
-        let key = DownloadKey::of(&file);
+        let key = DownloadKey::of(&package);
         if self.index_of(&key).is_some() {
             self.resume(&key);
             return;
         }
-        self.push(file, licence, partial_bytes, DownloadState::Queued);
+        self.push(package, licence, partial_bytes, DownloadState::Queued);
         self.requests_changed = true;
     }
 
-    /// Adds, paused, the download of `file` that an earlier run of the app
-    /// left unfinished, with `partial_bytes` on disk: it waits for the user
-    /// to resume it. What the user asked has not changed.
+    /// Adds, paused, the download of `package` that an earlier run of the
+    /// app left unfinished, with `partial_bytes` on disk: it waits for the
+    /// user to resume it. What the user asked has not changed.
     pub(crate) fn restore(
         &mut self,
-        file: RemoteFile,
+        package: RemotePackage,
         licence: Option<String>,
         partial_bytes: u64,
     ) {
-        if self.index_of(&DownloadKey::of(&file)).is_none() {
-            self.push(file, licence, partial_bytes, DownloadState::Paused);
+        if self.index_of(&DownloadKey::of(&package)).is_none() {
+            self.push(package, licence, partial_bytes, DownloadState::Paused);
         }
     }
 
-    /// Adds the download of `file` at the end of the list, in `state`.
+    /// Adds the download of `package` at the end of the list, in `state`.
     fn push(
         &mut self,
-        file: RemoteFile,
+        package: RemotePackage,
         licence: Option<String>,
         partial_bytes: u64,
         state: DownloadState,
     ) {
-        let total = file.file.size_bytes();
+        let total = package.package.size_bytes();
         // More bytes on disk than the file has cannot be continued from:
         // the download starts again.
         let progress = DownloadProgress::new(partial_bytes, total)
@@ -368,7 +372,7 @@ impl DownloadQueue {
         self.entries.push(Entry {
             id,
             download: Download {
-                file,
+                package,
                 licence,
                 state,
                 progress,
@@ -379,9 +383,9 @@ impl DownloadQueue {
 
     /// Withdraws the download of `key`. The one whose bytes are arriving
     /// is asked to stop and delete them, and `None` is returned; any other
-    /// is withdrawn at once, and its file returned, for the caller to
-    /// delete what an earlier attempt left.
-    pub(crate) fn cancel(&mut self, key: &DownloadKey) -> Option<RemoteFile> {
+    /// is withdrawn at once, and its model returned, for the caller to
+    /// delete what an earlier attempt left of its files.
+    pub(crate) fn cancel(&mut self, key: &DownloadKey) -> Option<RemotePackage> {
         let index = self.index_of(key)?;
         let entry = self.entries.remove(index);
         self.changed = true;
@@ -395,8 +399,14 @@ impl DownloadQueue {
                 running.signal.cancel();
                 None
             }
-            None => Some(entry.download.file),
+            None => Some(entry.download.package),
         }
+    }
+
+    /// Whether the download `id` has left the list: the user cancelled
+    /// it, perhaps once its transfer had stopped looking at its signal.
+    pub(crate) fn is_withdrawn(&self, id: DownloadId) -> bool {
+        self.entries.iter().all(|entry| entry.id != id)
     }
 
     /// Notes that the transfer of the download `id` stopped without saying
@@ -444,23 +454,49 @@ impl DownloadQueue {
     fn index_of(&self, key: &DownloadKey) -> Option<usize> {
         self.entries
             .iter()
-            .position(|entry| DownloadKey::of(&entry.download.file) == *key)
+            .position(|entry| DownloadKey::of(&entry.download.package) == *key)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::{ModelFile, Sha256};
+    use libria_domain::{GitBlobSha1, ModelFile, ModelFormat, ModelPackage, Sha256};
 
     use super::*;
     use crate::ports::DownloadError;
 
     use DownloadState::{Downloading, Failed, Paused, Queued};
 
-    fn file(name: &str) -> RemoteFile {
-        RemoteFile {
+    /// The GGUF file `name`, of 4,000 bytes.
+    fn file(name: &str) -> RemotePackage {
+        let file =
+            ModelFile::new(name, 4_000, Sha256::from_hex(&"ab".repeat(32)).unwrap()).unwrap();
+        RemotePackage {
             repository: RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct-GGUF").unwrap(),
-            file: ModelFile::new(name, 4_000, Sha256::from_hex(&"ab".repeat(32)).unwrap()).unwrap(),
+            package: ModelPackage::new(ModelFormat::Gguf, vec![file]).unwrap(),
+        }
+    }
+
+    /// A safetensors model of two files: 6,000 bytes of weights and a
+    /// 500-byte configuration.
+    fn safetensors() -> RemotePackage {
+        let files = vec![
+            ModelFile::new(
+                "model.safetensors",
+                6_000,
+                Sha256::from_hex(&"ab".repeat(32)).unwrap(),
+            )
+            .unwrap(),
+            ModelFile::new(
+                "config.json",
+                500,
+                GitBlobSha1::from_hex(&"cd".repeat(20)).unwrap(),
+            )
+            .unwrap(),
+        ];
+        RemotePackage {
+            repository: RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct").unwrap(),
+            package: ModelPackage::new(ModelFormat::Safetensors, files).unwrap(),
         }
     }
 
@@ -484,7 +520,7 @@ mod tests {
             .downloads()
             .map(|download| {
                 (
-                    download.file().file.name().to_owned(),
+                    download.package().package.name().to_owned(),
                     download.state().clone(),
                 )
             })
@@ -500,7 +536,7 @@ mod tests {
     }
 
     fn started_name(job: Option<DownloadJob>) -> Option<String> {
-        job.map(|job| job.file.file.name().to_owned())
+        job.map(|job| job.package.package.name().to_owned())
     }
 
     #[test]
@@ -514,6 +550,25 @@ mod tests {
         assert_eq!(download.licence(), Some("apache-2.0"));
         assert_eq!(download.progress(), progress(1_500));
         assert!(!queue.is_downloading());
+    }
+
+    #[test]
+    fn a_model_of_several_files_is_one_download_counting_all_their_bytes() {
+        let mut queue = DownloadQueue::new();
+
+        queue.request(safetensors(), None, 2_500);
+
+        let download = queue.downloads().next().unwrap();
+        assert_eq!(
+            download.progress(),
+            DownloadProgress::new(2_500, 6_500).unwrap()
+        );
+        assert_eq!(
+            DownloadKey::of(&safetensors()).file_name,
+            "model.safetensors"
+        );
+        let job = queue.start_next().unwrap();
+        assert_eq!(job.package, safetensors());
     }
 
     #[test]

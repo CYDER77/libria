@@ -1,8 +1,9 @@
 <!--
-  The My models tab: the button that imports a file, the downloads not
-  ended, and the models on this computer, each with where it came from and
-  the buttons that use or remove it. The model in use cannot be removed,
-  nor one whose file is gone be used. Removing asks for a confirmation,
+  The My models tab: the buttons that import a GGUF file or a safetensors
+  model's folder, the downloads not ended, and the models on this
+  computer, each with its format, where it came from and the buttons that
+  use or remove it. The model in use cannot be removed, nor one whose file
+  or folder is gone be used. Removing asks for a confirmation,
   which the App shows.
 -->
 <script lang="ts">
@@ -50,6 +51,9 @@
 <div class="mine">
   <div class="actions">
     <button type="button" class="button" onclick={() => models.importFile()}>{m.importFile}</button>
+    <button type="button" class="button" onclick={() => models.importFolder()}>
+      {m.importFolder}
+    </button>
   </div>
 
   {#if models.error !== null}
@@ -88,6 +92,7 @@
             <div class="about">
               <div class="title">
                 <span class="name">{entry.name}</span>
+                <span class="badge">{m.formats[entry.format]}</span>
                 {#if inUse}
                   <span class="badge good">{m.inUse}</span>
                 {/if}
@@ -141,7 +146,9 @@
 
   .actions {
     display: flex;
+    flex-wrap: wrap;
     justify-content: flex-end;
+    gap: 0.5rem;
   }
 
   h2 {

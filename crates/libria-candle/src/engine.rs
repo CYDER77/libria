@@ -1,0 +1,309 @@
+use std::fmt;
+use std::num::NonZeroU32;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+
+use candle_core::safetensors::MmapedSafetensors;
+use candle_core::{Device, Tensor};
+use candle_nn::VarBuilder;
+use libria_application::ports::{InferenceEngine, InferenceError, SystemMemory};
+use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat};
+use tokenizers::Tokenizer;
+
+use crate::architecture::{Architecture, Model};
+use crate::chat_template::ChatTemplate;
+use crate::errors::{failure, from_candle};
+use crate::folder::{
+    CHAT_TEMPLATE, CONFIG, GENERATION_CONFIG, ModelFolder, TOKENIZER, TOKENIZER_CONFIG,
+};
+use crate::memory::{WeightsSize, check_fits, count, needed_bytes};
+use crate::stop_tokens::stop_tokens;
+use crate::{CandleSettings, device, generation, limits, sampling};
+
+/// Runs safetensors models with candle: the adapter behind the
+/// application's [`InferenceEngine`] port for models in Hugging Face's
+/// layout, a folder of files (ADR 0001).
+///
+/// Before a model loads, its folder is checked file by file and the memory
+/// it needs is compared with what the computer has to spare, through the
+/// [`SystemMemory`] port. Each reply re-reads the whole conversation, which
+/// is simple and always correct; reusing the previous reply's work is a
+/// later optimisation.
+pub struct CandleEngine {
+    settings: CandleSettings,
+    memory: Box<dyn SystemMemory + Send>,
+    loaded: Option<LoadedModel>,
+}
+
+impl CandleEngine {
+    /// An engine with no model loaded yet, which will run the models it
+    /// loads with `settings`, and ask `memory` how much the computer has to
+    /// spare before loading one.
+    pub fn new(settings: CandleSettings, memory: Box<dyn SystemMemory + Send>) -> Self {
+        Self {
+            settings,
+            memory,
+            loaded: None,
+        }
+    }
+}
+
+impl fmt::Debug for CandleEngine {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CandleEngine")
+            .field("settings", &self.settings)
+            .field("loaded_model", &self.loaded_model())
+            .finish_non_exhaustive()
+    }
+}
+
+impl InferenceEngine for CandleEngine {
+    /// Loads the model in the folder `model` names. Everything that can be
+    /// checked without the weights is checked first: the folder's files,
+    /// the architecture, the chat template, the tokenizer and the weights'
+    /// headers, so that such a refusal keeps the current model loaded.
+    /// Then the current model is unloaded, the memory the new one needs is
+    /// compared with what the computer has to spare, and its weights load:
+    /// if either fails, no model is loaded afterwards.
+    fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), InferenceError> {
+        match model.format() {
+            ModelFormat::Safetensors => {}
+            ModelFormat::Gguf => return Err(InferenceError::UnsupportedFormat),
+        }
+        let files = ModelFiles::read(model.path())?;
+        let context_size = limits::context_size(
+            self.settings.context_size,
+            files.architecture.trained_context(),
+        );
+        // The memory the current model takes is given back first, so that
+        // it counts as memory to spare.
+        self.loaded = None;
+        check_fits(
+            files.needed_bytes(context_size),
+            self.memory.available_bytes(),
+        )?;
+        self.loaded = Some(files.load(model, context_size)?);
+        Ok(())
+    }
+
+    /// Drops the model, which frees its memory.
+    fn unload_model(&mut self) {
+        self.loaded = None;
+    }
+
+    fn loaded_model(&self) -> Option<&ModelDescriptor> {
+        self.loaded.as_ref().map(|loaded| &loaded.descriptor)
+    }
+
+    fn generate(
+        &mut self,
+        messages: &[Message],
+        params: GenerationParams,
+        on_chunk: &mut dyn FnMut(&str) -> ControlFlow<()>,
+    ) -> Result<(), InferenceError> {
+        self.loaded
+            .as_mut()
+            .ok_or(InferenceError::NoModelLoaded)?
+            .generate(messages, params, on_chunk)
+    }
+}
+
+/// What a model folder holds, read and checked, its weights mapped into
+/// memory but not loaded yet.
+struct ModelFiles {
+    architecture: Architecture,
+    template: ChatTemplate,
+    tokenizer: Tokenizer,
+    stop_tokens: Vec<u32>,
+    weights: MmapedSafetensors,
+}
+
+impl ModelFiles {
+    /// Reads the model folder at `path` and checks every file of it, the
+    /// weights' headers included.
+    fn read(path: &Path) -> Result<Self, InferenceError> {
+        let folder = ModelFolder::open(path)?;
+        let config = folder.read(CONFIG)?;
+        let architecture = Architecture::from_config(&config)?;
+        let template = ChatTemplate::from_files(
+            &folder.read(TOKENIZER_CONFIG)?,
+            folder.read_optional(CHAT_TEMPLATE)?,
+        )?;
+        let tokenizer = Tokenizer::from_file(folder.path_of(TOKENIZER))
+            .map_err(|error| failure(&format!("{TOKENIZER} cannot be read"), error))?;
+        let eos_token = template
+            .eos_token()
+            .and_then(|token| tokenizer.token_to_id(token));
+        let generation_config = folder.read_optional(GENERATION_CONFIG)?;
+        let stop_tokens = stop_tokens(&config, generation_config.as_deref(), eos_token)?;
+        let weights = map_weights(folder.weights())?;
+        Ok(Self {
+            architecture,
+            template,
+            tokenizer,
+            stop_tokens,
+            weights,
+        })
+    }
+
+    /// The memory the model needs to load and to write a reply that fills
+    /// a window of `context_size` tokens.
+    fn needed_bytes(&self, context_size: NonZeroU32) -> u64 {
+        let mut weights = WeightsSize::default();
+        for (_, tensor) in self.weights.tensors() {
+            let elements = tensor.shape().iter().copied().map(count).product();
+            weights.add_tensor(elements, count(tensor.data().len()));
+        }
+        let dtype_bytes = count(self.architecture.dtype().size_in_bytes());
+        needed_bytes(
+            weights,
+            dtype_bytes,
+            self.architecture.attention(),
+            u64::from(context_size.get()),
+        )
+    }
+
+    /// Loads the weights, converted to the architecture's type, on the
+    /// device that runs the model.
+    fn load(
+        self,
+        descriptor: &ModelDescriptor,
+        context_size: NonZeroU32,
+    ) -> Result<LoadedModel, InferenceError> {
+        let device = device::device();
+        let weights = VarBuilder::from_backend(
+            Box::new(self.weights),
+            self.architecture.dtype(),
+            device.clone(),
+        );
+        let model = self
+            .architecture
+            .build(weights)
+            .map_err(from_candle("the weights cannot be loaded"))?;
+        Ok(LoadedModel {
+            descriptor: descriptor.clone(),
+            model,
+            device,
+            template: self.template,
+            tokenizer: self.tokenizer,
+            stop_tokens: self.stop_tokens,
+            context_size,
+        })
+    }
+}
+
+/// Maps the weights files into memory, which reads only their headers:
+/// the weights themselves are read as the model loads, and their pages
+/// stay the system's to drop.
+#[allow(unsafe_code)]
+fn map_weights(files: &[PathBuf]) -> Result<MmapedSafetensors, InferenceError> {
+    // SAFETY: a mapped file must not change while it is mapped, or what
+    // candle reads would change under it (and the process would stop with
+    // SIGBUS if the file shrank). The mapping lives only until the model
+    // has loaded, a few seconds; LibrIA never writes to a model's files
+    // once they are complete, and another program would have to rewrite
+    // them in those seconds. llama.cpp takes the same risk with GGUF
+    // files; ADR 0001 accepts it.
+    unsafe { MmapedSafetensors::multi(files) }.map_err(from_candle("the weights cannot be read"))
+}
+
+/// A model in memory, with what it needs to write replies, and the
+/// description it was loaded from.
+struct LoadedModel {
+    descriptor: ModelDescriptor,
+    model: Model,
+    device: Device,
+    template: ChatTemplate,
+    tokenizer: Tokenizer,
+    stop_tokens: Vec<u32>,
+    context_size: NonZeroU32,
+}
+
+impl LoadedModel {
+    fn generate(
+        &mut self,
+        messages: &[Message],
+        params: GenerationParams,
+        on_chunk: &mut dyn FnMut(&str) -> ControlFlow<()>,
+    ) -> Result<(), InferenceError> {
+        let prompt = self.prompt_tokens(messages)?;
+        let budget = limits::reply_budget(prompt.len(), self.context_size, params.max_tokens)?;
+        let Self {
+            model,
+            device,
+            tokenizer,
+            stop_tokens,
+            ..
+        } = self;
+        let mut sampler = sampling::sampler(params);
+        let mut next_token = |input: &[u32], position: usize| {
+            // candle runs the model's work on its own pool of threads, one
+            // per physical core, once inside this context.
+            device
+                .with_context(|| {
+                    let input = Tensor::new(input, device)?.unsqueeze(0)?;
+                    let scores = model
+                        .next_token_scores(&input, position)?
+                        .squeeze(0)?
+                        .squeeze(0)?;
+                    sampler.sample(&scores)
+                })
+                .map_err(from_candle("the model failed while writing"))
+        };
+        let decode = |tokens: &[u32]| {
+            tokenizer
+                .decode(tokens, true)
+                .map_err(|error| failure("the reply cannot be decoded", error))
+        };
+        let written = generation::write_reply(
+            &mut next_token,
+            &prompt,
+            budget,
+            stop_tokens,
+            &decode,
+            on_chunk,
+        );
+        // What the model kept of this reply would only take memory: the
+        // next one re-reads the whole conversation.
+        model.forget();
+        written
+    }
+
+    /// The tokens of the prompt the model reads for `messages`.
+    fn prompt_tokens(&self, messages: &[Message]) -> Result<Vec<u32>, InferenceError> {
+        let prompt = self.template.render(messages)?;
+        // The template writes markers such as `<|im_start|>`, which the
+        // tokenizer reads as the special tokens they stand for; it adds no
+        // start-of-text token of its own, since the template writes it
+        // when the model wants one.
+        let encoding = self
+            .tokenizer
+            .encode(prompt, false)
+            .map_err(|error| failure("the conversation cannot be tokenized", error))?;
+        let tokens = encoding.get_ids().to_vec();
+        if tokens.is_empty() {
+            return Err(InferenceError::EngineFailure(
+                "the chat template wrote an empty prompt".to_owned(),
+            ));
+        }
+        Ok(tokens)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // The rules every engine follows are checked by the `InferenceEngine`
+    // contract, in tests/contract.rs, and what candle's engine does beyond
+    // them on tiny models, in tests/engine.rs.
+    use super::*;
+
+    #[test]
+    fn the_engine_can_be_moved_to_another_thread() {
+        // The desktop app moves the engine to the engine thread that owns
+        // it, which needs the engine to be `Send`. This only compiles if it
+        // is.
+        fn assert_send<T: Send>() {}
+        assert_send::<CandleEngine>();
+    }
+}

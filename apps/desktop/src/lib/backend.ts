@@ -9,6 +9,7 @@ import type {
   DownloadView,
   GenerationStateChange,
   LocalModelView,
+  ModelFormat,
   RepositoryFiles,
   SearchPage,
   StartupProblem,
@@ -23,24 +24,29 @@ export interface Backend {
   startupProblem(): Promise<StartupProblem | null>
   /** Asks the user for a GGUF file; resolves with its path, or null if cancelled. */
   chooseModelFile(): Promise<string | null>
+  /** Asks the user for a safetensors model's folder; resolves with its path, or null if cancelled. */
+  chooseModelFolder(): Promise<string | null>
   /**
-   * Adds the GGUF file at `path` to the library where it is, once checked;
-   * resolves with its entry.
+   * Adds the GGUF file or safetensors folder at `path` to the library where
+   * it is, once checked; resolves with its entry.
    */
   importModel(path: string): Promise<LocalModelView>
   /** Loads the model of the library at `path`; resolves once it is loaded. */
   loadModel(path: string): Promise<void>
   /** Every model of the library, in the order they were added. */
   listModels(): Promise<LocalModelView[]>
-  /** Takes the model at `path` out of the library, deleting its file if downloaded. */
+  /** Takes the model at `path` out of the library, deleting its files if downloaded. */
   removeModel(path: string): Promise<void>
-  /** One page of the catalogue's repositories whose name contains `text`. */
-  searchModels(text: string, after: string | null): Promise<SearchPage>
-  /** The files of `repository`, smallest first. */
+  /**
+   * One page of the catalogue's repositories whose name contains `text`,
+   * offering a model in `format` (in either when null).
+   */
+  searchModels(text: string, format: ModelFormat | null, after: string | null): Promise<SearchPage>
+  /** The models of `repository`, smallest first. */
   listModelFiles(repository: string): Promise<RepositoryFiles>
   /** Every download not ended yet, in the order asked. */
   listDownloads(): Promise<DownloadView[]>
-  /** Queues the download of `file`, whose licence the user accepted. */
+  /** Queues the download of the model `file`, all its files, whose licence the user accepted. */
   startDownload(file: DownloadRequest): Promise<void>
   /** Pauses the download of `file` in `repository`. */
   pauseDownload(repository: string, file: string): Promise<void>

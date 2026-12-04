@@ -2,3 +2,5 @@ CLAUDE.md
 
 # Cargo build output
 /target/
+.mcp.json
+.agentsroom/

@@ -8,6 +8,7 @@
 
 pub mod conversation_repository;
 pub mod download_list;
+pub mod inference_engine;
 pub mod model_catalog;
 pub mod model_downloader;
 pub mod model_library;

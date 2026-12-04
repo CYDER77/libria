@@ -15,9 +15,21 @@ import {
   fileChoice,
   importedModel,
   remoteModel,
+  safetensorsChoice,
+  safetensorsRepository,
 } from './lib/testing/fake-backend'
 
-const QWEN = remoteModel('Qwen/Qwen2.5-0.5B-Instruct-GGUF', { downloads: 1_234_567 })
+const QWEN = remoteModel('Qwen/Qwen2.5-0.5B-Instruct-GGUF', {
+  downloads: 1_234_567,
+  architectures: [{ format: 'gguf', name: 'qwen2', support: 'supported' }],
+})
+/** GGUF models LibrIA cannot chat with: an architecture it does not know, an embedding model. */
+const INKLING = remoteModel('unsloth/Inkling-2-Mini-GGUF', {
+  architectures: [{ format: 'gguf', name: 'inkling2_loop', support: 'unsupported' }],
+})
+const EMBEDDING = remoteModel('nomic-ai/nomic-embed-text-v1.5-GGUF', {
+  architectures: [{ format: 'gguf', name: 'nomic-bert', support: 'not_chat' }],
+})
 const GATED = remoteModel('meta-llama/Llama-3.2-1B-Instruct-GGUF', {
   gated: true,
   licence: 'llama3.2',
@@ -33,7 +45,22 @@ const MEDIUM = fileChoice('qwen2.5-0.5b-instruct-q8_0.gguf', 700_000_000, {
 })
 const LARGE = fileChoice('qwen2.5-0.5b-instruct-f16.gguf', 1_300_000_000, {
   quantization: 'F16',
+  unquantized: true,
   memoryFit: 'too_large',
+  memoryNeeded: 1_600_000_000,
+})
+/** A safetensors model LibrIA runs, and one whose architecture it cannot run. */
+const QWEN_SAFETENSORS = safetensorsRepository('Qwen/Qwen2.5-1.5B-Instruct')
+const MAMBA = safetensorsRepository('state-spaces/mamba-130m-hf', {
+  architectures: [{ format: 'safetensors', name: 'mamba', support: 'unsupported' }],
+})
+/** The name a safetensors model is shown by: its repository's. */
+const QWEN_SAFETENSORS_NAME = 'Qwen2.5-1.5B-Instruct'
+const WEIGHTS = safetensorsChoice(990_000_000)
+/** Unquantized weights needing 12 GB, with 8 GB free. */
+const HEAVY = safetensorsChoice(10_000_000_000, {
+  memoryFit: 'too_large',
+  memoryNeeded: 12_000_000_000,
 })
 
 let backend: FakeBackend
@@ -121,7 +148,7 @@ describe('opening the models screen', () => {
     await userEvent.click(tab(en.models.discover))
 
     expect(await result(QWEN.repository)).toBeDefined()
-    expect(backend.searches).toEqual([{ text: '', after: null }])
+    expect(backend.searches).toEqual([{ text: '', format: null, after: null }])
   })
 
   it('opens My models from the empty state when the library has models', async () => {
@@ -190,9 +217,60 @@ describe('Discover', () => {
     await userEvent.type(screen.getByRole('searchbox', { name: en.models.search }), 'llama')
 
     await waitFor(() => expect(backend.searches).toHaveLength(2))
-    expect(backend.searches[1]).toEqual({ text: 'llama', after: null })
+    expect(backend.searches[1]).toEqual({ text: 'llama', format: null, after: null })
     expect(await screen.findByRole('heading', { name: en.models.results('llama') })).toBeDefined()
     expect(screen.queryByRole('button', { name: containing(QWEN.repository) })).toBeNull()
+  })
+
+  it('shows the formats each repository offers, and an architecture LibrIA cannot run', async () => {
+    backend.catalogue = [QWEN, QWEN_SAFETENSORS, MAMBA]
+    renderApp()
+    await openModels()
+
+    const gguf = await result(QWEN.repository)
+    const safetensors = await result(QWEN_SAFETENSORS.repository)
+    const mamba = await result(MAMBA.repository)
+
+    expect(gguf.textContent).toContain(en.models.formats.gguf)
+    expect(safetensors.textContent).toContain(en.models.formats.safetensors)
+    expect(safetensors.textContent).not.toContain(en.models.architectureUnsupported('qwen2'))
+    expect(mamba.textContent).toContain(en.models.architectureUnsupported('mamba'))
+  })
+
+  it('marks the GGUF models LibrIA cannot chat with, and names each architecture', async () => {
+    backend.catalogue = [QWEN, INKLING, EMBEDDING]
+    renderApp()
+    await openModels()
+
+    const qwen = await result(QWEN.repository)
+    const inkling = await result(INKLING.repository)
+    const embedding = await result(EMBEDDING.repository)
+
+    expect(qwen.textContent).toContain('qwen2')
+    expect(qwen.textContent).not.toContain(en.models.architectureUnsupported('qwen2'))
+    expect(qwen.textContent).not.toContain(en.models.notChat('qwen2'))
+    expect(inkling.textContent).toContain(en.models.architectureUnsupported('inkling2_loop'))
+    expect(embedding.textContent).toContain(en.models.notChat('nomic-bert'))
+  })
+
+  it('searches the format chosen, then every format again', async () => {
+    backend.catalogue = [QWEN, QWEN_SAFETENSORS]
+    renderApp()
+    await openModels()
+    await result(QWEN.repository)
+
+    await userEvent.click(screen.getByRole('radio', { name: en.models.formats.safetensors }))
+
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: containing(QWEN.repository) })).toBeNull(),
+    )
+    expect(backend.searches.at(-1)).toEqual({ text: '', format: 'safetensors', after: null })
+    expect(await result(QWEN_SAFETENSORS.repository)).toBeDefined()
+
+    await userEvent.click(screen.getByRole('radio', { name: en.models.allFormats }))
+
+    expect(await result(QWEN.repository)).toBeDefined()
+    expect(backend.searches.at(-1)).toEqual({ text: '', format: null, after: null })
   })
 
   it('says when no model matches', async () => {
@@ -234,7 +312,7 @@ describe('a repository', () => {
     renderApp()
     await openRepository()
 
-    expect(plain(screen.getByText(/1 GB/).textContent)).toBe(en.models.memoryHint('1 GB'))
+    expect(screen.getByText((text) => plain(text) === en.models.memoryHint('1 GB'))).toBeDefined()
     const small = fileRow(SMALL.name)
     expect(small.textContent).toContain('Q4_K_M')
     expect(plain(small.textContent)).toContain('400 MB')
@@ -285,6 +363,111 @@ describe('a repository', () => {
     expect(screen.getByRole('button', { name: containing(GATED.repository) })).toBeDefined()
   })
 
+  it('lists a safetensors model as one choice, named after its repository, with its files', async () => {
+    backend.catalogue = [QWEN_SAFETENSORS]
+    backend.repositoryFiles.set(QWEN_SAFETENSORS.repository, {
+      availableMemory: 8_000_000_000,
+      files: [WEIGHTS],
+    })
+    renderApp()
+    await openModels()
+    await userEvent.click(await result(QWEN_SAFETENSORS.repository))
+
+    await screen.findByText(QWEN_SAFETENSORS_NAME)
+    const row = fileRow(QWEN_SAFETENSORS_NAME)
+    expect(row.textContent).toContain(en.models.formats.safetensors)
+    expect(row.textContent).toContain(en.models.unquantized)
+    expect(row.textContent).toContain(en.models.fileCount(4))
+    expect(button(en.models.downloadNamed(QWEN_SAFETENSORS_NAME))).toBeDefined()
+    expect(screen.getByText(en.models.safetensorsSlower)).toBeDefined()
+  })
+
+  it('warns clearly when an unquantized model is too large for this machine', async () => {
+    backend.catalogue = [QWEN_SAFETENSORS]
+    backend.repositoryFiles.set(QWEN_SAFETENSORS.repository, {
+      availableMemory: 8_000_000_000,
+      files: [HEAVY],
+    })
+    renderApp()
+    await openModels()
+    await userEvent.click(await result(QWEN_SAFETENSORS.repository))
+
+    await screen.findByText(QWEN_SAFETENSORS_NAME)
+    expect(plain(fileRow(QWEN_SAFETENSORS_NAME).textContent)).toContain(
+      en.models.tooLargeUnquantized('12 GB', '8 GB'),
+    )
+  })
+
+  it('warns of an unquantized GGUF file too large as well, not of a quantized one', async () => {
+    const quantized = fileChoice('qwen2.5-0.5b-instruct-q8_0.gguf', 1_100_000_000, {
+      quantization: 'Q8_0',
+      memoryFit: 'too_large',
+      memoryNeeded: 1_320_000_000,
+    })
+    backend.repositoryFiles.set(QWEN.repository, {
+      availableMemory: 1_000_000_000,
+      files: [SMALL, quantized, LARGE],
+    })
+    renderApp()
+    await openRepository()
+
+    expect(plain(fileRow(LARGE.name).textContent)).toContain(
+      en.models.tooLargeUnquantized('1.6 GB', '1 GB'),
+    )
+    expect(plain(fileRow(quantized.name).textContent)).not.toContain(
+      en.models.tooLargeUnquantized('1.3 GB', '1 GB'),
+    )
+    expect(fileRow(quantized.name).textContent).toContain(en.models.fit.too_large)
+  })
+
+  it('warns that an architecture LibrIA cannot run would download but not load', async () => {
+    backend.catalogue = [MAMBA]
+    backend.repositoryFiles.set(MAMBA.repository, {
+      availableMemory: 8_000_000_000,
+      files: [WEIGHTS],
+    })
+    renderApp()
+    await openModels()
+    await userEvent.click(await result(MAMBA.repository))
+
+    await screen.findByText('mamba-130m-hf')
+    expect(fileRow('mamba-130m-hf').textContent).toContain(
+      en.models.architectureWarning.safetensors('mamba'),
+    )
+    expect(button(en.models.downloadNamed('mamba-130m-hf'))).toBeDefined()
+  })
+
+  it('warns that a GGUF file LibrIA cannot chat with would download in vain', async () => {
+    backend.catalogue = [QWEN, INKLING, EMBEDDING]
+    for (const model of [INKLING, EMBEDDING]) {
+      backend.repositoryFiles.set(model.repository, {
+        availableMemory: 1_000_000_000,
+        files: [SMALL],
+      })
+    }
+    renderApp()
+
+    await openRepository(INKLING.repository)
+    expect(fileRow(SMALL.name).textContent).toContain(
+      en.models.architectureWarning.gguf('inkling2_loop'),
+    )
+    await userEvent.click(button(en.models.backToResults))
+    await userEvent.click(await result(EMBEDDING.repository))
+    await screen.findByText(SMALL.name)
+    expect(fileRow(SMALL.name).textContent).toContain(en.models.notChatWarning('nomic-bert'))
+    expect(button(en.models.downloadNamed(SMALL.name))).toBeDefined()
+  })
+
+  it('warns of nothing for a GGUF model LibrIA runs', async () => {
+    renderApp()
+    await openRepository()
+
+    expect(fileRow(SMALL.name).textContent).not.toContain(
+      en.models.architectureWarning.gguf('qwen2'),
+    )
+    expect(fileRow(SMALL.name).textContent).not.toContain(en.models.notChatWarning('qwen2'))
+  })
+
   it('offers to resume what an earlier download left', async () => {
     backend.repositoryFiles.set(QWEN.repository, {
       availableMemory: 1_000_000_000,
@@ -317,8 +500,70 @@ describe('the licence', () => {
     )
     await userEvent.click(confirm)
 
-    expect(backend.downloadRequests.map(({ name }) => name)).toEqual([SMALL.name])
+    expect(backend.downloadRequests.map(({ files }) => files[0].name)).toEqual([SMALL.name])
     expect(screen.queryByRole('alertdialog')).toBeNull()
+  })
+
+  it('repeats the warnings of a model too large, of an architecture LibrIA cannot run', async () => {
+    backend.catalogue = [MAMBA]
+    backend.repositoryFiles.set(MAMBA.repository, {
+      availableMemory: 8_000_000_000,
+      files: [HEAVY],
+    })
+    renderApp()
+    await openModels()
+    await userEvent.click(await result(MAMBA.repository))
+
+    await userEvent.click(await screen.findByRole('button', { name: en.models.downloadNamed('mamba-130m-hf') }))
+
+    const dialog = screen.getByRole('alertdialog', {
+      name: en.models.licenceQuestion('mamba-130m-hf'),
+    })
+    expect(plain(dialog.textContent)).toContain(en.models.tooLargeUnquantized('12 GB', '8 GB'))
+    expect(dialog.textContent).toContain(en.models.architectureWarning.safetensors('mamba'))
+  })
+
+  it('repeats that LibrIA cannot chat with a GGUF model', async () => {
+    backend.catalogue = [EMBEDDING]
+    backend.repositoryFiles.set(EMBEDDING.repository, {
+      availableMemory: 1_000_000_000,
+      files: [SMALL],
+    })
+    renderApp()
+    await openRepository(EMBEDDING.repository)
+
+    await userEvent.click(button(en.models.downloadNamed(SMALL.name)))
+
+    const dialog = screen.getByRole('alertdialog')
+    expect(dialog.textContent).toContain(en.models.notChatWarning('nomic-bert'))
+  })
+
+  it('downloads every file of a safetensors model once accepted', async () => {
+    backend.catalogue = [QWEN_SAFETENSORS]
+    backend.repositoryFiles.set(QWEN_SAFETENSORS.repository, {
+      availableMemory: 8_000_000_000,
+      files: [WEIGHTS],
+    })
+    renderApp()
+    await openModels()
+    await userEvent.click(await result(QWEN_SAFETENSORS.repository))
+    await screen.findByText(QWEN_SAFETENSORS_NAME)
+
+    await download(QWEN_SAFETENSORS_NAME)
+
+    expect(backend.downloadRequests).toEqual([
+      {
+        repository: QWEN_SAFETENSORS.repository,
+        format: 'safetensors',
+        files: WEIGHTS.files,
+        licence: 'apache-2.0',
+      },
+    ])
+    await userEvent.click(tab(en.models.mine))
+    const downloads = screen.getByRole('region', { name: en.models.downloadsTitle })
+    expect(downloads.textContent).toContain(QWEN_SAFETENSORS_NAME)
+    expect(downloads.textContent).toContain(en.models.fileCount(4))
+    expect(button(en.models.pauseNamed(QWEN_SAFETENSORS_NAME))).toBeDefined()
   })
 
   it('is asked again for each download', async () => {
@@ -430,6 +675,8 @@ describe('a download', () => {
       {
         repository: QWEN.repository,
         file: SMALL.name,
+        format: 'gguf',
+        fileCount: 1,
         sizeBytes: SMALL.sizeBytes,
         downloadedBytes: 100_000_000,
         licence: QWEN.licence,
@@ -511,6 +758,20 @@ describe('My models', () => {
     expect(downloaded?.textContent).toContain(en.models.noLicence)
   })
 
+  it('shows the format of each model', async () => {
+    backend.library = [
+      importedModel('/home/user/models/a.gguf'),
+      downloadedModel(QWEN_SAFETENSORS.repository, 'model.safetensors'),
+    ]
+    renderApp()
+    await openModels(en.models.mine)
+
+    const gguf = (await screen.findByText('a.gguf')).closest('li')
+    const safetensors = screen.getByText(QWEN_SAFETENSORS_NAME).closest('li')
+    expect(gguf?.textContent).toContain(en.models.formats.gguf)
+    expect(safetensors?.textContent).toContain(en.models.formats.safetensors)
+  })
+
   it('uses a model: loads it and goes back to the conversations', async () => {
     backend.library = [importedModel('/home/user/models/a.gguf')]
     renderApp()
@@ -585,6 +846,18 @@ describe('My models', () => {
     await userEvent.click(button(en.models.importFile))
 
     expect(await screen.findByText('qwen2.5-0.5b-instruct-q4_k_m.gguf')).toBeDefined()
+    expect(backend.loads).toEqual([])
+  })
+
+  it('imports a safetensors model\'s folder without loading it', async () => {
+    renderApp()
+    await openModels(en.models.mine)
+
+    await userEvent.click(button(en.models.importFolder))
+
+    const row = (await screen.findByText('Qwen2.5-0.5B-Instruct')).closest('li')
+    expect(row?.textContent).toContain(en.models.formats.safetensors)
+    expect(backend.imports).toEqual([backend.folderAnswer])
     expect(backend.loads).toEqual([])
   })
 

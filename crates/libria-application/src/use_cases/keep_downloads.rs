@@ -4,14 +4,15 @@
 
 use libria_domain::{LocalModel, ModelOrigin};
 
+use super::download::bytes_on_disk;
 use crate::ApplicationError;
 use crate::downloads::{DownloadKey, DownloadQueue};
 use crate::ports::{DownloadList, ModelDownloader, ModelLibrary, SavedDownload};
 
 /// Use case: keeps the downloads of `queue` in `list` when one was asked
 /// for or left the queue since the last call, so that closing the app
-/// does not lose them. Their progress needs no writing: the partial files
-/// on disk hold it.
+/// does not lose them. Their progress needs no writing: the files on disk
+/// hold it.
 pub fn keep_downloads(
     queue: &mut DownloadQueue,
     list: &mut dyn DownloadList,
@@ -22,7 +23,7 @@ pub fn keep_downloads(
     let downloads: Vec<SavedDownload> = queue
         .downloads()
         .map(|download| SavedDownload {
-            file: download.file().clone(),
+            package: download.package().clone(),
             licence: download.licence().map(str::to_owned),
         })
         .collect();
@@ -31,7 +32,7 @@ pub fn keep_downloads(
 }
 
 /// Use case, run as the app starts: puts back in `queue` the downloads
-/// kept in `list`, paused, with the bytes their partial files hold. None
+/// kept in `list`, paused, with the bytes their files hold on disk. None
 /// starts by itself: the app goes online only when the user asks. A
 /// download whose model is in the library already is forgotten.
 pub fn restore_downloads(
@@ -46,14 +47,8 @@ pub fn restore_downloads(
         .into_iter()
         .partition(|download| is_in_library(download, &models));
     for download in &unfinished {
-        // A partial file that cannot be measured counts as none: resuming
-        // the download will say what is wrong.
-        let partial_bytes = downloader.partial_size(&download.file).unwrap_or(0);
-        queue.restore(
-            download.file.clone(),
-            download.licence.clone(),
-            partial_bytes,
-        );
+        let on_disk = bytes_on_disk(downloader, &download.package);
+        queue.restore(download.package.clone(), download.licence.clone(), on_disk);
     }
     if !done.is_empty() {
         list.replace(&unfinished)?;
@@ -61,11 +56,11 @@ pub fn restore_downloads(
     Ok(())
 }
 
-/// Whether one of `models` was downloaded from the file of `download`.
+/// Whether one of `models` was downloaded as the model of `download`.
 fn is_in_library(download: &SavedDownload, models: &[LocalModel]) -> bool {
-    let key = DownloadKey::of(&download.file);
+    let key = DownloadKey::of(&download.package);
     models.iter().any(|model| match model.origin() {
-        ModelOrigin::Downloaded { file, .. } => DownloadKey::of(file) == key,
+        ModelOrigin::Downloaded { package, .. } => DownloadKey::of(package) == key,
         ModelOrigin::Imported => false,
     })
 }
@@ -75,7 +70,8 @@ mod tests {
     use std::path::PathBuf;
 
     use libria_domain::{
-        DownloadProgress, LocalModel, ModelFile, RemoteFile, RepositoryId, Sha256, Timestamp,
+        DownloadProgress, LocalModel, ModelFile, ModelFormat, ModelPackage, RemotePackage,
+        RepositoryId, Sha256, Timestamp,
     };
 
     use super::*;
@@ -83,16 +79,19 @@ mod tests {
     use crate::fakes::{FakeDownloadList, FakeModelDownloader, FakeModelLibrary};
     use crate::ports::SavedDownload;
 
-    fn remote_file(name: &str) -> RemoteFile {
-        RemoteFile {
+    /// The GGUF file `name`, of 4,000 bytes.
+    fn remote_file(name: &str) -> RemotePackage {
+        let file =
+            ModelFile::new(name, 4_000, Sha256::from_hex(&"ab".repeat(32)).unwrap()).unwrap();
+        RemotePackage {
             repository: RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct-GGUF").unwrap(),
-            file: ModelFile::new(name, 4_000, Sha256::from_hex(&"ab".repeat(32)).unwrap()).unwrap(),
+            package: ModelPackage::new(ModelFormat::Gguf, vec![file]).unwrap(),
         }
     }
 
     fn saved(name: &str, licence: Option<&str>) -> SavedDownload {
         SavedDownload {
-            file: remote_file(name),
+            package: remote_file(name),
             licence: licence.map(str::to_owned),
         }
     }
@@ -103,7 +102,7 @@ mod tests {
             .downloads()
             .map(|download| {
                 (
-                    download.file().file.name().to_owned(),
+                    download.package().package.name().to_owned(),
                     download.state().clone(),
                     download.progress().downloaded_bytes(),
                 )
@@ -167,8 +166,8 @@ mod tests {
             saved("a.gguf", Some("apache-2.0")),
             saved("b.gguf", None),
         ]);
-        let downloader =
-            FakeModelDownloader::default().with_partial_file(&remote_file("a.gguf"), 1_500);
+        let a = remote_file("a.gguf").files().next().unwrap();
+        let downloader = FakeModelDownloader::default().with_partial_file(&a, 1_500);
 
         restore_downloads(
             &mut queue,

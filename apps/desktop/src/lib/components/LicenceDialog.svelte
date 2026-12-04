@@ -1,10 +1,12 @@
 <!--
-  Asked before every download: the file, its size and whether it fits in
-  memory, the licence its repository declares with a link to the model's
-  page, the reminder that LibrIA's own licence does not cover models, and
-  a box the user must tick before Download can be clicked. A repository
-  with restricted access gets a warning: the download will likely be
-  refused. Like ConfirmDialog, the rest of the window is inert meanwhile
+  Asked before every download: the model, its format, its size and whether
+  it fits in memory, the licence its repository declares with a link to
+  the model's page, the reminder that LibrIA's own licence does not cover
+  models, and a box the user must tick before Download can be clicked. A
+  repository with restricted access gets a warning: the download will
+  likely be refused. So do an unquantized model too large for the free
+  memory and a model LibrIA cannot chat with, as on the repository's
+  page: the user may still download them. Like ConfirmDialog, the rest of the window is inert meanwhile
   (App.svelte); the focus starts on Cancel, and Escape or a click beside it
   cancels.
 -->
@@ -12,19 +14,25 @@
   import type { FileChoice, RemoteModelView } from '../api'
   import { i18n } from '../i18n'
   import { formatBytes } from '../models/format'
+  import { choiceName } from '../models/names'
+  import { architectureWarning, tooLargeUnquantized } from '../models/warnings'
 
   interface Props {
     model: RemoteModelView
     file: FileChoice
+    /** The free memory the hints are for; null when the system did not say. */
+    availableMemory: number | null
     /** Called once the user has accepted the licence and confirmed. */
     onConfirm: () => void
     onCancel: () => void
     onOpenLink: (url: string) => void
   }
 
-  let { model, file, onConfirm, onCancel, onOpenLink }: Props = $props()
+  let { model, file, availableMemory, onConfirm, onCancel, onOpenLink }: Props = $props()
 
   const m = $derived(i18n.m.models)
+  const locale = $derived(i18n.locale)
+  const cannotChat = $derived(architectureWarning(model, file, m))
   let accepted = $state(false)
 
   /** Focuses Cancel as the dialog opens; gives the focus back to what had it once closed. */
@@ -69,13 +77,28 @@
     tabindex="-1"
     {onkeydown}
   >
-    <h2 id="licence-question">{m.licenceQuestion(file.name)}</h2>
+    <h2 id="licence-question">{m.licenceQuestion(choiceName(model.repository, file))}</h2>
     <p class="facts">
-      <span>{formatBytes(file.sizeBytes, i18n.locale)}</span>
+      <span>{m.formats[file.format]}</span>
+      <span>· {formatBytes(file.sizeBytes, locale)}</span>
+      {#if file.files.length > 1}
+        <span>· {m.fileCount(file.files.length)}</span>
+      {/if}
       {#if file.memoryFit !== null}
         <span>· {m.fit[file.memoryFit]}</span>
       {/if}
     </p>
+    {#if tooLargeUnquantized(file) && availableMemory !== null}
+      <p class="danger">
+        {m.tooLargeUnquantized(
+          formatBytes(file.memoryNeeded, locale),
+          formatBytes(availableMemory, locale),
+        )}
+      </p>
+    {/if}
+    {#if cannotChat !== null}
+      <p class="danger">{cannotChat}</p>
+    {/if}
 
     {#if model.licence !== null}
       <p>
@@ -163,7 +186,18 @@
 
   .facts {
     display: flex;
+    flex-wrap: wrap;
     gap: 0.35rem;
+  }
+
+  .danger {
+    padding: 0.5rem 0.75rem;
+    border: 1px solid var(--danger-border);
+    border-left: 3px solid var(--danger);
+    border-radius: var(--radius);
+    background: var(--danger-bg);
+    color: var(--danger);
+    font-weight: 500;
   }
 
   .warning {

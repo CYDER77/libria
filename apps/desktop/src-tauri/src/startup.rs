@@ -203,8 +203,8 @@ mod tests {
         ConversationRepository, DownloadList, ModelLibrary, SavedDownload,
     };
     use libria_domain::{
-        Conversation, ConversationId, LocalModel, ModelFile, RemoteFile, RepositoryId, Sha256,
-        Timestamp,
+        Conversation, ConversationId, LocalModel, ModelFile, ModelFormat, ModelPackage, RemoteFile,
+        RemotePackage, RepositoryId, Sha256, Timestamp,
     };
     use tempfile::TempDir;
     use uuid::Uuid;
@@ -258,8 +258,13 @@ mod tests {
     #[test]
     fn the_library_is_kept_in_the_same_database_as_the_conversations() {
         let data_folder = TempDir::new().unwrap();
-        let model = LocalModel::imported("/home/me/llama.gguf", 64, Timestamp::from_unix_millis(0))
-            .unwrap();
+        let model = LocalModel::imported(
+            "/home/me/llama.gguf",
+            64,
+            ModelFormat::Gguf,
+            Timestamp::from_unix_millis(0),
+        )
+        .unwrap();
 
         let mut storage = open_storage(data_folder.path()).unwrap();
         storage.library.add(&model).unwrap();
@@ -289,8 +294,12 @@ mod tests {
     }
 
     fn saved() -> SavedDownload {
+        let file = remote_file();
         SavedDownload {
-            file: remote_file(),
+            package: RemotePackage {
+                repository: file.repository,
+                package: ModelPackage::new(ModelFormat::Gguf, vec![file.file]).unwrap(),
+            },
             licence: Some("apache-2.0".to_owned()),
         }
     }
@@ -316,8 +325,13 @@ mod tests {
                 Timestamp::from_unix_millis(0),
             )
             .unwrap();
-        let gone = LocalModel::imported("/media/usb/gone.gguf", 64, Timestamp::from_unix_millis(0))
-            .unwrap();
+        let gone = LocalModel::imported(
+            "/media/usb/gone.gguf",
+            64,
+            ModelFormat::Gguf,
+            Timestamp::from_unix_millis(0),
+        )
+        .unwrap();
         library.add(&gone).unwrap();
 
         let log = log_of(|| check_library(&mut library));
@@ -343,7 +357,7 @@ mod tests {
 
         discard_abandoned_downloads(&mut downloader, &mut list, &clock);
 
-        assert_eq!(downloader.bytes_on_disk(&file), 0);
+        assert_eq!(downloader.bytes_on_disk(&file), Ok(0));
         assert_eq!(list.load(), Ok(vec![]));
     }
 

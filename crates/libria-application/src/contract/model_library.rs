@@ -13,13 +13,16 @@
 
 use std::path::{Path, PathBuf};
 
-use libria_domain::{LocalModel, ModelFile, RemoteFile, RepositoryId, Sha256, Timestamp};
+use libria_domain::{
+    GitBlobSha1, LocalModel, ModelFile, ModelFormat, ModelPackage, RemotePackage, RepositoryId,
+    Sha256, Timestamp,
+};
 
 use crate::ports::{LibraryError, ModelLibrary};
 
 /// What a library under contract lets the rules do with the disk it looks
-/// at: put a file there, take one away behind the library's back, as the
-/// user could, and see whether one is there.
+/// at: put a file there, take a file or a folder away behind the
+/// library's back, as the user could, and see whether one is there.
 pub trait LibraryDisk {
     /// Writes a file holding `content` under `name`, which may include
     /// folders, made as needed, and gives its path. Writing a name again
@@ -29,8 +32,15 @@ pub trait LibraryDisk {
     /// Deletes the file at `path` without telling the library.
     fn delete_file(&mut self, path: &Path);
 
+    /// Deletes the folder at `path`, and everything in it, without telling
+    /// the library.
+    fn delete_folder(&mut self, path: &Path);
+
     /// Whether a file is at `path`.
     fn file_exists(&self, path: &Path) -> bool;
+
+    /// Whether a folder is at `path`.
+    fn folder_exists(&self, path: &Path) -> bool;
 }
 
 /// Writes one `#[test]` per rule of the [`ModelLibrary`] contract, each run
@@ -58,13 +68,19 @@ macro_rules! model_library_contract {
             a_file_imported_twice_is_in_the_library_once,
             importing_a_file_that_does_not_exist_is_not_found_and_adds_nothing,
             importing_a_file_that_is_not_gguf_is_unsupported_and_adds_nothing,
+            an_imported_safetensors_folder_enters_the_library_with_the_size_of_its_files,
+            importing_a_folder_that_holds_no_safetensors_model_is_unsupported,
             removing_a_downloaded_model_deletes_its_file,
+            removing_a_downloaded_safetensors_model_deletes_its_files_and_its_folder,
+            removing_a_downloaded_safetensors_model_keeps_the_other_files_of_its_folder,
             removing_an_imported_model_keeps_the_user_s_file,
+            removing_an_imported_folder_keeps_the_user_s_files,
             removing_a_model_leaves_the_others,
             removing_a_downloaded_model_whose_file_is_gone_is_not_an_error,
             removing_a_path_that_is_not_in_the_library_is_not_found,
             reconciling_marks_a_model_whose_file_was_deleted_as_missing,
             reconciling_finds_a_file_that_came_back,
+            reconciling_marks_a_safetensors_model_whose_folder_is_gone_as_missing,
         );
     };
     (@rules $new_library:expr; $($rule:ident),+ $(,)?) => {
@@ -91,17 +107,73 @@ fn gguf_content(size: usize) -> Vec<u8> {
     content
 }
 
-/// A file of the catalogue, of `size_bytes` bytes.
-fn remote_file(name: &str, size_bytes: u64) -> RemoteFile {
-    RemoteFile {
+/// A GGUF file of the catalogue, of `size_bytes` bytes.
+fn remote_file(name: &str, size_bytes: u64) -> RemotePackage {
+    let file = ModelFile::new(
+        name,
+        size_bytes,
+        Sha256::from_hex(&"ab".repeat(32)).unwrap(),
+    )
+    .unwrap();
+    RemotePackage {
         repository: RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct-GGUF").unwrap(),
-        file: ModelFile::new(
-            name,
-            size_bytes,
-            Sha256::from_hex(&"ab".repeat(32)).unwrap(),
-        )
-        .unwrap(),
+        package: ModelPackage::new(ModelFormat::Gguf, vec![file]).unwrap(),
     }
+}
+
+/// The files of a small safetensors model: each one's name and content.
+const SAFETENSORS_FILES: [(&str, &[u8]); 4] = [
+    (
+        "model.safetensors",
+        b"weights, as many bytes as a model has",
+    ),
+    ("config.json", b"{\"model_type\": \"qwen2\"}"),
+    ("tokenizer.json", b"{\"model\": {}}"),
+    ("tokenizer_config.json", b"{}"),
+];
+
+/// The size of [`SAFETENSORS_FILES`], all together.
+fn safetensors_size() -> u64 {
+    SAFETENSORS_FILES
+        .iter()
+        .map(|(_, content)| content.len() as u64)
+        .sum()
+}
+
+/// The safetensors model of [`SAFETENSORS_FILES`], as the catalogue lists
+/// it.
+fn safetensors_package() -> RemotePackage {
+    let blob = GitBlobSha1::from_hex(&"cd".repeat(20)).unwrap();
+    let files = SAFETENSORS_FILES
+        .iter()
+        .map(|(name, content)| ModelFile::new(name, content.len() as u64, blob.clone()).unwrap())
+        .collect();
+    RemotePackage {
+        repository: RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct").unwrap(),
+        package: ModelPackage::new(ModelFormat::Safetensors, files).unwrap(),
+    }
+}
+
+/// Writes the files of [`SAFETENSORS_FILES`] in the folder `folder`, and
+/// gives the folder's path.
+fn write_safetensors_folder(library: &mut impl LibraryDisk, folder: &str) -> PathBuf {
+    let mut written = PathBuf::new();
+    for (name, content) in SAFETENSORS_FILES {
+        written = library.write_file(&format!("{folder}/{name}"), content);
+    }
+    written.parent().unwrap().to_owned()
+}
+
+/// Writes a safetensors model's files in the folder `folder`, and adds
+/// the folder to the library as a model downloaded from the catalogue.
+fn download_safetensors(
+    library: &mut (impl ModelLibrary + LibraryDisk),
+    folder: &str,
+) -> LocalModel {
+    let path = write_safetensors_folder(library, folder);
+    let model = LocalModel::downloaded(path, safetensors_package(), None, at(1_000)).unwrap();
+    library.add(&model).unwrap();
+    model
 }
 
 /// A model downloaded to `path` from a file of `size_bytes` bytes, under
@@ -145,9 +217,9 @@ pub fn a_new_library_holds_no_model(library: impl ModelLibrary + LibraryDisk) {
     assert_eq!(library.list(), Ok(vec![]));
 }
 
-/// An added model is listed as it was given: its path, size, origin
-/// (repository, file name, SHA-256 and licence for a download), the time
-/// it was added, and whether its file is missing.
+/// An added model is listed as it was given: its path, format, size,
+/// origin (repository, each file's name, size and checksum, and licence
+/// for a download), the time it was added, and whether it is missing.
 pub fn an_added_model_is_listed_with_all_it_carries(mut library: impl ModelLibrary + LibraryDisk) {
     let downloaded = downloaded_at(Path::new("/models/qwen.gguf"), 491_400_032, 1_000);
     let without_licence = LocalModel::downloaded(
@@ -157,17 +229,36 @@ pub fn an_added_model_is_listed_with_all_it_carries(mut library: impl ModelLibra
         at(1_500),
     )
     .unwrap();
-    let mut imported = LocalModel::imported("/home/me/llama.gguf", 4_000, at(2_000)).unwrap();
+    let folder = LocalModel::downloaded(
+        "/models/Qwen/Qwen2.5-0.5B-Instruct",
+        safetensors_package(),
+        Some("apache-2.0".to_owned()),
+        at(1_700),
+    )
+    .unwrap();
+    let mut imported =
+        LocalModel::imported("/home/me/llama.gguf", 4_000, ModelFormat::Gguf, at(2_000)).unwrap();
     imported.set_missing(true);
+    let imported_folder = LocalModel::imported(
+        "/home/me/Qwen2.5-0.5B-Instruct",
+        990_000_000,
+        ModelFormat::Safetensors,
+        at(2_500),
+    )
+    .unwrap();
+    let models = [
+        downloaded,
+        without_licence,
+        folder,
+        imported,
+        imported_folder,
+    ];
 
-    for model in [&downloaded, &without_licence, &imported] {
+    for model in &models {
         library.add(model).unwrap();
     }
 
-    assert_eq!(
-        library.list(),
-        Ok(vec![downloaded, without_licence, imported])
-    );
+    assert_eq!(library.list(), Ok(models.to_vec()));
 }
 
 /// The list keeps the order in which the models were added.
@@ -214,7 +305,7 @@ pub fn an_imported_file_enters_the_library_where_it_is_with_its_size(
 
     assert_eq!(
         model,
-        LocalModel::imported(path.clone(), 100, at(5_000)).unwrap()
+        LocalModel::imported(path.clone(), 100, ModelFormat::Gguf, at(5_000)).unwrap()
     );
     assert_eq!(library.list(), Ok(vec![model]));
     assert!(library.file_exists(&path));
@@ -267,6 +358,51 @@ pub fn importing_a_file_that_is_not_gguf_is_unsupported_and_adds_nothing(
     assert_eq!(library.list(), Ok(vec![]));
 }
 
+/// Importing a folder that holds a safetensors model adds it where it is,
+/// as a safetensors model whose size is that of the files in it, and
+/// leaves its files in place.
+pub fn an_imported_safetensors_folder_enters_the_library_with_the_size_of_its_files(
+    mut library: impl ModelLibrary + LibraryDisk,
+) {
+    let folder = write_safetensors_folder(&mut library, "Models/Qwen2.5-0.5B-Instruct");
+
+    let model = library.import(&folder, at(5_000)).unwrap();
+
+    assert_eq!(
+        model,
+        LocalModel::imported(
+            folder.clone(),
+            safetensors_size(),
+            ModelFormat::Safetensors,
+            at(5_000)
+        )
+        .unwrap()
+    );
+    assert_eq!(library.list(), Ok(vec![model]));
+    assert!(library.file_exists(&folder.join("model.safetensors")));
+}
+
+/// Importing a folder that lacks a safetensors model's configuration or
+/// weights fails with [`LibraryError::UnsupportedFormat`], adds nothing,
+/// and leaves the folder alone.
+pub fn importing_a_folder_that_holds_no_safetensors_model_is_unsupported(
+    mut library: impl ModelLibrary + LibraryDisk,
+) {
+    let readme = library.write_file("Models/notes/README.md", b"# Notes");
+    let weights = library.write_file("Models/no-config/model.safetensors", b"weights");
+
+    for folder in [readme.parent().unwrap(), weights.parent().unwrap()] {
+        assert_eq!(
+            library.import(folder, at(5_000)),
+            Err(LibraryError::UnsupportedFormat),
+            "{}",
+            folder.display()
+        );
+    }
+    assert_eq!(library.list(), Ok(vec![]));
+    assert!(library.file_exists(&weights));
+}
+
 /// Removing a downloaded model deletes its file: the library wrote it.
 pub fn removing_a_downloaded_model_deletes_its_file(mut library: impl ModelLibrary + LibraryDisk) {
     let model = download(&mut library, "models/qwen.gguf");
@@ -275,6 +411,41 @@ pub fn removing_a_downloaded_model_deletes_its_file(mut library: impl ModelLibra
 
     assert_eq!(library.list(), Ok(vec![]));
     assert!(!library.file_exists(model.path()));
+}
+
+/// Removing a downloaded safetensors model deletes each of its files, then
+/// its folder, left empty.
+pub fn removing_a_downloaded_safetensors_model_deletes_its_files_and_its_folder(
+    mut library: impl ModelLibrary + LibraryDisk,
+) {
+    let model = download_safetensors(&mut library, "models/Qwen/Qwen2.5-0.5B-Instruct");
+
+    library.remove(model.path()).unwrap();
+
+    assert_eq!(library.list(), Ok(vec![]));
+    for (name, _) in SAFETENSORS_FILES {
+        assert!(!library.file_exists(&model.path().join(name)), "{name}");
+    }
+    assert!(!library.folder_exists(model.path()));
+}
+
+/// Removing a downloaded safetensors model deletes only the files the
+/// library wrote for it: another file of its folder, such as a GGUF file
+/// of the same repository, stays, and so does the folder.
+pub fn removing_a_downloaded_safetensors_model_keeps_the_other_files_of_its_folder(
+    mut library: impl ModelLibrary + LibraryDisk,
+) {
+    let model = download_safetensors(&mut library, "models/Qwen/Qwen2.5-0.5B-Instruct");
+    let gguf = library.write_file(
+        "models/Qwen/Qwen2.5-0.5B-Instruct/qwen-q4_k_m.gguf",
+        &gguf_content(64),
+    );
+
+    library.remove(model.path()).unwrap();
+
+    assert!(!library.file_exists(&model.path().join("model.safetensors")));
+    assert!(library.file_exists(&gguf));
+    assert!(library.folder_exists(model.path()));
 }
 
 /// Removing an imported model takes it out of the library and leaves its
@@ -288,6 +459,22 @@ pub fn removing_an_imported_model_keeps_the_user_s_file(
 
     assert_eq!(library.list(), Ok(vec![]));
     assert!(library.file_exists(model.path()));
+}
+
+/// Removing an imported safetensors folder takes it out of the library and
+/// leaves the folder and its files on disk: they are the user's.
+pub fn removing_an_imported_folder_keeps_the_user_s_files(
+    mut library: impl ModelLibrary + LibraryDisk,
+) {
+    let folder = write_safetensors_folder(&mut library, "Models/Qwen2.5-0.5B-Instruct");
+    let model = library.import(&folder, at(5_000)).unwrap();
+
+    library.remove(model.path()).unwrap();
+
+    assert_eq!(library.list(), Ok(vec![]));
+    for (name, _) in SAFETENSORS_FILES {
+        assert!(library.file_exists(&folder.join(name)), "{name}");
+    }
 }
 
 /// Removing a model leaves the others, and their files, as they were.
@@ -364,5 +551,23 @@ pub fn reconciling_finds_a_file_that_came_back(mut library: impl ModelLibrary + 
 
     library.reconcile().unwrap();
 
+    assert_eq!(library.list(), Ok(vec![model]));
+}
+
+/// Reconciling marks as missing a safetensors model whose folder is gone,
+/// and finds it again once the folder is back.
+pub fn reconciling_marks_a_safetensors_model_whose_folder_is_gone_as_missing(
+    mut library: impl ModelLibrary + LibraryDisk,
+) {
+    let folder = write_safetensors_folder(&mut library, "Drive/Qwen2.5-0.5B-Instruct");
+    let model = library.import(&folder, at(5_000)).unwrap();
+    library.delete_folder(&folder);
+
+    library.reconcile().unwrap();
+    let while_gone = library.list().unwrap()[0].is_missing();
+    write_safetensors_folder(&mut library, "Drive/Qwen2.5-0.5B-Instruct");
+    library.reconcile().unwrap();
+
+    assert!(while_gone);
     assert_eq!(library.list(), Ok(vec![model]));
 }

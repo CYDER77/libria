@@ -27,6 +27,7 @@
 //! # }
 //! ```
 
+mod architecture;
 mod backend;
 mod chat;
 mod engine;
@@ -40,5 +41,6 @@ mod settings;
 mod test_files;
 mod utf8;
 
+pub use architecture::{NOT_CHAT_ARCHITECTURES, SUPPORTED_ARCHITECTURES};
 pub use engine::LlamaEngine;
 pub use settings::LlamaSettings;

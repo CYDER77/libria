@@ -13,13 +13,19 @@ pub fn list_local_models(library: &dyn ModelLibrary) -> Result<Vec<LocalModel>, 
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::Timestamp;
+    use libria_domain::{ModelFormat, Timestamp};
 
     use super::*;
     use crate::fakes::FakeModelLibrary;
 
     fn model(path: &str, added_at: i64) -> LocalModel {
-        LocalModel::imported(path, 64, Timestamp::from_unix_millis(added_at)).unwrap()
+        LocalModel::imported(
+            path,
+            64,
+            ModelFormat::Gguf,
+            Timestamp::from_unix_millis(added_at),
+        )
+        .unwrap()
     }
 
     #[test]

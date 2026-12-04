@@ -28,7 +28,9 @@ use libria_application::ports::{
 };
 use libria_application::queue::{GenerationQueue, StateChange};
 use libria_application::use_cases::{self, ReplyJob, WrittenReply};
-use libria_domain::{ConversationId, DownloadProgress, GenerationParams, LocalModel, RemoteFile};
+use libria_domain::{
+    ConversationId, DownloadProgress, GenerationParams, LocalModel, RemotePackage,
+};
 
 use crate::error_code::code_of;
 use crate::pacing::{PROGRESS_INTERVAL, ProgressPacer};
@@ -150,7 +152,7 @@ enum Request {
 /// What the user asks of the downloads.
 enum DownloadAction {
     Start {
-        file: RemoteFile,
+        package: RemotePackage,
         licence: Option<String>,
     },
     Pause(DownloadKey),
@@ -318,16 +320,17 @@ impl ChatWorker {
         self.ask(|answer| Request::ListDownloads { answer })
     }
 
-    /// Queues the download of `file`, of a repository published under
-    /// `licence`, which the user accepted; or resumes it when it is paused
-    /// or failed. Returns at once: the file is fetched on the transfer
-    /// thread, one at a time, and enters the library once complete.
+    /// Queues the download of the model `package`, of a repository
+    /// published under `licence`, which the user accepted; or resumes it
+    /// when it is paused or failed. Returns at once: its files are fetched
+    /// on the transfer thread, one at a time, and the model enters the
+    /// library once all of them are complete.
     pub fn start_download(
         &self,
-        file: RemoteFile,
+        package: RemotePackage,
         licence: Option<String>,
     ) -> Result<(), ErrorCode> {
-        self.download(DownloadAction::Start { file, licence })
+        self.download(DownloadAction::Start { package, licence })
     }
 
     /// Pauses the download of `key`, keeping what arrived.
@@ -512,7 +515,7 @@ impl Coordinator {
             Request::ModelLoaded { outcome, answer } => {
                 self.queue.end_model_load();
                 if outcome.is_err() {
-                    // A failed load may have freed the model before it.
+                    // A refused load leaves no model, not even the one before.
                     self.model_path = None;
                 }
                 let _ = answer.send(outcome.map_err(code_of));
@@ -637,11 +640,11 @@ impl Coordinator {
 
     fn act_on_download(&mut self, action: DownloadAction) -> Result<(), ErrorCode> {
         match action {
-            DownloadAction::Start { file, licence } => {
+            DownloadAction::Start { package, licence } => {
                 use_cases::request_download(
                     &mut self.downloads,
                     self.downloader.as_ref(),
-                    file,
+                    package,
                     licence,
                 );
             }
@@ -691,20 +694,27 @@ impl Coordinator {
     }
 
     /// Records how a download ended; a complete one has entered the
-    /// library, which the window is told.
+    /// library, which the window is told. The files of a download
+    /// cancelled as its transfer ended are deleted here; no one waits to
+    /// hear that they could not be, so it is only logged.
     fn finish_download(&mut self, finished: FinishedDownload) {
         if let Some(error) = finished.error() {
             // Logs the details its code drops.
             code_of(error.clone());
         }
-        let added = use_cases::finish_download(
+        let finished = use_cases::finish_download(
             &mut self.downloads,
+            self.downloader.as_mut(),
             self.library.as_mut(),
             self.clock.as_ref(),
             finished,
         );
-        if added.is_some() {
-            (self.events.on_library)();
+        match finished {
+            Ok(Some(_)) => (self.events.on_library)(),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!("could not delete the files of a cancelled download: {error}");
+            }
         }
     }
 
@@ -839,8 +849,8 @@ mod tests {
     };
     use libria_application::queue::GenerationState;
     use libria_domain::{
-        DownloadProgress, GenerationParams, Message, ModelDescriptor, ModelFile, RemoteFile,
-        RepositoryId, Sha256, Timestamp,
+        DownloadProgress, GenerationParams, Message, ModelDescriptor, ModelFile, ModelFormat,
+        ModelPackage, RemoteFile, RepositoryId, Sha256, Timestamp,
     };
     use libria_store::{SqliteConversationRepository, SqliteModelLibrary};
     use tempfile::TempDir;
@@ -849,7 +859,7 @@ mod tests {
     use super::*;
     use crate::views::ModelOriginView;
     use crate::views::parse_id;
-    use crate::{DownloadStateView, GenerationStateView, MessageView, RoleView};
+    use crate::{DownloadStateView, FormatView, GenerationStateView, MessageView, RoleView};
 
     /// How long a test waits for a request that should be answered at once.
     const TIME_LIMIT: Duration = Duration::from_secs(5);
@@ -874,8 +884,13 @@ mod tests {
         let mut library = FakeModelLibrary::default()
             .with_gguf_file(file_to_import(), 64)
             .with_file(not_a_model(), b"Remember the milk.");
-        let model =
-            LocalModel::imported(some_model_path(), 64, Timestamp::from_unix_millis(0)).unwrap();
+        let model = LocalModel::imported(
+            some_model_path(),
+            64,
+            ModelFormat::Gguf,
+            Timestamp::from_unix_millis(0),
+        )
+        .unwrap();
         library.add(&model).unwrap();
         library
     }
@@ -1457,6 +1472,7 @@ mod tests {
             LocalModelView {
                 path: "/home/me/Downloads/llama.gguf".to_owned(),
                 name: "llama.gguf".to_owned(),
+                format: FormatView::Gguf,
                 size_bytes: 64,
                 added_at: 0,
                 missing: false,
@@ -1536,6 +1552,8 @@ mod tests {
             Ok(())
         }
 
+        fn unload_model(&mut self) {}
+
         fn loaded_model(&self) -> Option<&ModelDescriptor> {
             None
         }
@@ -1554,15 +1572,18 @@ mod tests {
     fn once_the_engine_thread_has_panicked_every_request_says_the_engine_stopped() {
         let (worker, _states) = spawn_with(PanickingEngine, FakeConversationRepository::default());
         let conversation = new_conversation(&worker);
+        // Another conversation: the first one may still be answering when
+        // the next message comes, the coordinator not knowing yet that the
+        // engine has stopped, and a message to it would then be busy.
+        let other = new_conversation(&worker);
         let sender = worker.clone();
         let next = worker.clone();
 
         let first = within_time_limit(move || {
             sender.send_message(conversation, "Hello".to_owned(), ignore_chunks)
         });
-        let second = within_time_limit(move || {
-            next.send_message(conversation, "Hello".to_owned(), ignore_chunks)
-        });
+        let second =
+            within_time_limit(move || next.send_message(other, "Hello".to_owned(), ignore_chunks));
 
         assert_eq!(first, Ok(Err(ErrorCode::EngineStopped)));
         assert_eq!(second, Ok(Err(ErrorCode::EngineStopped)));
@@ -1576,6 +1597,8 @@ mod tests {
         fn load_model(&mut self, _model: &ModelDescriptor) -> Result<(), InferenceError> {
             Ok(())
         }
+
+        fn unload_model(&mut self) {}
 
         fn loaded_model(&self) -> Option<&ModelDescriptor> {
             None
@@ -1607,6 +1630,8 @@ mod tests {
         fn load_model(&mut self, _model: &ModelDescriptor) -> Result<(), InferenceError> {
             Ok(())
         }
+
+        fn unload_model(&mut self) {}
 
         fn loaded_model(&self) -> Option<&ModelDescriptor> {
             None
@@ -1762,8 +1787,17 @@ mod tests {
         }
     }
 
+    /// The model made of [`remote_file`] alone.
+    fn remote_package() -> RemotePackage {
+        let file = remote_file();
+        RemotePackage {
+            repository: file.repository,
+            package: ModelPackage::new(ModelFormat::Gguf, vec![file.file]).unwrap(),
+        }
+    }
+
     fn key() -> DownloadKey {
-        DownloadKey::of(&remote_file())
+        DownloadKey::of(&remote_package())
     }
 
     /// A fake downloader fetching 1,000 bytes at a time.
@@ -1779,18 +1813,44 @@ mod tests {
     struct GatedDownloader {
         inner: FakeModelDownloader,
         gate: Arc<Mutex<Receiver<()>>>,
+        /// Tells the test the bytes written each time the download stops
+        /// at the gate.
+        waiting: Sender<u64>,
     }
 
     impl GatedDownloader {
-        /// The downloader, and the end through which the test lets each
-        /// piece through.
-        fn new(inner: FakeModelDownloader) -> (Self, Sender<()>) {
+        /// The downloader, and the test's end of its gate.
+        fn new(inner: FakeModelDownloader) -> (Self, Gate) {
             let (open, gate) = mpsc::channel();
+            let (waiting_sender, waiting) = mpsc::channel();
             let downloader = Self {
                 inner,
                 gate: Arc::new(Mutex::new(gate)),
+                waiting: waiting_sender,
             };
-            (downloader, open)
+            (downloader, Gate { open, waiting })
+        }
+    }
+
+    /// The test's end of a [`GatedDownloader`]'s gate. Dropping it lets
+    /// every piece through.
+    struct Gate {
+        open: Sender<()>,
+        waiting: Receiver<u64>,
+    }
+
+    impl Gate {
+        /// Lets the piece the download waits with through.
+        fn let_through(&self) {
+            self.open.send(()).unwrap();
+        }
+
+        /// Waits, at most [`TIME_LIMIT`] per stop, until the download
+        /// stops at the gate with `bytes` of its file written: it has then
+        /// looked at its signal after every piece before. Seeing their
+        /// progress in the window does not tell that much.
+        fn wait_at(&self, bytes: u64) {
+            while self.waiting.recv_timeout(TIME_LIMIT).unwrap() != bytes {}
         }
     }
 
@@ -1799,8 +1859,8 @@ mod tests {
             self.inner.available_space()
         }
 
-        fn partial_size(&self, file: &RemoteFile) -> Result<u64, DownloadError> {
-            self.inner.partial_size(file)
+        fn bytes_on_disk(&self, file: &RemoteFile) -> Result<u64, DownloadError> {
+            self.inner.bytes_on_disk(file)
         }
 
         fn download(
@@ -1809,7 +1869,10 @@ mod tests {
             on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
         ) -> Result<DownloadOutcome, DownloadError> {
             let gate = Arc::clone(&self.gate);
+            let waiting = self.waiting.clone();
             self.inner.download(file, &mut |progress| {
+                // Fails only once the test no longer listens.
+                let _ = waiting.send(progress.downloaded_bytes());
                 // A gate left shut for too long ends the wait: the test has
                 // failed, and should not hang.
                 let _ = gate.lock().unwrap().recv_timeout(TIME_LIMIT);
@@ -1842,8 +1905,8 @@ mod tests {
             self.inner.available_space()
         }
 
-        fn partial_size(&self, file: &RemoteFile) -> Result<u64, DownloadError> {
-            self.inner.partial_size(file)
+        fn bytes_on_disk(&self, file: &RemoteFile) -> Result<u64, DownloadError> {
+            self.inner.bytes_on_disk(file)
         }
 
         fn download(
@@ -1952,13 +2015,13 @@ mod tests {
     }
 
     fn start_download(worker: &ChatWorker) {
-        worker.start_download(remote_file(), licence()).unwrap();
+        worker.start_download(remote_package(), licence()).unwrap();
     }
 
     /// The download of [`remote_file`], as the list of downloads keeps it.
     fn saved() -> SavedDownload {
         SavedDownload {
-            file: remote_file(),
+            package: remote_package(),
             licence: licence(),
         }
     }
@@ -2015,11 +2078,11 @@ mod tests {
 
     #[test]
     fn the_downloads_are_pushed_with_their_progress_and_answered_meanwhile() {
-        let (downloader, open) = GatedDownloader::new(fake_downloader());
+        let (downloader, gate) = GatedDownloader::new(fake_downloader());
         let (worker, heard) = downloading_worker(downloader);
 
         start_download(&worker);
-        open.send(()).unwrap();
+        gate.let_through();
 
         let list = wait_for_downloads(&heard, |list| {
             only(list, DownloadStateView::Downloading, Some(1_000))
@@ -2031,30 +2094,31 @@ mod tests {
             move || worker.list_downloads()
         });
         assert_eq!(listed.unwrap().map(|list| list.len()), Ok(1));
-        drop(open);
+        drop(gate);
         heard.library.recv_timeout(TIME_LIMIT).unwrap();
     }
 
     #[test]
     fn a_paused_download_keeps_its_bytes_and_continues_from_them_once_resumed() {
         let disk = fake_downloader();
-        let (downloader, open) = GatedDownloader::new(disk.clone());
+        let (downloader, gate) = GatedDownloader::new(disk.clone());
         let (worker, heard) = downloading_worker(downloader);
         start_download(&worker);
-        open.send(()).unwrap();
+        gate.let_through();
         wait_for_downloads(&heard, |list| {
             only(list, DownloadStateView::Downloading, Some(1_000))
         });
+        gate.wait_at(2_000);
 
         worker.pause_download(key()).unwrap();
-        open.send(()).unwrap();
+        gate.let_through();
         wait_for_downloads(&heard, |list| {
             only(list, DownloadStateView::Paused, Some(2_000))
         });
-        assert_eq!(disk.bytes_on_disk(&remote_file()), 2_000);
+        assert_eq!(disk.bytes_on_disk(&remote_file()), Ok(2_000));
 
         worker.resume_download(key()).unwrap();
-        drop(open);
+        drop(gate);
         heard.library.recv_timeout(TIME_LIMIT).unwrap();
         assert_eq!(disk.download_calls()[1].from_byte, 2_000);
     }
@@ -2062,42 +2126,42 @@ mod tests {
     #[test]
     fn a_cancelled_download_leaves_the_list_and_its_bytes_are_deleted() {
         let disk = fake_downloader();
-        let (downloader, open) = GatedDownloader::new(disk.clone());
+        let (downloader, gate) = GatedDownloader::new(disk.clone());
         let (worker, heard) = downloading_worker(downloader);
         start_download(&worker);
-        open.send(()).unwrap();
+        gate.let_through();
         wait_for_downloads(&heard, |list| {
             only(list, DownloadStateView::Downloading, Some(1_000))
         });
 
         worker.cancel_download(key()).unwrap();
-        drop(open);
+        drop(gate);
 
         wait_for_downloads(&heard, <[DownloadView]>::is_empty);
-        eventually(|| disk.bytes_on_disk(&remote_file()) == 0);
+        eventually(|| disk.bytes_on_disk(&remote_file()) == Ok(0));
         assert!(heard.library.try_recv().is_err());
     }
 
     #[test]
-    fn cancelling_a_paused_download_deletes_its_bytes_at_once() {
+    fn cancelling_a_paused_download_deletes_its_bytes() {
         let disk = fake_downloader();
-        let (downloader, open) = GatedDownloader::new(disk.clone());
+        let (downloader, gate) = GatedDownloader::new(disk.clone());
         let (worker, heard) = downloading_worker(downloader);
         start_download(&worker);
-        open.send(()).unwrap();
-        wait_for_downloads(&heard, |list| {
-            only(list, DownloadStateView::Downloading, Some(1_000))
-        });
+        gate.let_through();
+        gate.wait_at(2_000);
         worker.pause_download(key()).unwrap();
-        open.send(()).unwrap();
+        gate.let_through();
         wait_for_downloads(&heard, |list| {
             only(list, DownloadStateView::Paused, Some(2_000))
         });
 
+        // The transfer may still be ending: whether it or the coordinator
+        // deletes the bytes, they go.
         worker.cancel_download(key()).unwrap();
 
-        assert_eq!(disk.bytes_on_disk(&remote_file()), 0);
         assert_eq!(worker.list_downloads(), Ok(vec![]));
+        eventually(|| disk.bytes_on_disk(&remote_file()) == Ok(0));
     }
 
     #[test]
@@ -2143,17 +2207,17 @@ mod tests {
     #[test]
     fn a_download_is_kept_for_the_next_start_until_it_ends() {
         let list = FakeDownloadList::default();
-        let (downloader, open) = GatedDownloader::new(fake_downloader());
+        let (downloader, gate) = GatedDownloader::new(fake_downloader());
         let (worker, heard) = downloading_worker_keeping(downloader, list.clone());
 
         start_download(&worker);
-        open.send(()).unwrap();
+        gate.let_through();
         wait_for_downloads(&heard, |list| {
             only(list, DownloadStateView::Downloading, Some(1_000))
         });
 
         assert_eq!(list.load(), Ok(vec![saved()]));
-        drop(open);
+        drop(gate);
         heard.library.recv_timeout(TIME_LIMIT).unwrap();
         eventually(|| list.load() == Ok(vec![]));
     }
@@ -2181,20 +2245,21 @@ mod tests {
     fn closing_the_app_mid_download_keeps_its_bytes_for_the_next_start() {
         let disk = fake_downloader();
         let list = FakeDownloadList::default();
-        let (downloader, open) = GatedDownloader::new(disk.clone());
+        let (downloader, gate) = GatedDownloader::new(disk.clone());
         let (worker, heard) = downloading_worker_keeping(downloader, list.clone());
         start_download(&worker);
-        open.send(()).unwrap();
+        gate.let_through();
         wait_for_downloads(&heard, |list| {
             only(list, DownloadStateView::Downloading, Some(1_000))
         });
+        gate.wait_at(2_000);
 
         // The transfer is stuck behind its gate: closing does not wait for it.
         let outcome = worker.shut_down(TIME_LIMIT);
 
         assert_eq!(outcome, Shutdown::Complete);
         // The second piece is written; the transfer waits to report it.
-        assert_eq!(disk.bytes_on_disk(&remote_file()), 2_000);
+        assert_eq!(disk.bytes_on_disk(&remote_file()), Ok(2_000));
         let (next_run, heard) = downloading_worker_keeping(disk.clone(), list);
         let restored = next_run.list_downloads().unwrap();
         assert!(
@@ -2204,6 +2269,6 @@ mod tests {
         next_run.resume_download(key()).unwrap();
         heard.library.recv_timeout(TIME_LIMIT).unwrap();
         // Keeps the first run's transfer behind its gate until now.
-        drop(open);
+        drop(gate);
     }
 }

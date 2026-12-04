@@ -18,6 +18,8 @@ import type {
   GenerationStateChange,
   LocalModelView,
   MessageView,
+  ModelFormat,
+  PackageFile,
   RemoteModelView,
   RepositoryFiles,
   SearchPage,
@@ -25,11 +27,17 @@ import type {
 } from '../api'
 import type { Backend } from '../backend'
 
+/** The format of what is at `path`: a GGUF file by its name, a safetensors folder otherwise. */
+function formatAt(path: string): ModelFormat {
+  return path.endsWith('.gguf') ? 'gguf' : 'safetensors'
+}
+
 /** A model imported from `path`, as the library gives it. */
 export function importedModel(path: string, sizeBytes = 400_000_000): LocalModelView {
   return {
     path,
     name: path.split('/').pop() ?? path,
+    format: formatAt(path),
     sizeBytes,
     addedAt: 0,
     missing: false,
@@ -37,15 +45,25 @@ export function importedModel(path: string, sizeBytes = 400_000_000): LocalModel
   }
 }
 
-/** A model downloaded from `repository`, as the library gives it. */
+/**
+ * A model downloaded from `repository`, as the library gives it: the GGUF
+ * `file`, or the safetensors model whose main file is `file`, in a folder
+ * named after the repository.
+ */
 export function downloadedModel(
   repository: string,
   file: string,
-  { sizeBytes = 400_000_000, licence = 'apache-2.0' as string | null } = {},
+  {
+    sizeBytes = 400_000_000,
+    licence = 'apache-2.0' as string | null,
+    format = formatAt(file) as ModelFormat,
+  } = {},
 ): LocalModelView {
+  const path = format === 'gguf' ? `/models/${repository}/${file}` : `/models/${repository}`
   return {
-    path: `/models/${repository}/${file}`,
-    name: file,
+    path,
+    name: path.split('/').pop() ?? path,
+    format,
     sizeBytes,
     addedAt: 0,
     missing: false,
@@ -66,12 +84,31 @@ export function remoteModel(
     licence: 'apache-2.0',
     downloads: 1_000,
     gated: false,
+    formats: ['gguf'],
+    architectures: [],
     pageUrl: `https://huggingface.co/${repository}`,
     ...overrides,
   }
 }
 
-/** A file of a repository, fitting in memory, never downloaded before. */
+/** A repository offering a safetensors model of the qwen2 architecture, which LibrIA runs. */
+export function safetensorsRepository(
+  repository: string,
+  overrides: Partial<RemoteModelView> = {},
+): RemoteModelView {
+  return remoteModel(repository, {
+    formats: ['safetensors'],
+    architectures: [{ format: 'safetensors', name: 'qwen2', support: 'supported' }],
+    ...overrides,
+  })
+}
+
+/** A file kept with Git LFS, checked by its SHA-256. */
+function lfsFile(name: string, sizeBytes: number): PackageFile {
+  return { name, sizeBytes, checksum: { kind: 'sha256', hex: 'ab'.repeat(32) } }
+}
+
+/** A GGUF file of a repository, fitting in memory, never downloaded before. */
 export function fileChoice(
   name: string,
   sizeBytes: number,
@@ -79,11 +116,47 @@ export function fileChoice(
 ): FileChoice {
   return {
     name,
+    format: 'gguf',
     sizeBytes,
     quantization: null,
-    sha256: 'ab'.repeat(32),
+    unquantized: false,
     memoryFit: 'fits',
+    memoryNeeded: Math.round(sizeBytes * 1.2),
     partialBytes: 0,
+    files: [lfsFile(name, sizeBytes)],
+    ...overrides,
+  }
+}
+
+/**
+ * A safetensors model of `weightsBytes` of weights, with its configuration
+ * and tokenizer, fitting in memory, never downloaded before.
+ */
+export function safetensorsChoice(
+  weightsBytes: number,
+  overrides: Partial<FileChoice> = {},
+): FileChoice {
+  const blob = (name: string, sizeBytes: number): PackageFile => ({
+    name,
+    sizeBytes,
+    checksum: { kind: 'git_blob_sha1', hex: 'cd'.repeat(20) },
+  })
+  const files = [
+    lfsFile('model.safetensors', weightsBytes),
+    blob('config.json', 600),
+    blob('tokenizer.json', 7_000_000),
+    blob('tokenizer_config.json', 7_000),
+  ]
+  return {
+    name: 'model.safetensors',
+    format: 'safetensors',
+    sizeBytes: files.reduce((total, file) => total + file.sizeBytes, 0),
+    quantization: null,
+    unquantized: true,
+    memoryFit: 'fits',
+    memoryNeeded: Math.round(weightsBytes * 1.2),
+    partialBytes: 0,
+    files,
     ...overrides,
   }
 }
@@ -143,6 +216,8 @@ export class FakeBackend implements Backend {
   startupProblemAnswer: StartupProblem | null = null
   /** What the file dialog returns; null plays a cancelled dialog. */
   dialogAnswer: string | null = '/home/user/models/qwen2.5-0.5b-instruct-q4_k_m.gguf'
+  /** What the folder dialog returns; null plays a cancelled dialog. */
+  folderAnswer: string | null = '/home/user/models/Qwen2.5-0.5B-Instruct'
   /** Every path it was asked to import, oldest first. */
   readonly imports: string[] = []
   /** When set, every import is refused with this code. */
@@ -182,7 +257,7 @@ export class FakeBackend implements Backend {
   /** When set, every search fails with this code. */
   searchFailure: ErrorCode | null = null
   /** Every search asked, oldest first. */
-  readonly searches: { text: string; after: string | null }[] = []
+  readonly searches: { text: string; format: ModelFormat | null; after: string | null }[] = []
   /** The files of each repository, by its id. */
   readonly repositoryFiles = new Map<string, RepositoryFiles>()
   /** When set, every listing of files fails with this code. */
@@ -246,6 +321,10 @@ export class FakeBackend implements Backend {
     return Promise.resolve(this.dialogAnswer)
   }
 
+  chooseModelFolder(): Promise<string | null> {
+    return Promise.resolve(this.folderAnswer)
+  }
+
   /** Imports at once: the entry is the file where it is, named after it. */
   importModel(path: string): Promise<LocalModelView> {
     this.imports.push(path)
@@ -294,14 +373,19 @@ export class FakeBackend implements Backend {
     return Promise.resolve()
   }
 
-  /** Pages of `pageSize` repositories whose id contains `text`; the cursor is a position. */
-  searchModels(text: string, after: string | null): Promise<SearchPage> {
-    this.searches.push({ text, after })
+  /**
+   * Pages of `pageSize` repositories whose id contains `text` and that
+   * offer `format`; the cursor is a position.
+   */
+  searchModels(text: string, format: ModelFormat | null, after: string | null): Promise<SearchPage> {
+    this.searches.push({ text, format, after })
     if (this.searchFailure !== null) {
       return Promise.reject(this.searchFailure)
     }
-    const found = this.catalogue.filter(({ repository }) =>
-      repository.toLowerCase().includes(text.toLowerCase()),
+    const found = this.catalogue.filter(
+      ({ repository, formats }) =>
+        repository.toLowerCase().includes(text.toLowerCase()) &&
+        (format === null || formats.includes(format)),
     )
     const start = after === null ? 0 : Number(after)
     const end = start + this.pageSize
@@ -330,12 +414,15 @@ export class FakeBackend implements Backend {
   /** Queues the download, or resumes it when the worker already has it. */
   startDownload(file: DownloadRequest): Promise<void> {
     this.downloadRequests.push(file)
-    const known = this.#download(file.repository, file.name)
+    const main = file.files[0].name
+    const known = this.#download(file.repository, main)
     if (known === undefined) {
       this.downloads.push({
         repository: file.repository,
-        file: file.name,
-        sizeBytes: file.sizeBytes,
+        file: main,
+        format: file.format,
+        fileCount: file.files.length,
+        sizeBytes: file.files.reduce((total, { sizeBytes }) => total + sizeBytes, 0),
         downloadedBytes: 0,
         licence: file.licence,
         state: 'queued',
@@ -402,6 +489,7 @@ export class FakeBackend implements Backend {
       downloadedModel(running.repository, running.file, {
         sizeBytes: running.sizeBytes,
         licence: running.licence,
+        format: running.format,
       }),
     )
     this.#moveOn()

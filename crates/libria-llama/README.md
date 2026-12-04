@@ -44,7 +44,10 @@ llama.cpp that `llama-cpp-2` bundles (0.1.161 today):
   llama.cpp knows. If not, loading fails as an `EngineFailure` and
   llama.cpp's log says `unknown model architecture: '<name>'`. Example:
   `lfm3`, known to llama.cpp since its v0.9.0, which no published
-  `llama-cpp-2` bundles yet.
+  `llama-cpp-2` bundles yet. And it must be a chat model's: llama.cpp
+  also knows embedding models, voices, image projectors, OCR models,
+  drafts for another model and text diffusion models, which LibrIA
+  cannot chat with.
 - **Its chat template** must be one that llama.cpp's built-in template
   engine (`llama_chat_apply_template`) recognises. That engine does not
   run the template's Jinja code: it looks for the markers of 54 known
@@ -52,6 +55,19 @@ llama.cpp that `llama-cpp-2` bundles (0.1.161 today):
   3…) and writes the matching layout itself. An unrecognised template is
   refused with `UnsupportedChatTemplate` when the model loads. Example:
   Gemma 4, whose turns are marked `<|turn>` and `<turn|>`.
+
+The crate lists the architectures of the bundled llama.cpp in two
+constants, which the desktop app gives its catalogue so that Discover
+marks a repository before it is downloaded:
+`SUPPORTED_ARCHITECTURES`, the chat models (128 today), and
+`NOT_CHAT_ARCHITECTURES`, those llama.cpp knows that are no chat models
+(26). llama.cpp has no function that lists its architectures, so a test
+(`architecture.rs`) reads its table, `LLM_ARCH_NAMES` in
+`llama.cpp/src/llama-arch.cpp`, in the sources of the `llama-cpp-sys-2`
+crate it is built with (found through `cargo metadata`), and fails while
+an architecture is in neither list or in a list but no longer in
+llama.cpp. **After updating `llama-cpp-2`**, sort the new ones into a
+list: a chat model's unless it is one of the kinds above.
 
 llama.cpp's own Jinja engine lives in its `common` helper library, which
 this crate leaves out to keep the build short, and `llama-cpp-2` does not
@@ -145,8 +161,10 @@ The toolkit installs into `/opt/cuda`. Open a new login shell, or add
 the UTF-8 buffering, the context limits, the error translation, the file
 checks and the backend start.
 
-The tests in `tests/real_model.rs` load a real model and are ignored by
-default. They need a small GGUF chat model; this one is suggested:
+`tests/contract.rs` runs the `InferenceEngine` contract of
+`libria-application`, the rules every engine follows, the fake one
+included. The rules that load a model are ignored by default. They need
+a small GGUF chat model; this one is suggested:
 
 - [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF),
   file `qwen2.5-0.5b-instruct-q4_k_m.gguf` (491 MB, Apache-2.0 licence).

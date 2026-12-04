@@ -14,7 +14,7 @@ export const fr: Messages = {
     fileFilter: 'Modèles GGUF',
     emptyTitle: 'Choisissez un modèle pour commencer',
     emptyBody:
-      'LibrIA fonctionne entièrement sur votre ordinateur. Téléchargez un modèle de conversation (instruct) depuis Hugging Face, ou utilisez un fichier GGUF que vous avez déjà.',
+      'LibrIA fonctionne entièrement sur votre ordinateur. Téléchargez un modèle de conversation (instruct) depuis Hugging Face, ou utilisez un fichier GGUF ou un modèle safetensors que vous avez déjà.',
     loading: (file) => `Chargement de ${file}…`,
     ready: 'Le modèle est prêt. Écrivez votre premier message.',
     none: 'Aucun modèle chargé',
@@ -26,24 +26,30 @@ export const fr: Messages = {
     mine: 'Mes modèles',
     discover: 'Découvrir',
     cancel: 'Annuler',
-    importFile: 'Importer un fichier…',
+    formats: {
+      gguf: 'GGUF',
+      safetensors: 'Safetensors',
+    },
+    fileCount: (count) => (count === 1 ? '1 fichier' : `${count} fichiers`),
+    importFile: 'Importer un fichier GGUF…',
+    importFolder: 'Importer un dossier safetensors…',
     downloadsTitle: 'Téléchargements',
     onThisComputer: 'Sur cet ordinateur',
     noModels:
-      'Aucun modèle pour l’instant. Trouvez-en un dans Découvrir, ou importez un fichier GGUF que vous avez déjà.',
+      'Aucun modèle pour l’instant. Trouvez-en un dans Découvrir, ou importez un fichier GGUF ou le dossier d’un modèle safetensors que vous avez déjà.',
     downloadedFrom: (repository) => `Téléchargé depuis ${repository}`,
     importedFrom: (folder) => `Importé depuis ${folder}`,
     licence: (licence) => `Licence : ${licence}`,
     noLicence: 'Aucune licence déclarée',
     inUse: 'En cours d’utilisation',
-    missing: 'Fichier introuvable',
+    missing: 'Introuvable',
     use: 'Utiliser',
     useNamed: (name) => `Utiliser ${name}`,
     remove: 'Retirer',
     removeNamed: (name) => `Retirer ${name}`,
     removeQuestion: (name) => `Retirer ${name} ?`,
-    removeDeletes: (size) => `Le fichier sera supprimé de votre disque (${size} libérés).`,
-    removeForgets: 'Le fichier reste où il est ; LibrIA l’oublie seulement.',
+    removeDeletes: (size) => `Ses fichiers seront supprimés de votre disque (${size} libérés).`,
+    removeForgets: 'Ses fichiers restent où ils sont ; LibrIA les oublie seulement.',
     inUseCannotRemove: 'Chargez un autre modèle avant de retirer celui-ci.',
     progress: (done, total) => `${done} sur ${total}`,
     remaining: (duration) => `encore ${duration} environ`,
@@ -66,22 +72,49 @@ export const fr: Messages = {
       `Hugging Face limite les requêtes pour l’instant. Réessayez dans ${wait}.`,
     search: 'Chercher sur Hugging Face',
     searchPlaceholder: 'Nom du modèle : qwen, llama, mistral…',
+    formatFilter: 'Format',
+    allFormats: 'Tous les formats',
     popular: 'Les plus téléchargés',
     results: (text) => `Résultats pour « ${text} »`,
-    noResults: (text) => `Aucun modèle GGUF ne correspond à « ${text} ».`,
+    noResults: (text) => `Aucun modèle ne correspond à « ${text} ».`,
     searching: 'Recherche…',
     moreResults: 'Plus de résultats',
     by: (author) => `par ${author}`,
     downloads: (count) => `${count} téléchargements`,
     gated: 'Accès restreint',
     gatedHint: 'Son éditeur demande d’accepter ses conditions sur Hugging Face.',
+    architecture: (architecture) => `Architecture : ${architecture}`,
+    architectureUnsupported: (architecture) => `${architecture} : pas encore prise en charge`,
+    architectureUnsupportedHint: {
+      gguf: 'Le llama.cpp intégré à cette version de LibrIA ne connaît pas cette architecture : une version plus récente la connaîtra peut-être.',
+      safetensors:
+        'Cette version de LibrIA ne sait pas faire tourner cette architecture au format safetensors.',
+    },
+    notChat: (architecture) => `${architecture} : pas un modèle de conversation`,
+    notChatHint:
+      'LibrIA connaît ce type de modèle mais ne peut pas converser avec : il sert à autre chose, comme la recherche, la voix, les images ou l’aide à un autre modèle.',
     tryAgain: 'Réessayer',
     backToResults: 'Résultats',
     viewOnHub: 'Voir sur Hugging Face',
     memoryHint: (memory) => `Indication pour les ${memory} de mémoire libre`,
     memoryUnknown: 'La mémoire libre est inconnue : pas d’indication.',
     readingFiles: 'Lecture des fichiers…',
-    noFiles: 'Ce dépôt n’a aucun fichier GGUF que LibrIA sait télécharger.',
+    noFiles: 'Ce dépôt n’a aucun modèle que LibrIA sait télécharger.',
+    unquantized: 'Non quantifié',
+    unquantizedHint:
+      'Ses poids sont gardés sur 16 ou 32 bits chacun : la forme la plus lourde du modèle.',
+    safetensorsSlower:
+      'Un modèle safetensors tourne environ quatre fois plus lentement que le même modèle en fichier GGUF quantifié, et prend plus de mémoire.',
+    tooLargeUnquantized: (needed, available) =>
+      `Non quantifié, ce modèle demande environ ${needed} de mémoire, et ${available} sont libres : il ne se chargera très probablement pas. Cherchez-en une version GGUF quantifiée, bien plus légère.`,
+    architectureWarning: {
+      gguf: (architecture) =>
+        `Cette version de LibrIA ne connaît pas l’architecture ${architecture} : le fichier GGUF se téléchargerait mais ne se chargerait pas.`,
+      safetensors: (architecture) =>
+        `Cette version de LibrIA ne sait pas faire tourner l’architecture ${architecture} au format safetensors : le modèle se téléchargerait mais ne se chargerait pas.`,
+    },
+    notChatWarning: (architecture) =>
+      `Un modèle de l’architecture ${architecture} n’est pas un modèle de conversation : LibrIA ne pourrait pas converser avec.`,
     fit: {
       fits: 'Tient en mémoire',
       tight: 'Juste',
@@ -173,10 +206,16 @@ export const fr: Messages = {
   errors: {
     empty_message: 'Écrivez quelque chose avant d’envoyer.',
     invalid_model_path: 'Ce chemin ne désigne pas un fichier de modèle.',
-    model_not_found: 'Le fichier du modèle est introuvable ou illisible.',
-    unsupported_format: 'Ce fichier n’est pas un modèle GGUF.',
+    model_not_found: 'Le fichier ou le dossier du modèle est introuvable ou illisible.',
+    unsupported_format: 'Ce n’est ni un fichier GGUF ni le dossier d’un modèle safetensors.',
     incomplete_model:
       'Ce fichier ne contient qu’une partie d’un modèle et ne peut pas discuter seul. Choisissez le fichier principal du modèle.',
+    missing_model_file:
+      'Il manque un fichier dans le dossier de ce modèle. Son nom est dans les journaux : téléchargez à nouveau le modèle.',
+    unsupported_architecture:
+      'LibrIA ne sait pas encore faire tourner ce type de modèle (son architecture n’est pas prise en charge).',
+    not_enough_memory:
+      'Pas assez de mémoire libre pour charger ce modèle. Fermez d’autres programmes, ou choisissez un modèle plus petit.',
     no_model_loaded: 'Choisissez d’abord un modèle.',
     context_too_long: 'La conversation est trop longue pour ce modèle.',
     missing_chat_template:

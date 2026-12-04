@@ -1,17 +1,24 @@
 use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
 
-use libria_domain::{GenerationParams, Message, ModelDescriptor};
+use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat};
 
 use crate::ports::{InferenceEngine, InferenceError};
 
 /// An inference engine that replies with scripted chunks, can be told to
 /// fail, and records every call, so use cases can be tested without a model.
+///
+/// By default it loads any model and replies at any length; each `with`
+/// or `-ing` method makes it stricter, as a real engine is.
 #[derive(Debug, Default)]
 pub struct FakeEngine {
     chunks: Vec<String>,
     echo: bool,
     generate_failure: Option<InferenceError>,
     load_failure: Option<InferenceError>,
+    refused_paths: Vec<(PathBuf, InferenceError)>,
+    format: Option<ModelFormat>,
+    context_window: Option<usize>,
     requires_loaded_model: bool,
     loaded_model: Option<ModelDescriptor>,
     load_calls: Vec<ModelDescriptor>,
@@ -73,6 +80,33 @@ impl FakeEngine {
         }
     }
 
+    /// The same engine, but it refuses the model at `path` with `error`,
+    /// as a check before loading would: the model loaded stays loaded.
+    pub fn refusing_to_load(mut self, path: &Path, error: InferenceError) -> Self {
+        self.refused_paths.push((path.to_owned(), error));
+        self
+    }
+
+    /// The same engine, but it runs only models in `format`, and refuses
+    /// the others with [`InferenceError::UnsupportedFormat`], keeping the
+    /// model loaded.
+    pub fn running_only(self, format: ModelFormat) -> Self {
+        Self {
+            format: Some(format),
+            ..self
+        }
+    }
+
+    /// The same engine, but its context window holds `words` words: a
+    /// conversation of more words is refused with
+    /// [`InferenceError::ContextTooLong`].
+    pub fn with_context_window(self, words: usize) -> Self {
+        Self {
+            context_window: Some(words),
+            ..self
+        }
+    }
+
     /// Every model it was asked to load, oldest first.
     pub fn load_calls(&self) -> &[ModelDescriptor] {
         &self.load_calls
@@ -85,6 +119,26 @@ impl FakeEngine {
 }
 
 impl FakeEngine {
+    /// Why `model` is refused before loading, if it is.
+    fn refusal_of(&self, model: &ModelDescriptor) -> Option<InferenceError> {
+        if self.format.is_some_and(|format| format != model.format()) {
+            return Some(InferenceError::UnsupportedFormat);
+        }
+        self.refused_paths
+            .iter()
+            .find(|(path, _)| path == model.path())
+            .map(|(_, error)| error.clone())
+    }
+
+    /// Whether `messages` hold more words than the context window.
+    fn overflows_context(&self, messages: &[Message]) -> bool {
+        let words: usize = messages
+            .iter()
+            .map(|message| message.text().split_whitespace().count())
+            .sum();
+        self.context_window.is_some_and(|window| words > window)
+    }
+
     /// The chunks of the reply that follows `messages`.
     fn reply_to(&self, messages: &[Message]) -> Vec<String> {
         if !self.echo {
@@ -98,6 +152,9 @@ impl FakeEngine {
 impl InferenceEngine for FakeEngine {
     fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), InferenceError> {
         self.load_calls.push(model.clone());
+        if let Some(refusal) = self.refusal_of(model) {
+            return Err(refusal);
+        }
         match &self.load_failure {
             Some(error) => {
                 self.loaded_model = None;
@@ -108,6 +165,10 @@ impl InferenceEngine for FakeEngine {
                 Ok(())
             }
         }
+    }
+
+    fn unload_model(&mut self) {
+        self.loaded_model = None;
     }
 
     fn loaded_model(&self) -> Option<&ModelDescriptor> {
@@ -127,7 +188,12 @@ impl InferenceEngine for FakeEngine {
         if self.requires_loaded_model && self.loaded_model.is_none() {
             return Err(InferenceError::NoModelLoaded);
         }
-        for chunk in &self.reply_to(messages) {
+        if self.overflows_context(messages) {
+            return Err(InferenceError::ContextTooLong);
+        }
+        // A real engine writes at most one chunk per token.
+        let most_chunks = usize::try_from(params.max_tokens.value()).unwrap_or(usize::MAX);
+        for chunk in self.reply_to(messages).iter().take(most_chunks) {
             if on_chunk(chunk).is_break() {
                 return Ok(());
             }
@@ -139,11 +205,76 @@ impl InferenceEngine for FakeEngine {
     }
 }
 
+/// The bench on which the fake engine runs the engine contract: it runs
+/// GGUF models, knows two it cannot load, and answers in French in eleven
+/// chunks. The engine registry runs the contract on it too.
+#[cfg(test)]
+pub(crate) struct FakeEngineBench;
+
+#[cfg(test)]
+impl FakeEngineBench {
+    fn gguf(path: &str) -> ModelDescriptor {
+        ModelDescriptor::new("Fake model", path, ModelFormat::Gguf).unwrap()
+    }
+}
+
+#[cfg(test)]
+impl crate::contract::inference_engine::EngineBench for FakeEngineBench {
+    type Engine = FakeEngine;
+
+    fn engine(&mut self) -> FakeEngine {
+        use crate::contract::inference_engine::CONTEXT_WINDOW_TOKENS;
+
+        FakeEngine::replying(&[
+            "La ",
+            "capitale ",
+            "de ",
+            "la ",
+            "France ",
+            "est ",
+            "Paris, ",
+            "célèbre ",
+            "pour ",
+            "sa ",
+            "tour.",
+        ])
+        .requiring_a_loaded_model()
+        .running_only(ModelFormat::Gguf)
+        .with_context_window(CONTEXT_WINDOW_TOKENS as usize)
+        .refusing_to_load(self.missing_model().path(), InferenceError::ModelNotFound)
+        .refusing_to_load(
+            self.damaged_model().path(),
+            InferenceError::EngineFailure("damaged".to_owned()),
+        )
+    }
+
+    fn chat_model(&mut self) -> ModelDescriptor {
+        Self::gguf("/models/chat.gguf")
+    }
+
+    fn missing_model(&mut self) -> ModelDescriptor {
+        Self::gguf("/models/missing.gguf")
+    }
+
+    fn damaged_model(&mut self) -> ModelDescriptor {
+        Self::gguf("/models/damaged.gguf")
+    }
+
+    fn foreign_model(&mut self) -> ModelDescriptor {
+        ModelDescriptor::new("Fake folder", "/models/qwen", ModelFormat::Safetensors).unwrap()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use libria_domain::{MaxTokens, ModelFormat, Role};
 
     use super::*;
+
+    // The rules every engine follows, llama.cpp's included.
+    mod contract {
+        crate::inference_engine_contract!(|| crate::fakes::FakeEngineBench);
+    }
 
     fn some_model() -> ModelDescriptor {
         ModelDescriptor::new("Tiny", "/models/tiny.gguf", ModelFormat::Gguf).unwrap()
@@ -281,6 +412,20 @@ mod tests {
         let _ = engine.load_model(&some_model());
 
         assert_eq!(engine.loaded_model(), None);
+    }
+
+    #[test]
+    fn after_unloading_it_reports_no_model_and_refuses_to_reply_when_told_to() {
+        let mut engine = FakeEngine::replying(&["Hi"]).requiring_a_loaded_model();
+        engine.load_model(&some_model()).unwrap();
+
+        engine.unload_model();
+        let result = engine.generate(&[], GenerationParams::default(), &mut |_: &str| {
+            ControlFlow::Continue(())
+        });
+
+        assert_eq!(engine.loaded_model(), None);
+        assert_eq!(result, Err(InferenceError::NoModelLoaded));
     }
 
     #[test]

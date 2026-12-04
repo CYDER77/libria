@@ -4,9 +4,10 @@
 //! implementation's own builder, and fails loudly when the rule is broken.
 //! Run them all with [`model_catalog_contract!`].
 //!
-//! The content is what the catalogue lists through the port: models a
-//! file can be loaded from, and those files. How a real catalogue hides
-//! the others is its own business, tested in its own crate.
+//! The content is what the catalogue lists through the port: repositories
+//! holding a model in a format LibrIA loads, with the formats they offer,
+//! and their files. How a real catalogue hides the others is its own
+//! business, tested in its own crate.
 //!
 //! [`model_catalog_contract!`]: crate::model_catalog_contract
 
@@ -17,7 +18,7 @@
 
 use std::num::NonZeroUsize;
 
-use libria_domain::{ModelFile, RemoteModel, RepositoryId, Sha256};
+use libria_domain::{GitBlobSha1, ModelFile, ModelFormat, RemoteModel, RepositoryId, Sha256};
 
 use crate::ports::{CatalogError, ModelCatalog, Page, PageRequest};
 
@@ -31,8 +32,8 @@ pub struct CatalogContent {
     pub repositories: Vec<CatalogRepository>,
 }
 
-/// One repository of a catalogue under contract, and the files a model
-/// can be loaded from, in the order the catalogue lists them.
+/// One repository of a catalogue under contract, and its files, in the
+/// order the catalogue lists them.
 ///
 /// The fields are public because it is plain data: no rule links them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +66,12 @@ macro_rules! model_catalog_contract {
             a_page_holds_at_most_the_requested_number_of_repositories,
             following_the_cursors_gives_every_repository_once_in_order,
             a_result_carries_its_licence_downloads_and_gated_status,
+            a_result_carries_its_formats_and_architectures,
+            a_search_for_one_format_lists_only_the_repositories_offering_it,
+            a_search_for_any_format_lists_each_repository_once_in_order,
+            following_the_cursors_of_any_format_gives_every_repository_once_in_order,
             the_files_of_a_repository_come_with_their_size_and_checksum,
+            a_small_file_kept_in_git_comes_with_its_git_blob_id,
             a_file_in_a_folder_is_listed_with_its_path,
             the_files_of_a_gated_repository_are_listed,
             listing_the_files_of_an_unknown_repository_is_not_found,
@@ -93,7 +99,8 @@ fn file(name: &str, size_bytes: u64, checksum_byte: u8) -> ModelFile {
     ModelFile::new(name, size_bytes, sha256(checksum_byte)).unwrap()
 }
 
-/// A public repository under the Apache licence, with one file.
+/// A public repository under the Apache licence, with one GGUF file of
+/// the `qwen2` architecture.
 fn repository(id: &str) -> CatalogRepository {
     CatalogRepository {
         model: RemoteModel {
@@ -101,8 +108,51 @@ fn repository(id: &str) -> CatalogRepository {
             licence: Some("apache-2.0".to_owned()),
             downloads: 1_000,
             gated: false,
+            formats: vec![ModelFormat::Gguf],
+            safetensors_architecture: None,
+            gguf_architecture: Some("qwen2".to_owned()),
         },
         files: vec![file("model-Q4_K_M.gguf", 4_000, 0xab)],
+    }
+}
+
+/// A public repository of a safetensors model of the `qwen2`
+/// architecture, downloaded `downloads` times.
+fn safetensors_repository(id: &str, downloads: u64) -> CatalogRepository {
+    let mut repository = repository(id);
+    repository.model.downloads = downloads;
+    repository.model.formats = vec![ModelFormat::Safetensors];
+    repository.model.safetensors_architecture = Some("qwen2".to_owned());
+    repository.model.gguf_architecture = None;
+    repository.files = vec![file("model.safetensors", 9_000, 0x5e)];
+    repository
+}
+
+/// A GGUF repository downloaded `downloads` times.
+fn gguf_repository(id: &str, downloads: u64) -> CatalogRepository {
+    let mut repository = repository(id);
+    repository.model.downloads = downloads;
+    repository
+}
+
+/// Repositories of either format or both, the most downloaded first, as
+/// catalogues list them: GGUF, safetensors, both, safetensors, GGUF.
+fn mixed_repositories() -> CatalogContent {
+    let mut both = safetensors_repository("Qwen/Qwen2.5-7B-Instruct", 800);
+    both.model.formats = vec![ModelFormat::Gguf, ModelFormat::Safetensors];
+    both.model.gguf_architecture = Some("qwen2".to_owned());
+    both.files
+        .push(file("qwen2.5-7b-instruct-q4_k_m.gguf", 4_000, 0x4b));
+    let mut llama = gguf_repository("bartowski/Llama-3.2-3B-Instruct-GGUF", 600);
+    llama.model.gguf_architecture = Some("llama".to_owned());
+    CatalogContent {
+        repositories: vec![
+            gguf_repository("Qwen/Qwen2.5-0.5B-Instruct-GGUF", 1_000),
+            safetensors_repository("Qwen/Qwen2.5-0.5B-Instruct", 900),
+            both,
+            safetensors_repository("Qwen/Qwen2.5-1.5B-Instruct", 700),
+            llama,
+        ],
     }
 }
 
@@ -153,7 +203,7 @@ pub fn an_empty_search_lists_every_repository_in_order<C: ModelCatalog>(
     let content = six_repositories();
     let catalog = new_catalog(content.clone());
 
-    let page = catalog.search("", &first_page(10)).unwrap();
+    let page = catalog.search("", None, &first_page(10)).unwrap();
 
     assert_eq!(page.items, models(&content));
     assert_eq!(page.next, None);
@@ -168,7 +218,7 @@ pub fn a_search_lists_the_repositories_whose_name_contains_the_text_ignoring_cas
 ) {
     let catalog = new_catalog(six_repositories());
 
-    let page = catalog.search("qwen2.5-3b", &first_page(10)).unwrap();
+    let page = catalog.search("qwen2.5-3b", None, &first_page(10)).unwrap();
 
     assert_eq!(ids(&page), ["Qwen/Qwen2.5-3B-Instruct-GGUF"]);
 }
@@ -180,7 +230,7 @@ pub fn a_search_matching_nothing_gives_an_empty_last_page<C: ModelCatalog>(
 ) {
     let catalog = new_catalog(six_repositories());
 
-    let page = catalog.search("mixtral", &first_page(10)).unwrap();
+    let page = catalog.search("mixtral", None, &first_page(10)).unwrap();
 
     assert_eq!(page.items, []);
     assert_eq!(page.next, None);
@@ -193,7 +243,7 @@ pub fn a_page_holds_at_most_the_requested_number_of_repositories<C: ModelCatalog
 ) {
     let catalog = new_catalog(six_repositories());
 
-    let page = catalog.search("", &first_page(2)).unwrap();
+    let page = catalog.search("", None, &first_page(2)).unwrap();
 
     assert!(page.items.len() <= 2, "{} items", page.items.len());
     assert!(page.next.is_some());
@@ -211,7 +261,7 @@ pub fn following_the_cursors_gives_every_repository_once_in_order<C: ModelCatalo
     // More pages than six repositories can need, so a cursor that never
     // ends fails rather than loops.
     for _ in 0..10 {
-        let page = catalog.search("qwen", &request).unwrap();
+        let page = catalog.search("qwen", None, &request).unwrap();
         listed.extend(ids(&page).into_iter().map(str::to_owned));
         match page.next {
             Some(cursor) => request.after = Some(cursor),
@@ -249,9 +299,102 @@ pub fn a_result_carries_its_licence_downloads_and_gated_status<C: ModelCatalog>(
     };
     let catalog = new_catalog(content.clone());
 
-    let page = catalog.search("", &first_page(10)).unwrap();
+    let page = catalog.search("", None, &first_page(10)).unwrap();
 
     assert_eq!(page.items, models(&content));
+}
+
+/// Each result says which formats it offers, and the architecture of its
+/// model in each of them: the one its GGUF files name, the one its
+/// configuration names for its safetensors model.
+pub fn a_result_carries_its_formats_and_architectures<C: ModelCatalog>(
+    new_catalog: &impl Fn(CatalogContent) -> C,
+) {
+    let content = mixed_repositories();
+    let catalog = new_catalog(content.clone());
+
+    let page = catalog.search("", None, &first_page(10)).unwrap();
+
+    assert_eq!(page.items, models(&content));
+}
+
+/// A search for one format lists the repositories that offer it, those
+/// offering both included, and no other, in the catalogue's order.
+pub fn a_search_for_one_format_lists_only_the_repositories_offering_it<C: ModelCatalog>(
+    new_catalog: &impl Fn(CatalogContent) -> C,
+) {
+    let catalog = new_catalog(mixed_repositories());
+
+    let gguf = catalog
+        .search("", Some(ModelFormat::Gguf), &first_page(10))
+        .unwrap();
+    let safetensors = catalog
+        .search("", Some(ModelFormat::Safetensors), &first_page(10))
+        .unwrap();
+
+    assert_eq!(
+        ids(&gguf),
+        [
+            "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+            "Qwen/Qwen2.5-7B-Instruct",
+            "bartowski/Llama-3.2-3B-Instruct-GGUF",
+        ]
+    );
+    assert_eq!(
+        ids(&safetensors),
+        [
+            "Qwen/Qwen2.5-0.5B-Instruct",
+            "Qwen/Qwen2.5-7B-Instruct",
+            "Qwen/Qwen2.5-1.5B-Instruct",
+        ]
+    );
+}
+
+/// A search for any format lists every repository once, one offering
+/// both formats included, in the catalogue's order.
+pub fn a_search_for_any_format_lists_each_repository_once_in_order<C: ModelCatalog>(
+    new_catalog: &impl Fn(CatalogContent) -> C,
+) {
+    let content = mixed_repositories();
+    let catalog = new_catalog(content.clone());
+
+    let page = catalog.search("qwen", None, &first_page(10)).unwrap();
+
+    assert_eq!(
+        ids(&page),
+        [
+            "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+            "Qwen/Qwen2.5-0.5B-Instruct",
+            "Qwen/Qwen2.5-7B-Instruct",
+            "Qwen/Qwen2.5-1.5B-Instruct",
+        ]
+    );
+}
+
+/// Following the cursors of a search for any format, a page at a time,
+/// gives every repository once, in the catalogue's order.
+pub fn following_the_cursors_of_any_format_gives_every_repository_once_in_order<C: ModelCatalog>(
+    new_catalog: &impl Fn(CatalogContent) -> C,
+) {
+    let content = mixed_repositories();
+    let catalog = new_catalog(content.clone());
+    let mut request = first_page(2);
+    let mut listed = Vec::new();
+
+    for _ in 0..10 {
+        let page = catalog.search("", None, &request).unwrap();
+        listed.extend(ids(&page).into_iter().map(str::to_owned));
+        match page.next {
+            Some(cursor) => request.after = Some(cursor),
+            None => break,
+        }
+    }
+
+    let expected: Vec<String> = models(&content)
+        .iter()
+        .map(|model| model.repository.as_str().to_owned())
+        .collect();
+    assert_eq!(listed, expected);
 }
 
 /// Listing a repository's files gives each one's name, size and SHA-256
@@ -266,6 +409,27 @@ pub fn the_files_of_a_repository_come_with_their_size_and_checksum<C: ModelCatal
     ];
     let catalog = new_catalog(CatalogContent {
         repositories: vec![qwen.clone(), repository("unsloth/Qwen3-8B-GGUF")],
+    });
+
+    let files = catalog.list_files(&qwen.model.repository).unwrap();
+
+    assert_eq!(files, qwen.files);
+}
+
+/// A small file the catalogue keeps in Git rather than with Git LFS, such
+/// as a safetensors model's configuration, is listed with its Git blob id
+/// as its checksum, beside the weights and their SHA-256.
+pub fn a_small_file_kept_in_git_comes_with_its_git_blob_id<C: ModelCatalog>(
+    new_catalog: &impl Fn(CatalogContent) -> C,
+) {
+    let mut qwen = safetensors_repository("Qwen/Qwen2.5-0.5B-Instruct", 900);
+    let blob = GitBlobSha1::from_hex("0dbb161213629a23f0fc00ef286e6b1e366d180f").unwrap();
+    qwen.files = vec![
+        ModelFile::new("config.json", 659, blob).unwrap(),
+        file("model.safetensors", 988_097_824, 0xfd),
+    ];
+    let catalog = new_catalog(CatalogContent {
+        repositories: vec![qwen.clone()],
     });
 
     let files = catalog.list_files(&qwen.model.repository).unwrap();

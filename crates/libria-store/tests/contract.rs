@@ -110,8 +110,16 @@ impl LibraryDisk for TemporaryLibrary {
         fs::remove_file(path).unwrap();
     }
 
+    fn delete_folder(&mut self, path: &Path) {
+        fs::remove_dir_all(path).unwrap();
+    }
+
     fn file_exists(&self, path: &Path) -> bool {
         path.is_file()
+    }
+
+    fn folder_exists(&self, path: &Path) -> bool {
+        path.is_dir()
     }
 }
 

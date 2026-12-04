@@ -9,13 +9,14 @@ use libria_application::ports::{CatalogError, ConversationSummary, DownloadError
 use libria_application::queue::{GenerationState, StateChange};
 use libria_application::use_cases::{FileChoice, RepositoryFiles};
 use libria_domain::{
-    Conversation, ConversationId, LocalModel, MemoryFit, Message, ModelFile, ModelOrigin,
-    RemoteFile, RemoteModel, RepositoryId, Role, Sha256,
+    Checksum, Conversation, ConversationId, GitBlobSha1, LocalModel, MemoryFit, Message, ModelFile,
+    ModelFormat, ModelOrigin, ModelPackage, RemoteModel, RemotePackage, RepositoryId, Role, Sha256,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::ErrorCode;
+use crate::catalogue::KnownArchitectures;
 
 /// The name of the event that tells the frontend a conversation changed
 /// [`GenerationState`]; its payload is a [`StateChangeView`]. Mirrored in
@@ -59,21 +60,34 @@ pub struct ConversationSummaryView {
     pub state: GenerationStateView,
 }
 
+/// A model's format, sent as `"gguf"` or `"safetensors"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FormatView {
+    /// One GGUF file, run by llama.cpp.
+    Gguf,
+    /// A folder of safetensors weights and their configuration, run by
+    /// candle.
+    Safetensors,
+}
+
 /// A model of the library as the frontend receives it: the path that names
 /// it in later commands, the name it is shown by, and what the list of
 /// models shows about it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalModelView {
-    /// Where its file is; it names the model in `load_model`.
+    /// Where its file or folder is; it names the model in `load_model`.
     pub path: String,
-    /// The name of its file.
+    /// The name of its file or folder.
     pub name: String,
-    /// The file's size, in bytes.
+    /// Its format.
+    pub format: FormatView,
+    /// Its size, in bytes: that of all its files for a folder.
     pub size_bytes: u64,
     /// When it entered the library, in milliseconds since the Unix epoch.
     pub added_at: i64,
-    /// Whether its file was gone when the library last looked.
+    /// Whether its file or folder was gone when the library last looked.
     pub missing: bool,
     /// Where it came from.
     pub origin: ModelOriginView,
@@ -89,12 +103,13 @@ pub enum ModelOriginView {
     Downloaded {
         /// The repository, "owner/name".
         repository: String,
-        /// The file's path in the repository.
+        /// The path of its main file in the repository, which names the
+        /// choice it was downloaded from.
         file: String,
         /// The licence the repository declared, if any.
         licence: Option<String>,
     },
-    /// Imported from a file the user already had.
+    /// Imported from a file or folder the user already had.
     Imported,
 }
 
@@ -114,8 +129,39 @@ pub struct RemoteModelView {
     pub downloads: u64,
     /// Whether its publisher asks users to accept terms first.
     pub gated: bool,
+    /// The formats it offers models in.
+    pub formats: Vec<FormatView>,
+    /// The architecture of its model in each format it offers whose
+    /// architecture the catalogue names, in the order of `formats`.
+    pub architectures: Vec<ArchitectureView>,
     /// Its page on the catalogue's site, where its licence can be read.
     pub page_url: String,
+}
+
+/// The architecture of a repository's model in one format, and what this
+/// version of LibrIA can do with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ArchitectureView {
+    /// The format of the files it is the architecture of.
+    pub format: FormatView,
+    /// Its name, as those files or their configuration give it ("qwen2").
+    pub name: String,
+    /// What LibrIA can do with it.
+    pub support: SupportView,
+}
+
+/// What this version of LibrIA can do with a model of some architecture,
+/// sent in snake_case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportView {
+    /// The engine of its format runs it: LibrIA can chat with it.
+    Supported,
+    /// No engine of this version runs it; a later one may.
+    Unsupported,
+    /// The engine knows it, but it does not chat: an embedding model, a
+    /// voice, an image encoder, a draft for another model...
+    NotChat,
 }
 
 /// One page of a search, and the cursor that asks for the next one.
@@ -127,36 +173,75 @@ pub struct SearchPageView {
     pub next: Option<String>,
 }
 
-/// The files of a repository, as the frontend receives them.
+/// The models of a repository, as the frontend receives them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepositoryFilesView {
     /// The memory the computer had to spare, in bytes, which the hints are
     /// for; `None` when the system did not say.
     pub available_memory: Option<u64>,
-    /// The files, smallest first.
+    /// The models, smallest first.
     pub files: Vec<FileChoiceView>,
 }
 
-/// One file of a repository, with what helps the user choose it.
+/// One model of a repository, with what helps the user choose it: a GGUF
+/// file, or a safetensors model and the files it is made of.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileChoiceView {
-    /// The file's path in the repository; it names the file in later
-    /// commands.
+    /// The path of its main file in the repository; it names the choice in
+    /// later commands.
     pub name: String,
-    /// Its size, in bytes.
+    /// Its format.
+    pub format: FormatView,
+    /// Its size, in bytes: that of all its files.
     pub size_bytes: u64,
-    /// Its quantization, as its name says ("Q4_K_M"), if it says one.
+    /// Its quantization, as a GGUF file's name says ("Q4_K_M"), if it
+    /// says one.
     pub quantization: Option<String>,
-    /// The SHA-256 its content must have, in hexadecimal, which the page
-    /// sends back to download it.
-    pub sha256: String,
+    /// Whether its weights are kept unquantized, at 16 or 32 bits each, as
+    /// a safetensors model's are: the largest a model can be.
+    pub unquantized: bool,
     /// Whether it is likely to fit in memory, or `None` when the system did
     /// not say how much there is.
     pub memory_fit: Option<MemoryFitView>,
-    /// The bytes an earlier download left on disk.
+    /// The memory it likely needs once loaded, in bytes.
+    pub memory_needed: u64,
+    /// The bytes of its files earlier downloads left on disk.
     pub partial_bytes: u64,
+    /// The files it is made of, the main one first, which the page sends
+    /// back to download it.
+    pub files: Vec<PackageFileView>,
+}
+
+/// One file of a model, as the catalogue gave it: sent to the page, and
+/// back to download it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageFileView {
+    /// Its path in the repository.
+    pub name: String,
+    /// Its size, in bytes.
+    pub size_bytes: u64,
+    /// The checksum its content must have.
+    pub checksum: ChecksumView,
+}
+
+/// A file's checksum, sent as `{"kind": "sha256" | "git_blob_sha1",
+/// "hex": "…"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChecksumView {
+    /// The SHA-256 of a file the catalogue keeps with Git LFS.
+    Sha256 {
+        /// In lowercase hexadecimal.
+        hex: String,
+    },
+    /// The Git blob id of a small file the catalogue keeps in Git.
+    GitBlobSha1 {
+        /// In lowercase hexadecimal.
+        hex: String,
+    },
 }
 
 /// Whether a file is likely to fit in memory, sent as `"fits"`, `"tight"`
@@ -176,11 +261,16 @@ pub enum MemoryFitView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadView {
-    /// The file's repository, "owner/name".
+    /// The model's repository, "owner/name".
     pub repository: String,
-    /// The file's path in the repository.
+    /// The path of the model's main file in the repository, which names
+    /// the download in later commands.
     pub file: String,
-    /// The file's size, in bytes.
+    /// The model's format.
+    pub format: FormatView,
+    /// How many files the model is made of.
+    pub file_count: usize,
+    /// The size of all its files, in bytes.
     pub size_bytes: u64,
     /// The bytes on disk so far.
     pub downloaded_bytes: u64,
@@ -222,19 +312,17 @@ pub struct FailureView {
     pub retry_after_seconds: Option<u64>,
 }
 
-/// A file the page asks to download: what the catalogue said of it, sent
+/// A model the page asks to download: what the catalogue said of it, sent
 /// back, and the licence the user accepted.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadRequestView {
     /// The repository, "owner/name".
     pub repository: String,
-    /// The file's path in the repository.
-    pub name: String,
-    /// The file's size, in bytes.
-    pub size_bytes: u64,
-    /// The SHA-256 its content must have, in hexadecimal.
-    pub sha256: String,
+    /// The model's format.
+    pub format: FormatView,
+    /// Its files, the main one first.
+    pub files: Vec<PackageFileView>,
     /// The licence the repository declared, as the user accepted it.
     pub licence: Option<String>,
 }
@@ -321,13 +409,32 @@ impl ConversationView {
     }
 }
 
+impl From<ModelFormat> for FormatView {
+    fn from(format: ModelFormat) -> Self {
+        match format {
+            ModelFormat::Gguf => Self::Gguf,
+            ModelFormat::Safetensors => Self::Safetensors,
+        }
+    }
+}
+
+impl From<FormatView> for ModelFormat {
+    fn from(format: FormatView) -> Self {
+        match format {
+            FormatView::Gguf => Self::Gguf,
+            FormatView::Safetensors => Self::Safetensors,
+        }
+    }
+}
+
 impl From<&LocalModel> for LocalModelView {
     fn from(model: &LocalModel) -> Self {
         Self {
             // The paths the app meets come from the window, in UTF-8, so
             // nothing is lost here.
             path: model.path().to_string_lossy().into_owned(),
-            name: model.file_name(),
+            name: model.name(),
+            format: model.format().into(),
             size_bytes: model.size_bytes(),
             added_at: model.added_at().as_unix_millis(),
             missing: model.is_missing(),
@@ -339,9 +446,9 @@ impl From<&LocalModel> for LocalModelView {
 impl From<&ModelOrigin> for ModelOriginView {
     fn from(origin: &ModelOrigin) -> Self {
         match origin {
-            ModelOrigin::Downloaded { file, licence } => Self::Downloaded {
-                repository: file.repository.as_str().to_owned(),
-                file: file.file.name().to_owned(),
+            ModelOrigin::Downloaded { package, licence } => Self::Downloaded {
+                repository: package.repository.as_str().to_owned(),
+                file: package.package.name().to_owned(),
                 licence: licence.clone(),
             },
             ModelOrigin::Imported => Self::Imported,
@@ -350,8 +457,9 @@ impl From<&ModelOrigin> for ModelOriginView {
 }
 
 impl RemoteModelView {
-    /// The view of `model`, whose page is at `page_url`.
-    pub fn new(model: &RemoteModel, page_url: String) -> Self {
+    /// The view of `model`, whose page is at `page_url`, saying what
+    /// LibrIA can do with its architectures by the `known` ones.
+    pub fn new(model: &RemoteModel, page_url: String, known: &KnownArchitectures) -> Self {
         Self {
             repository: model.repository.as_str().to_owned(),
             author: model.author().to_owned(),
@@ -359,6 +467,24 @@ impl RemoteModelView {
             licence: model.licence.clone(),
             downloads: model.downloads,
             gated: model.gated,
+            formats: model
+                .formats
+                .iter()
+                .copied()
+                .map(FormatView::from)
+                .collect(),
+            architectures: model
+                .formats
+                .iter()
+                .filter_map(|&format| {
+                    let name = model.architecture(format)?;
+                    Some(ArchitectureView {
+                        format: format.into(),
+                        name: name.to_owned(),
+                        support: known.support(format, name),
+                    })
+                })
+                .collect(),
             page_url,
         }
     }
@@ -366,13 +492,18 @@ impl RemoteModelView {
 
 impl SearchPageView {
     /// The view of `page`, each repository's page address given by
-    /// `page_url`.
-    pub fn new(page: Page<RemoteModel>, page_url: impl Fn(&RepositoryId) -> String) -> Self {
+    /// `page_url`, and what LibrIA can do with each architecture by the
+    /// `known` ones.
+    pub fn new(
+        page: Page<RemoteModel>,
+        page_url: impl Fn(&RepositoryId) -> String,
+        known: &KnownArchitectures,
+    ) -> Self {
         Self {
             models: page
                 .items
                 .iter()
-                .map(|model| RemoteModelView::new(model, page_url(&model.repository)))
+                .map(|model| RemoteModelView::new(model, page_url(&model.repository), known))
                 .collect(),
             next: page.next.map(|cursor| cursor.as_str().to_owned()),
         }
@@ -390,17 +521,63 @@ impl From<&RepositoryFiles> for RepositoryFilesView {
 
 impl From<&FileChoice> for FileChoiceView {
     fn from(choice: &FileChoice) -> Self {
+        let package = &choice.package;
         Self {
-            name: choice.file.name().to_owned(),
-            size_bytes: choice.file.size_bytes(),
-            quantization: choice
-                .file
+            name: package.name().to_owned(),
+            format: package.format().into(),
+            size_bytes: package.size_bytes(),
+            quantization: package
                 .quantization()
                 .map(|quantization| quantization.label().to_owned()),
-            sha256: choice.file.sha256().as_hex().to_owned(),
+            unquantized: package.is_unquantized(),
             memory_fit: choice.memory_fit.map(MemoryFitView::from),
+            memory_needed: choice.memory_needed,
             partial_bytes: choice.partial_bytes,
+            files: package.files().iter().map(PackageFileView::from).collect(),
         }
+    }
+}
+
+impl From<&ModelFile> for PackageFileView {
+    fn from(file: &ModelFile) -> Self {
+        Self {
+            name: file.name().to_owned(),
+            size_bytes: file.size_bytes(),
+            checksum: file.checksum().into(),
+        }
+    }
+}
+
+impl PackageFileView {
+    /// The file the page names, refused with the code of the first part
+    /// that names nothing: [`ErrorCode::RemoteFileNotFound`] for a blank
+    /// name, [`ErrorCode::Internal`] for a checksum the catalogue never
+    /// gave.
+    fn file(&self) -> Result<ModelFile, ErrorCode> {
+        let checksum = Checksum::try_from(&self.checksum)?;
+        ModelFile::new(&self.name, self.size_bytes, checksum).map_err(ErrorCode::from)
+    }
+}
+
+impl From<&Checksum> for ChecksumView {
+    fn from(checksum: &Checksum) -> Self {
+        let hex = checksum.as_hex().to_owned();
+        match checksum {
+            Checksum::Sha256(_) => Self::Sha256 { hex },
+            Checksum::GitBlobSha1(_) => Self::GitBlobSha1 { hex },
+        }
+    }
+}
+
+impl TryFrom<&ChecksumView> for Checksum {
+    type Error = ErrorCode;
+
+    fn try_from(view: &ChecksumView) -> Result<Self, ErrorCode> {
+        let checksum = match view {
+            ChecksumView::Sha256 { hex } => Sha256::from_hex(hex).map(Self::from),
+            ChecksumView::GitBlobSha1 { hex } => GitBlobSha1::from_hex(hex).map(Self::from),
+        };
+        checksum.map_err(ErrorCode::from)
     }
 }
 
@@ -425,9 +602,12 @@ impl From<&Download> for DownloadView {
             }
         };
         let progress = download.progress();
+        let package = download.package();
         Self {
-            repository: download.file().repository.as_str().to_owned(),
-            file: download.file().file.name().to_owned(),
+            repository: package.repository.as_str().to_owned(),
+            file: package.package.name().to_owned(),
+            format: package.package.format().into(),
+            file_count: package.package.files().len(),
             size_bytes: progress.total_bytes(),
             downloaded_bytes: progress.downloaded_bytes(),
             licence: download.licence().map(str::to_owned),
@@ -463,15 +643,22 @@ impl From<&ApplicationError> for FailureView {
 }
 
 impl DownloadRequestView {
-    /// The catalogue's file the page names. Refused with the code of the
+    /// The catalogue's model the page names. Refused with the code of the
     /// first part that names nothing: [`ErrorCode::RepositoryNotFound`],
     /// [`ErrorCode::RemoteFileNotFound`], or [`ErrorCode::Internal`] for a
-    /// checksum the catalogue never gave.
-    pub fn file(&self) -> Result<RemoteFile, ErrorCode> {
+    /// checksum or a set of files the catalogue never gave.
+    pub fn package(&self) -> Result<RemotePackage, ErrorCode> {
         let repository = RepositoryId::new(&self.repository).map_err(ErrorCode::from)?;
-        let sha256 = Sha256::from_hex(&self.sha256).map_err(ErrorCode::from)?;
-        let file = ModelFile::new(&self.name, self.size_bytes, sha256).map_err(ErrorCode::from)?;
-        Ok(RemoteFile { repository, file })
+        let files = self
+            .files
+            .iter()
+            .map(PackageFileView::file)
+            .collect::<Result<Vec<_>, _>>()?;
+        let package = ModelPackage::new(self.format.into(), files).map_err(ErrorCode::from)?;
+        Ok(RemotePackage {
+            repository,
+            package,
+        })
     }
 }
 
@@ -560,8 +747,8 @@ mod tests {
     use libria_application::ports::{DownloadError, Page, PageCursor};
     use libria_application::use_cases::{self, FileChoice, RepositoryFiles};
     use libria_domain::{
-        LocalModel, MemoryFit, ModelFile, RemoteFile, RemoteModel, RepositoryId, Sha256, Timestamp,
-        Title,
+        GitBlobSha1, LocalModel, MemoryFit, ModelFile, ModelFormat, ModelPackage, RemoteFile,
+        RemoteModel, RemotePackage, RepositoryId, Sha256, Timestamp, Title,
     };
 
     use super::*;
@@ -572,19 +759,45 @@ mod tests {
         Sha256::from_hex(&"ab".repeat(32)).unwrap()
     }
 
-    fn remote_file() -> RemoteFile {
-        RemoteFile {
+    fn some_blob() -> GitBlobSha1 {
+        GitBlobSha1::from_hex(&"cd".repeat(20)).unwrap()
+    }
+
+    fn gguf_file() -> ModelFile {
+        ModelFile::new("qwen2.5-0.5b-instruct-q4_k_m.gguf", 4_000, some_sha256()).unwrap()
+    }
+
+    /// A GGUF file of 4,000 bytes.
+    fn remote_file() -> RemotePackage {
+        RemotePackage {
             repository: RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct-GGUF").unwrap(),
-            file: ModelFile::new("qwen2.5-0.5b-instruct-q4_k_m.gguf", 4_000, some_sha256())
-                .unwrap(),
+            package: ModelPackage::new(ModelFormat::Gguf, vec![gguf_file()]).unwrap(),
+        }
+    }
+
+    /// The four files of a small safetensors model.
+    fn safetensors_files() -> Vec<ModelFile> {
+        vec![
+            ModelFile::new("model.safetensors", 3 * GIB, some_sha256()).unwrap(),
+            ModelFile::new("config.json", 600, some_blob()).unwrap(),
+            ModelFile::new("tokenizer.json", 7_000_000, some_blob()).unwrap(),
+            ModelFile::new("tokenizer_config.json", 7_000, some_blob()).unwrap(),
+        ]
+    }
+
+    fn safetensors() -> RemotePackage {
+        RemotePackage {
+            repository: RepositoryId::new("Qwen/Qwen2.5-1.5B-Instruct").unwrap(),
+            package: ModelPackage::new(ModelFormat::Safetensors, safetensors_files()).unwrap(),
         }
     }
 
     #[test]
-    fn an_imported_model_crosses_with_its_path_name_size_time_and_origin() {
+    fn an_imported_model_crosses_with_its_path_name_format_size_time_and_origin() {
         let model = LocalModel::imported(
             "/home/me/models/qwen2.5-0.5b-instruct-q4_k_m.gguf",
             64,
+            ModelFormat::Gguf,
             Timestamp::from_unix_millis(7_000),
         )
         .unwrap();
@@ -596,12 +809,31 @@ mod tests {
             serde_json::json!({
                 "path": "/home/me/models/qwen2.5-0.5b-instruct-q4_k_m.gguf",
                 "name": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+                "format": "gguf",
                 "sizeBytes": 64,
                 "addedAt": 7_000,
                 "missing": false,
                 "origin": { "kind": "imported" },
             })
         );
+    }
+
+    #[test]
+    fn a_safetensors_folder_crosses_named_after_its_folder_with_the_size_of_its_files() {
+        let model = LocalModel::downloaded(
+            "/data/models/Qwen/Qwen2.5-1.5B-Instruct",
+            safetensors(),
+            None,
+            Timestamp::from_unix_millis(9_000),
+        )
+        .unwrap();
+
+        let json = serde_json::to_value(LocalModelView::from(&model)).unwrap();
+
+        assert_eq!(json["name"], "Qwen2.5-1.5B-Instruct");
+        assert_eq!(json["format"], "safetensors");
+        assert_eq!(json["sizeBytes"], 3 * GIB + 600 + 7_000_000 + 7_000);
+        assert_eq!(json["origin"]["file"], "model.safetensors");
     }
 
     #[test]
@@ -637,15 +869,20 @@ mod tests {
             licence: Some("llama3.2".to_owned()),
             downloads: 120_000,
             gated: true,
+            formats: vec![ModelFormat::Gguf],
+            safetensors_architecture: None,
+            gguf_architecture: None,
         };
         let page = Page {
             items: vec![model],
             next: Some(PageCursor::new("20")),
         };
 
-        let view = SearchPageView::new(page, |repository| {
-            format!("https://hub.example/{}", repository.as_str())
-        });
+        let view = SearchPageView::new(
+            page,
+            |repository| format!("https://hub.example/{}", repository.as_str()),
+            &known_architectures(),
+        );
 
         assert_eq!(
             serde_json::to_value(view).unwrap(),
@@ -657,10 +894,74 @@ mod tests {
                     "licence": "llama3.2",
                     "downloads": 120_000,
                     "gated": true,
+                    "formats": ["gguf"],
+                    "architectures": [],
                     "pageUrl": "https://hub.example/bartowski/Llama-3.2-3B-Instruct-GGUF",
                 }],
                 "next": "20",
             })
+        );
+    }
+
+    fn known_architectures() -> KnownArchitectures {
+        KnownArchitectures {
+            gguf: &["qwen2"],
+            gguf_not_chat: &["bert"],
+            safetensors: &["qwen2"],
+        }
+    }
+
+    #[test]
+    fn a_search_result_says_what_libria_can_do_with_each_format_s_architecture() {
+        let model = |id: &str, gguf: &str, safetensors: &str| RemoteModel {
+            repository: RepositoryId::new(id).unwrap(),
+            licence: None,
+            downloads: 0,
+            gated: false,
+            formats: vec![ModelFormat::Gguf, ModelFormat::Safetensors],
+            safetensors_architecture: Some(safetensors.to_owned()),
+            gguf_architecture: Some(gguf.to_owned()),
+        };
+        let page = Page {
+            items: vec![
+                model("Qwen/Qwen2.5", "qwen2", "qwen2"),
+                model("state/Mamba", "mamba", "mamba"),
+                model("nomic/Embed", "bert", "nomic_bert"),
+            ],
+            next: None,
+        };
+
+        let json = serde_json::to_value(SearchPageView::new(
+            page,
+            |_| String::new(),
+            &known_architectures(),
+        ))
+        .unwrap();
+
+        assert_eq!(
+            json["models"][0]["formats"],
+            serde_json::json!(["gguf", "safetensors"])
+        );
+        assert_eq!(
+            json["models"][0]["architectures"],
+            serde_json::json!([
+                { "format": "gguf", "name": "qwen2", "support": "supported" },
+                { "format": "safetensors", "name": "qwen2", "support": "supported" },
+            ])
+        );
+        assert_eq!(
+            json["models"][1]["architectures"],
+            serde_json::json!([
+                { "format": "gguf", "name": "mamba", "support": "unsupported" },
+                { "format": "safetensors", "name": "mamba", "support": "unsupported" },
+            ])
+        );
+        assert_eq!(
+            json["models"][2]["architectures"],
+            serde_json::json!([
+                { "format": "gguf", "name": "bert", "support": "not_chat" },
+                { "format": "safetensors", "name": "nomic_bert", "support": "unsupported" },
+            ])
         );
     }
 
@@ -671,26 +972,37 @@ mod tests {
             next: None,
         };
 
-        let json = serde_json::to_value(SearchPageView::new(page, |_| String::new())).unwrap();
+        let json = serde_json::to_value(SearchPageView::new(
+            page,
+            |_| String::new(),
+            &known_architectures(),
+        ))
+        .unwrap();
 
         assert_eq!(json, serde_json::json!({ "models": [], "next": null }));
     }
 
+    /// The choice of the GGUF file `name`, of `size_bytes`.
+    fn gguf_choice(name: &str, size_bytes: u64, fit: Option<MemoryFit>) -> FileChoice {
+        let file = ModelFile::new(name, size_bytes, some_sha256()).unwrap();
+        FileChoice {
+            package: ModelPackage::new(ModelFormat::Gguf, vec![file]).unwrap(),
+            memory_fit: fit,
+            memory_needed: size_bytes + size_bytes / 5,
+            partial_bytes: 0,
+        }
+    }
+
     #[test]
-    fn a_repository_s_files_cross_with_their_size_quantization_checksum_fit_and_partial_bytes() {
+    fn a_repository_s_gguf_files_cross_with_their_size_quantization_checksum_fit_and_partial_bytes()
+    {
+        let mut first = gguf_choice("model-Q4_K_M.gguf", 4 * GIB, Some(MemoryFit::Fits));
+        first.partial_bytes = 1_000;
         let files = RepositoryFiles {
             available_memory: Some(16 * GIB),
             files: vec![
-                FileChoice {
-                    file: ModelFile::new("model-Q4_K_M.gguf", 4 * GIB, some_sha256()).unwrap(),
-                    memory_fit: Some(MemoryFit::Fits),
-                    partial_bytes: 1_000,
-                },
-                FileChoice {
-                    file: ModelFile::new("model.gguf", 14 * GIB, some_sha256()).unwrap(),
-                    memory_fit: Some(MemoryFit::Tight),
-                    partial_bytes: 0,
-                },
+                first,
+                gguf_choice("model-F16.gguf", 14 * GIB, Some(MemoryFit::Tight)),
             ],
         };
 
@@ -703,21 +1015,62 @@ mod tests {
                 "files": [
                     {
                         "name": "model-Q4_K_M.gguf",
+                        "format": "gguf",
                         "sizeBytes": 4 * GIB,
                         "quantization": "Q4_K_M",
-                        "sha256": "ab".repeat(32),
+                        "unquantized": false,
                         "memoryFit": "fits",
+                        "memoryNeeded": 4 * GIB + 4 * GIB / 5,
                         "partialBytes": 1_000,
+                        "files": [{
+                            "name": "model-Q4_K_M.gguf",
+                            "sizeBytes": 4 * GIB,
+                            "checksum": { "kind": "sha256", "hex": "ab".repeat(32) },
+                        }],
                     },
                     {
-                        "name": "model.gguf",
+                        "name": "model-F16.gguf",
+                        "format": "gguf",
                         "sizeBytes": 14 * GIB,
-                        "quantization": null,
-                        "sha256": "ab".repeat(32),
+                        "quantization": "F16",
+                        "unquantized": true,
                         "memoryFit": "tight",
+                        "memoryNeeded": 14 * GIB + 14 * GIB / 5,
                         "partialBytes": 0,
+                        "files": [{
+                            "name": "model-F16.gguf",
+                            "sizeBytes": 14 * GIB,
+                            "checksum": { "kind": "sha256", "hex": "ab".repeat(32) },
+                        }],
                     },
                 ],
+            })
+        );
+    }
+
+    #[test]
+    fn a_safetensors_model_crosses_as_one_unquantized_choice_with_each_of_its_files() {
+        let choice = FileChoice {
+            package: safetensors().package,
+            memory_fit: Some(MemoryFit::TooLarge),
+            memory_needed: 3 * GIB + 3 * GIB / 5,
+            partial_bytes: 0,
+        };
+
+        let json = serde_json::to_value(FileChoiceView::from(&choice)).unwrap();
+
+        assert_eq!(json["name"], "model.safetensors");
+        assert_eq!(json["format"], "safetensors");
+        assert_eq!(json["quantization"], serde_json::Value::Null);
+        assert_eq!(json["unquantized"], true);
+        assert_eq!(json["memoryFit"], "too_large");
+        assert_eq!(json["files"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            json["files"][1],
+            serde_json::json!({
+                "name": "config.json",
+                "sizeBytes": 600,
+                "checksum": { "kind": "git_blob_sha1", "hex": "cd".repeat(20) },
             })
         );
     }
@@ -732,11 +1085,7 @@ mod tests {
         ];
 
         for (fit, json) in cases {
-            let view = FileChoiceView::from(&FileChoice {
-                file: ModelFile::new("model.gguf", 1, some_sha256()).unwrap(),
-                memory_fit: fit,
-                partial_bytes: 0,
-            });
+            let view = FileChoiceView::from(&gguf_choice("model.gguf", 1, fit));
             assert_eq!(serde_json::to_value(view).unwrap()["memoryFit"], json);
         }
     }
@@ -744,7 +1093,11 @@ mod tests {
     /// The downloads of a queue where [`remote_file`] was asked for with
     /// 1,500 bytes on disk, after `change` was made to it.
     fn download_views(change: impl FnOnce(&mut DownloadQueue)) -> Vec<serde_json::Value> {
-        let downloader = FakeModelDownloader::default().with_partial_file(&remote_file(), 1_500);
+        let on_disk = RemoteFile {
+            repository: remote_file().repository,
+            file: gguf_file(),
+        };
+        let downloader = FakeModelDownloader::default().with_partial_file(&on_disk, 1_500);
         let mut queue = DownloadQueue::new();
         use_cases::request_download(
             &mut queue,
@@ -768,6 +1121,8 @@ mod tests {
             [serde_json::json!({
                 "repository": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
                 "file": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+                "format": "gguf",
+                "fileCount": 1,
                 "sizeBytes": 4_000,
                 "downloadedBytes": 1_500,
                 "licence": "apache-2.0",
@@ -839,9 +1194,14 @@ mod tests {
     fn download_request(repository: &str, name: &str, sha256: &str) -> DownloadRequestView {
         DownloadRequestView {
             repository: repository.to_owned(),
-            name: name.to_owned(),
-            size_bytes: 4_000,
-            sha256: sha256.to_owned(),
+            format: FormatView::Gguf,
+            files: vec![PackageFileView {
+                name: name.to_owned(),
+                size_bytes: 4_000,
+                checksum: ChecksumView::Sha256 {
+                    hex: sha256.to_owned(),
+                },
+            }],
             licence: Some("apache-2.0".to_owned()),
         }
     }
@@ -850,21 +1210,44 @@ mod tests {
     fn a_download_request_from_the_page_names_the_catalogue_s_file() {
         let json = serde_json::json!({
             "repository": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
-            "name": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
-            "sizeBytes": 4_000,
-            "sha256": "ab".repeat(32),
+            "format": "gguf",
+            "files": [{
+                "name": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+                "sizeBytes": 4_000,
+                "checksum": { "kind": "sha256", "hex": "ab".repeat(32) },
+            }],
             "licence": "apache-2.0",
         });
 
         let request: DownloadRequestView = serde_json::from_value(json).unwrap();
 
-        assert_eq!(request.file(), Ok(remote_file()));
+        assert_eq!(request.package(), Ok(remote_file()));
         assert_eq!(request.licence.as_deref(), Some("apache-2.0"));
+    }
+
+    #[test]
+    fn a_download_request_for_a_safetensors_model_names_each_of_its_files() {
+        let choice = FileChoiceView::from(&FileChoice {
+            package: safetensors().package,
+            memory_fit: None,
+            memory_needed: 0,
+            partial_bytes: 0,
+        });
+        let request = DownloadRequestView {
+            repository: "Qwen/Qwen2.5-1.5B-Instruct".to_owned(),
+            format: choice.format,
+            files: choice.files,
+            licence: None,
+        };
+
+        assert_eq!(request.package(), Ok(safetensors()));
     }
 
     #[test]
     fn a_download_request_naming_nothing_valid_is_refused_with_its_code() {
         let sha256 = "ab".repeat(32);
+        let mut no_file = download_request("Qwen/Qwen", "model.gguf", &sha256);
+        no_file.files.clear();
         let cases = [
             (
                 download_request("no-slash", "model.gguf", &sha256),
@@ -878,10 +1261,11 @@ mod tests {
                 download_request("Qwen/Qwen", "model.gguf", "not hex"),
                 ErrorCode::Internal,
             ),
+            (no_file, ErrorCode::Internal),
         ];
 
         for (request, code) in cases {
-            assert_eq!(request.file(), Err(code));
+            assert_eq!(request.package(), Err(code));
         }
     }
 

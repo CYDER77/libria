@@ -15,6 +15,7 @@ mod catalog;
 mod client;
 mod downloader;
 mod failure;
+mod hasher;
 mod privacy;
 mod runtime;
 mod saved_hash;

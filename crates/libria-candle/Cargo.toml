@@ -1,0 +1,53 @@
+[package]
+name = "libria-candle"
+description = "LibrIA inference adapter: runs safetensors models with candle."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# CPU only by default. Each GPU feature compiles candle with that GPU
+# backend and needs its toolkit installed (see README.md). Without a
+# usable GPU at run time, the engine falls back to the CPU.
+# NVIDIA GPUs (CUDA).
+cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
+# Apple GPUs (Metal), on macOS only.
+metal = ["candle-core/metal", "candle-nn/metal", "candle-transformers/metal"]
+
+[dependencies]
+libria-application.workspace = true
+libria-domain.workspace = true
+# Hugging Face's tensor library (ADR 0001): tensors, the CPU and GPU
+# backends, and the memory-mapped reading of safetensors files.
+candle-core = "0.11.1"
+# Builds a model's layers from its weights (VarBuilder).
+candle-nn = "0.11.1"
+# The model architectures (qwen2...) and the token sampler.
+candle-transformers = "0.11.1"
+# Turns text into the model's tokens and back, from tokenizer.json. The
+# default features are left out: `onig` builds the Oniguruma C library
+# where `fancy-regex` is pure Rust, and the others show progress bars or
+# download tokenizers, which an engine never does.
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
+# Runs the model's Jinja chat template. `json` gives the `tojson` filter
+# and `loop_controls` the `break` and `continue` that real templates use.
+minijinja = { version = "3.1.0", features = ["json", "loop_controls"] }
+# The Python string and dict methods (`.strip()`, `.get()`...) that chat
+# templates, written for Python's Jinja, call.
+minijinja-contrib = { version = "3.1.0", default-features = false, features = ["pycompat"] }
+# Reads the model folder's JSON files (config, tokenizer config, index).
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+# Says when a GPU build falls back to the CPU, and why a chat template
+# was refused; the desktop app decides where these events go.
+tracing = "0.1.44"
+
+[dev-dependencies]
+# The contract suite of `InferenceEngine` and the fake system memory.
+libria-application = { workspace = true, features = ["test-support"] }
+# A fresh folder per test for the model folders the tests write.
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

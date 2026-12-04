@@ -18,7 +18,7 @@ use libria_application::ports::{
     CatalogError, DownloadError, DownloadOutcome, ModelCatalog, ModelDownloader, Page, PageRequest,
 };
 use libria_domain::{
-    DownloadProgress, ModelFile, RemoteFile, RemoteModel, RepositoryId, Timestamp,
+    DownloadProgress, ModelFile, ModelFormat, RemoteFile, RemoteModel, RepositoryId, Timestamp,
 };
 use libria_hub::{HubCatalog, HubClient, HubDownloader};
 use support::FakeHub;
@@ -41,8 +41,13 @@ fn catalog_holding(content: CatalogContent) -> ServedCatalog {
 }
 
 impl ModelCatalog for ServedCatalog {
-    fn search(&self, text: &str, page: &PageRequest) -> Result<Page<RemoteModel>, CatalogError> {
-        self.catalog.search(text, page)
+    fn search(
+        &self,
+        text: &str,
+        format: Option<ModelFormat>,
+        page: &PageRequest,
+    ) -> Result<Page<RemoteModel>, CatalogError> {
+        self.catalog.search(text, format, page)
     }
 
     fn list_files(&self, repository: &RepositoryId) -> Result<Vec<ModelFile>, CatalogError> {
@@ -74,8 +79,8 @@ impl ModelDownloader for ServedDownloader {
         self.downloader.available_space()
     }
 
-    fn partial_size(&self, file: &RemoteFile) -> Result<u64, DownloadError> {
-        self.downloader.partial_size(file)
+    fn bytes_on_disk(&self, file: &RemoteFile) -> Result<u64, DownloadError> {
+        self.downloader.bytes_on_disk(file)
     }
 
     fn download(

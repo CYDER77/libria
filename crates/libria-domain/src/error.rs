@@ -56,9 +56,14 @@ pub enum DomainError {
     /// A model file name was empty or only whitespace.
     #[error("model file name is empty or only whitespace")]
     EmptyFileName,
-    /// A checksum was not 64 hexadecimal digits, the form of a SHA-256.
-    #[error("checksum is not a SHA-256 written as 64 hexadecimal digits")]
+    /// A checksum was not written as hexadecimal digits of its length: 64
+    /// for a SHA-256, 40 for a Git blob id.
+    #[error("checksum is not written as hexadecimal digits of its length")]
     InvalidChecksum,
+    /// A model package had no file, a GGUF one more than one, or a
+    /// safetensors one a file outside its folder.
+    #[error("a model package holds no file, several GGUF files, or a file outside its folder")]
+    InvalidPackage,
     /// A download's progress counted more bytes than the file has.
     #[error("downloaded bytes exceed the file's size")]
     ProgressBeyondTotal,

@@ -2,12 +2,14 @@ use std::path::Path;
 
 use libria_domain::{LocalModel, Timestamp};
 
-/// The port through which the application keeps the list of model files
-/// on the user's disk: those it downloaded and those the user imported.
-/// Every call blocks until it is done.
+/// The port through which the application keeps the list of models on
+/// the user's disk, GGUF files and safetensors folders: those it
+/// downloaded and those the user imported. Every call blocks until it is
+/// done.
 ///
-/// A model is known by its file's path: two entries never share one. The
-/// list outlives the app: an implementation keeps it on disk.
+/// A model is known by its path, a file's or a folder's: two entries
+/// never share one. The list outlives the app: an implementation keeps it
+/// on disk.
 pub trait ModelLibrary {
     /// Every model in the library, in the order they were added.
     fn list(&self) -> Result<Vec<LocalModel>, LibraryError>;
@@ -16,28 +18,33 @@ pub trait ModelLibrary {
     /// path, which keeps its place in the list.
     fn add(&mut self, model: &LocalModel) -> Result<(), LibraryError>;
 
-    /// Takes the model at `path` out of the library, and deletes its file
-    /// only when the file is the library's (see
-    /// [`LocalModel::file_belongs_to_library`]): an imported file is never
-    /// deleted. A file already gone is no error. Returns
-    /// [`LibraryError::NotInLibrary`] when no model has this path.
+    /// Takes the model at `path` out of the library, and deletes its files
+    /// only when they are the library's (see
+    /// [`LocalModel::file_belongs_to_library`]): an imported file or
+    /// folder is never deleted. Only the files the library wrote are
+    /// deleted ([`LocalModel::files_written`]), then a safetensors model's
+    /// folder once nothing else is left in it. A file already gone is no
+    /// error. Returns [`LibraryError::NotInLibrary`] when no model has
+    /// this path.
     fn remove(&mut self, path: &Path) -> Result<(), LibraryError>;
 
-    /// Adds the file at `path`, already on the user's disk, where it is,
-    /// without copying it, as added at `added_at`, and gives the new entry.
-    /// A file already in the library is not added twice: its entry is
-    /// given as it is.
+    /// Adds the model at `path`, already on the user's disk, where it is,
+    /// without copying it, as added at `added_at`, and gives the new entry:
+    /// a GGUF file, or the folder of a safetensors model, whose size is
+    /// that of all its files. A model already in the library is not added
+    /// twice: its entry is given as it is.
     ///
-    /// The file is checked first: [`LibraryError::FileNotFound`] when
-    /// there is no file at `path` or it cannot be read,
-    /// [`LibraryError::UnsupportedFormat`] when it does not start like a
-    /// GGUF file.
+    /// It is checked first: [`LibraryError::FileNotFound`] when there is
+    /// nothing at `path` or it cannot be read,
+    /// [`LibraryError::UnsupportedFormat`] when it is a file that does not
+    /// start like a GGUF file, or a folder that does not hold a safetensors
+    /// model (see `ModelFormat::from_folder_files`).
     fn import(&mut self, path: &Path, added_at: Timestamp) -> Result<LocalModel, LibraryError>;
 
-    /// Looks for every model's file on disk and records what it finds:
-    /// a model whose file is gone is marked missing, one whose file is
-    /// back is not any more. No model leaves the library: a file may come
-    /// back, for example on a drive plugged in again.
+    /// Looks for every model on disk and records what it finds: a model
+    /// whose file or folder is gone is marked missing, one that is back is
+    /// not any more. No model leaves the library: it may come back, for
+    /// example on a drive plugged in again.
     fn reconcile(&mut self) -> Result<(), LibraryError>;
 }
 
@@ -51,13 +58,14 @@ pub enum LibraryError {
     /// No model of the library has the requested path.
     #[error("no model of the library has this path")]
     NotInLibrary,
-    /// There is no file to import at the requested path, or it cannot be
-    /// read.
-    #[error("file not found or not readable")]
+    /// There is no file or folder to import at the requested path, or it
+    /// cannot be read.
+    #[error("file or folder not found or not readable")]
     FileNotFound,
-    /// The file to import is not in a format a model can be loaded from:
-    /// it does not start like a GGUF file.
-    #[error("the file is not a GGUF model")]
+    /// What is to be imported is not in a format a model can be loaded
+    /// from: a file that does not start like a GGUF file, or a folder that
+    /// does not hold a safetensors model.
+    #[error("neither a GGUF file nor a safetensors model's folder")]
     UnsupportedFormat,
     /// The library's list or its files could not be read or written. The
     /// text comes from the underlying library and is meant for logs, never

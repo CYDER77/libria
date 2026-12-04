@@ -7,7 +7,7 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    keep_hub_private();
+    set_environment();
     match libria_desktop::run() {
         Ok(()) => ExitCode::SUCCESS,
         // `run` has already written the reason to the log.
@@ -15,16 +15,19 @@ fn main() -> ExitCode {
     }
 }
 
-/// Tells the hub client, through the environment where it reads these
-/// settings, to send no telemetry and no token of the user's own
-/// Hugging Face login (see `libria_hub::PRIVATE_ENVIRONMENT`).
-fn keep_hub_private() {
-    for (name, value) in libria_hub::PRIVATE_ENVIRONMENT {
+/// Sets the environment the app's libraries read their settings from
+/// (see `libria_desktop::startup_environment`): the hub client sends no
+/// telemetry and no token of the user's own Hugging Face login, and candle
+/// computes on one thread per physical core.
+fn set_environment() {
+    let variables = libria_desktop::startup_environment(|name| std::env::var_os(name).is_some());
+    for (name, value) in variables {
         // The one way to give these settings; see the SAFETY comment.
         #[allow(unsafe_code)]
         // SAFETY: changing the environment is unsound only while another
         // thread may read it. This runs first in `main`, before Tauri, the
-        // worker or the hub client start any thread.
+        // worker, the hub client or candle start any thread; counting the
+        // cores starts none.
         unsafe {
             std::env::set_var(name, value);
         }

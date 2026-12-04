@@ -41,6 +41,13 @@ pub fn estimate_memory_fit(file_size_bytes: u64, memory_bytes: u64) -> MemoryFit
     }
 }
 
+/// The memory a model of `file_size_bytes` bytes of weights likely needs,
+/// as [`estimate_memory_fit`] counts it: its weights and a fifth more, to
+/// tell the user how far it is from the memory they have.
+pub fn estimate_memory_needed(file_size_bytes: u64) -> u64 {
+    file_size_bytes.saturating_add(file_size_bytes / 5)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,5 +86,19 @@ mod tests {
     #[test]
     fn an_enormous_file_does_not_overflow_the_estimate() {
         assert_eq!(estimate_memory_fit(u64::MAX, u64::MAX), MemoryFit::Tight);
+    }
+
+    #[test]
+    fn the_memory_needed_is_the_weights_and_a_fifth_more() {
+        assert_eq!(estimate_memory_needed(10 * GIB), 12 * GIB);
+        assert_eq!(estimate_memory_needed(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn exactly_the_memory_needed_fits_and_less_does_not() {
+        let needed = estimate_memory_needed(10 * GIB);
+
+        assert_eq!(estimate_memory_fit(10 * GIB, needed), MemoryFit::Fits);
+        assert_eq!(estimate_memory_fit(10 * GIB, needed - 1), MemoryFit::Tight);
     }
 }

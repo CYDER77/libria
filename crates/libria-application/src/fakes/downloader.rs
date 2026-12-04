@@ -2,7 +2,7 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use libria_domain::{DownloadProgress, RemoteFile, Sha256, Timestamp};
+use libria_domain::{Checksum, DownloadProgress, RemoteFile, Timestamp};
 
 use crate::ports::{DownloadError, DownloadOutcome, DownloadedFile, ModelDownloader};
 
@@ -10,7 +10,8 @@ use crate::ports::{DownloadError, DownloadOutcome, DownloadedFile, ModelDownload
 /// bytes, and keeps count of the bytes each file has on disk, so use cases
 /// can be tested without a network or a disk. It can be told how much
 /// space is free, that a file is already partly there, that the content
-/// served is damaged, or that the connection drops.
+/// served is damaged, that the connection drops, or that files cannot be
+/// deleted.
 ///
 /// Files are written in `/downloads/<repository>/<file name>`, with a
 /// `.part` extension while partial. It has no clock: what it writes is
@@ -31,8 +32,9 @@ struct State {
     available_space: u64,
     step_bytes: u64,
     on_disk: Vec<OnDisk>,
-    served_checksums: Vec<(RemoteFile, Sha256)>,
+    served_checksums: Vec<(RemoteFile, Checksum)>,
     connection_drop: Option<(u64, DownloadError)>,
+    discard_failure: Option<DownloadError>,
     download_calls: Vec<DownloadCall>,
 }
 
@@ -64,6 +66,7 @@ impl Default for FakeModelDownloader {
                 on_disk: Vec::new(),
                 served_checksums: Vec::new(),
                 connection_drop: None,
+                discard_failure: None,
                 download_calls: Vec::new(),
             })),
         }
@@ -103,9 +106,11 @@ impl FakeModelDownloader {
     }
 
     /// The same downloader, but the content it serves for `file` has this
-    /// SHA-256 rather than the catalogue's, as a damaged file would.
-    pub fn serving_content_with(self, file: &RemoteFile, sha256: Sha256) -> Self {
-        self.lock().served_checksums.push((file.clone(), sha256));
+    /// checksum rather than the catalogue's, as a damaged file would.
+    pub fn serving_content_with(self, file: &RemoteFile, checksum: impl Into<Checksum>) -> Self {
+        self.lock()
+            .served_checksums
+            .push((file.clone(), checksum.into()));
         self
     }
 
@@ -117,10 +122,11 @@ impl FakeModelDownloader {
         self
     }
 
-    /// How many bytes of `file` are on disk: 0 when none, its size once
-    /// complete.
-    pub fn bytes_on_disk(&self, file: &RemoteFile) -> u64 {
-        self.lock().bytes_on_disk(file)
+    /// The same downloader, but deleting a file fails with `error`, every
+    /// time, as on a disk that became read-only.
+    pub fn refusing_to_discard_with(self, error: DownloadError) -> Self {
+        self.lock().discard_failure = Some(error);
+        self
     }
 
     /// Every download it or its clones were asked for, oldest first.
@@ -157,16 +163,6 @@ impl State {
             .map_or(0, |on_disk| on_disk.bytes)
     }
 
-    /// The bytes of `file` an unfinished download left; 0 once complete.
-    fn partial_size(&self, file: &RemoteFile) -> u64 {
-        let bytes = self.bytes_on_disk(file);
-        if bytes < file.file.size_bytes() {
-            bytes
-        } else {
-            0
-        }
-    }
-
     fn set_on_disk(&mut self, file: &RemoteFile, bytes: u64, written_at: Timestamp) {
         self.on_disk.retain(|on_disk| on_disk.file != *file);
         self.on_disk.push(OnDisk {
@@ -176,12 +172,16 @@ impl State {
         });
     }
 
-    /// The SHA-256 of the content it serves for `file`.
-    fn served_checksum(&self, file: &RemoteFile) -> Sha256 {
+    /// The checksum of the content it serves for `file`: the catalogue's,
+    /// unless told otherwise.
+    fn served_checksum(&self, file: &RemoteFile) -> Checksum {
         self.served_checksums
             .iter()
             .find(|(served, _)| served == file)
-            .map_or_else(|| file.file.sha256().clone(), |(_, sha256)| sha256.clone())
+            .map_or_else(
+                || file.file.checksum().clone(),
+                |(_, checksum)| checksum.clone(),
+            )
     }
 }
 
@@ -190,8 +190,8 @@ impl ModelDownloader for FakeModelDownloader {
         Ok(self.lock().available_space)
     }
 
-    fn partial_size(&self, file: &RemoteFile) -> Result<u64, DownloadError> {
-        Ok(self.lock().partial_size(file))
+    fn bytes_on_disk(&self, file: &RemoteFile) -> Result<u64, DownloadError> {
+        Ok(self.lock().bytes_on_disk(file))
     }
 
     fn download(
@@ -236,12 +236,16 @@ impl ModelDownloader for FakeModelDownloader {
         }
         Ok(DownloadOutcome::Complete(DownloadedFile {
             path: Self::path_of(file),
-            sha256: self.lock().served_checksum(file),
+            checksum: self.lock().served_checksum(file),
         }))
     }
 
     fn discard(&mut self, file: &RemoteFile) -> Result<(), DownloadError> {
-        self.lock().on_disk.retain(|on_disk| on_disk.file != *file);
+        let mut state = self.lock();
+        if let Some(error) = &state.discard_failure {
+            return Err(error.clone());
+        }
+        state.on_disk.retain(|on_disk| on_disk.file != *file);
         Ok(())
     }
 
@@ -266,7 +270,7 @@ impl ModelDownloader for FakeModelDownloader {
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::{ModelFile, RepositoryId};
+    use libria_domain::{ModelFile, RepositoryId, Sha256};
 
     use super::*;
 
@@ -277,8 +281,8 @@ mod tests {
         use crate::ports::DownloadError;
 
         /// A fake downloader serving `files`, 16 KiB at a time. It has no
-        /// content to serve: the checksum it gives is the catalogue's, which
-        /// the contract makes the content's.
+        /// content to serve: the checksum it gives is the catalogue's, of
+        /// whichever kind, which the contract makes the content's.
         fn serving(files: Vec<ServedFile>) -> FakeModelDownloader {
             let downloader = FakeModelDownloader::default().in_steps_of(16 * 1024);
             let drop = files.iter().find_map(|served| served.connection_drops_at);
@@ -318,16 +322,6 @@ mod tests {
     }
 
     #[test]
-    fn a_complete_file_is_not_a_partial_one() {
-        let mut downloader = FakeModelDownloader::default();
-
-        download(&mut downloader);
-
-        assert_eq!(downloader.bytes_on_disk(&remote_file()), 4_000);
-        assert_eq!(downloader.partial_size(&remote_file()), Ok(0));
-    }
-
-    #[test]
     fn clones_share_one_disk_and_one_record_of_calls() {
         let mut downloader = FakeModelDownloader::default();
         let mut clone = downloader.clone();
@@ -335,7 +329,7 @@ mod tests {
         download(&mut downloader);
         clone.discard(&remote_file()).unwrap();
 
-        assert_eq!(downloader.bytes_on_disk(&remote_file()), 0);
+        assert_eq!(downloader.bytes_on_disk(&remote_file()), Ok(0));
         assert_eq!(clone.download_calls().len(), 1);
     }
 

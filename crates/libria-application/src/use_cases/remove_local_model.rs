@@ -3,12 +3,12 @@ use std::path::Path;
 use crate::ApplicationError;
 use crate::ports::ModelLibrary;
 
-/// Use case: the user takes a model out of the library. A downloaded file
-/// is deleted with it, to give its space back; an imported file stays on
-/// the user's disk, untouched. Returns a library `NotInLibrary` error
+/// Use case: the user takes a model out of the library. A downloaded
+/// model's files are deleted with it, to give their space back; an
+/// imported file or folder stays on the user's disk, untouched. Returns a library `NotInLibrary` error
 /// when no model of the library has this path, and
 /// [`ApplicationError::ModelLoaded`] when it is the model `loaded` now:
-/// the engine reads from its file.
+/// the engine reads from its files.
 pub fn remove_local_model(
     library: &mut dyn ModelLibrary,
     path: &Path,
@@ -23,7 +23,10 @@ pub fn remove_local_model(
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::{LocalModel, ModelFile, RemoteFile, RepositoryId, Sha256, Timestamp};
+    use libria_domain::{
+        LocalModel, ModelFile, ModelFormat, ModelPackage, RemotePackage, RepositoryId, Sha256,
+        Timestamp,
+    };
 
     use super::*;
     use crate::contract::model_library::LibraryDisk;
@@ -31,14 +34,15 @@ mod tests {
     use crate::ports::LibraryError;
 
     fn downloaded() -> LocalModel {
-        let source = RemoteFile {
+        let file = ModelFile::new(
+            "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+            4_000,
+            Sha256::from_hex(&"ab".repeat(32)).unwrap(),
+        )
+        .unwrap();
+        let source = RemotePackage {
             repository: RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct-GGUF").unwrap(),
-            file: ModelFile::new(
-                "qwen2.5-0.5b-instruct-q4_k_m.gguf",
-                4_000,
-                Sha256::from_hex(&"ab".repeat(32)).unwrap(),
-            )
-            .unwrap(),
+            package: ModelPackage::new(ModelFormat::Gguf, vec![file]).unwrap(),
         };
         LocalModel::downloaded(
             "/downloads/qwen.gguf",
@@ -53,6 +57,7 @@ mod tests {
         LocalModel::imported(
             "/home/me/llama.gguf",
             8_000,
+            ModelFormat::Gguf,
             Timestamp::from_unix_millis(2_000),
         )
         .unwrap()

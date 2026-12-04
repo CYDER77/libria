@@ -27,6 +27,14 @@ pub enum ErrorCode {
     /// The file holds only part of a model, such as a multi-token
     /// prediction head, and cannot chat on its own.
     IncompleteModel,
+    /// The model's folder lacks one of its files; its name goes to the
+    /// logs.
+    MissingModelFile,
+    /// The model belongs to a family of networks the engine cannot run;
+    /// its name goes to the logs.
+    UnsupportedArchitecture,
+    /// The computer has too little memory to spare for the model.
+    NotEnoughMemory,
     /// A reply was asked for before any model was loaded.
     NoModelLoaded,
     /// The conversation no longer fits in the model's context window.
@@ -105,6 +113,20 @@ pub(crate) fn code_of(error: ApplicationError) -> ErrorCode {
         ApplicationError::Inference(InferenceError::EngineFailure(details)) => {
             tracing::error!("inference engine failure: {details}");
         }
+        ApplicationError::Inference(InferenceError::MissingModelFile(file)) => {
+            tracing::warn!("the model's folder lacks {file}");
+        }
+        ApplicationError::Inference(InferenceError::UnsupportedArchitecture(name)) => {
+            tracing::warn!("model architecture {name:?} is not supported");
+        }
+        ApplicationError::Inference(InferenceError::NotEnoughMemory {
+            needed_bytes,
+            available_bytes,
+        }) => {
+            tracing::warn!(
+                "the model needs {needed_bytes} bytes of memory, {available_bytes} are free"
+            );
+        }
         ApplicationError::Repository(RepositoryError::StorageFailure(details)) => {
             tracing::error!("conversation storage failure: {details}");
         }
@@ -181,10 +203,12 @@ impl From<DomainError> for ErrorCode {
             // no repository id, or no file name, names nothing there.
             DomainError::InvalidRepositoryId => Self::RepositoryNotFound,
             DomainError::EmptyFileName => Self::RemoteFileNotFound,
-            // The page sends back the checksum the catalogue gave it, and
-            // the downloader checks the progress it reports: only a bug
-            // breaks these.
-            DomainError::InvalidChecksum | DomainError::ProgressBeyondTotal => Self::Internal,
+            // The page sends back the files and checksums the catalogue
+            // gave it, and the downloader checks the progress it reports:
+            // only a bug breaks these.
+            DomainError::InvalidChecksum
+            | DomainError::InvalidPackage
+            | DomainError::ProgressBeyondTotal => Self::Internal,
         }
     }
 }
@@ -247,6 +271,9 @@ impl From<InferenceError> for ErrorCode {
             InferenceError::ModelNotFound => Self::ModelNotFound,
             InferenceError::UnsupportedFormat => Self::UnsupportedFormat,
             InferenceError::IncompleteModel => Self::IncompleteModel,
+            InferenceError::MissingModelFile(_) => Self::MissingModelFile,
+            InferenceError::UnsupportedArchitecture(_) => Self::UnsupportedArchitecture,
+            InferenceError::NotEnoughMemory { .. } => Self::NotEnoughMemory,
             InferenceError::NoModelLoaded => Self::NoModelLoaded,
             InferenceError::ContextTooLong => Self::ContextTooLong,
             InferenceError::MissingChatTemplate => Self::MissingChatTemplate,
@@ -265,11 +292,30 @@ mod tests {
 
     #[test]
     fn the_details_a_code_drops_are_logged_first() {
-        let cases: [(ApplicationError, ErrorCode, &str); 7] = [
+        let cases: [(ApplicationError, ErrorCode, &str); 10] = [
             (
                 InferenceError::EngineFailure("out of memory".to_owned()).into(),
                 ErrorCode::EngineFailure,
                 "out of memory",
+            ),
+            (
+                InferenceError::MissingModelFile("tokenizer.json".to_owned()).into(),
+                ErrorCode::MissingModelFile,
+                "tokenizer.json",
+            ),
+            (
+                InferenceError::UnsupportedArchitecture("mamba".to_owned()).into(),
+                ErrorCode::UnsupportedArchitecture,
+                "mamba",
+            ),
+            (
+                InferenceError::NotEnoughMemory {
+                    needed_bytes: 16_000_000_000,
+                    available_bytes: 9_000_000_000,
+                }
+                .into(),
+                ErrorCode::NotEnoughMemory,
+                "16000000000",
             ),
             (
                 RepositoryError::StorageFailure("disk full".to_owned()).into(),
@@ -369,6 +415,22 @@ mod tests {
             (
                 InferenceError::EngineFailure("out of memory".to_owned()).into(),
                 ErrorCode::EngineFailure,
+            ),
+            (
+                InferenceError::MissingModelFile("config.json".to_owned()).into(),
+                ErrorCode::MissingModelFile,
+            ),
+            (
+                InferenceError::UnsupportedArchitecture("mamba".to_owned()).into(),
+                ErrorCode::UnsupportedArchitecture,
+            ),
+            (
+                InferenceError::NotEnoughMemory {
+                    needed_bytes: 2,
+                    available_bytes: 1,
+                }
+                .into(),
+                ErrorCode::NotEnoughMemory,
             ),
             (ApplicationError::EmptyReply, ErrorCode::EmptyReply),
             (ApplicationError::ReplyPending, ErrorCode::Busy),
@@ -517,12 +579,15 @@ mod tests {
     }
 
     /// Every code, in declaration order.
-    const EVERY_CODE: [ErrorCode; 33] = [
+    const EVERY_CODE: [ErrorCode; 36] = [
         ErrorCode::EmptyMessage,
         ErrorCode::InvalidModelPath,
         ErrorCode::ModelNotFound,
         ErrorCode::UnsupportedFormat,
         ErrorCode::IncompleteModel,
+        ErrorCode::MissingModelFile,
+        ErrorCode::UnsupportedArchitecture,
+        ErrorCode::NotEnoughMemory,
         ErrorCode::NoModelLoaded,
         ErrorCode::ContextTooLong,
         ErrorCode::MissingChatTemplate,
@@ -563,6 +628,9 @@ mod tests {
             | ErrorCode::ModelNotFound
             | ErrorCode::UnsupportedFormat
             | ErrorCode::IncompleteModel
+            | ErrorCode::MissingModelFile
+            | ErrorCode::UnsupportedArchitecture
+            | ErrorCode::NotEnoughMemory
             | ErrorCode::NoModelLoaded
             | ErrorCode::ContextTooLong
             | ErrorCode::MissingChatTemplate

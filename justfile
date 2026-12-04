@@ -27,8 +27,24 @@ test:
 # Run the tests that need a real GGUF chat model.
 test-model *cargo_args:
     @test -n "${LIBRIA_TEST_MODEL:-}" || { echo "Set LIBRIA_TEST_MODEL to the path of a GGUF chat model (see crates/libria-llama/README.md)." >&2; exit 1; }
-    cargo test -p libria-llama --test real_model {{cargo_args}} -- --ignored
+    cargo test -p libria-llama --test contract {{cargo_args}} -- --ignored
     cargo test -p libria-desktop --test real_model -- --ignored
+
+# The model folder's path is read from LIBRIA_TEST_SAFETENSORS_MODEL
+# (crates/libria-candle/README.md suggests one). In release mode:
+# unoptimised, candle writes some 65 times slower. Extra arguments go to
+# cargo: `just test-safetensors --features cuda`.
+# Run the tests that need a real safetensors chat model.
+test-safetensors *cargo_args:
+    @test -n "${LIBRIA_TEST_SAFETENSORS_MODEL:-}" || { echo "Set LIBRIA_TEST_SAFETENSORS_MODEL to the folder of a safetensors chat model (see crates/libria-candle/README.md)." >&2; exit 1; }
+    cargo test --release -p libria-candle --test contract {{cargo_args}} -- --ignored
+
+# Both models' paths, as the two recipes above read them. In a development
+# build, like `just dev`: the workspace optimises candle even there.
+# Run the desktop test that chats with a GGUF model, then a safetensors one.
+test-both-formats:
+    @test -n "${LIBRIA_TEST_MODEL:-}" -a -n "${LIBRIA_TEST_SAFETENSORS_MODEL:-}" || { echo "Set LIBRIA_TEST_MODEL to a GGUF chat model and LIBRIA_TEST_SAFETENSORS_MODEL to a safetensors model's folder." >&2; exit 1; }
+    cargo test -p libria-desktop --test both_formats -- --ignored
 
 # They download from huggingface.co, so they need the network.
 # Run the tests that reach the real Hugging Face hub.

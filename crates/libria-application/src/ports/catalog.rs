@@ -1,26 +1,36 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-use libria_domain::{ModelFile, RemoteModel, RepositoryId};
+use libria_domain::{ModelFile, ModelFormat, RemoteModel, RepositoryId};
 
 /// The port through which the application browses a catalogue of models
 /// to download, such as the Hugging Face hub. Every call blocks until it
 /// is done.
 ///
-/// The catalogue only lists repositories, and files, that LibrIA can load:
-/// GGUF for now. Filtering the others out is the adapter's job.
+/// The catalogue only lists repositories that hold models in a format
+/// LibrIA loads, GGUF or safetensors, and says which. Filtering the others
+/// out is the adapter's job.
 pub trait ModelCatalog {
     /// One page of the repositories whose name contains `text`, ignoring
     /// case, or of every repository when `text` is empty, in the
-    /// catalogue's own order. A page holds at most `page.size` models,
-    /// and may hold fewer even when more follow, since a catalogue can cap
-    /// its pages: only [`Page::next`] says whether more follow. Following
-    /// the cursors from the first page gives each repository once.
-    fn search(&self, text: &str, page: &PageRequest) -> Result<Page<RemoteModel>, CatalogError>;
+    /// catalogue's own order: those offering a model in `format`, or in
+    /// any format LibrIA loads when it is `None`. A page holds at most
+    /// `page.size` models, and may hold fewer even when more follow, since
+    /// a catalogue can cap its pages: only [`Page::next`] says whether
+    /// more follow. Following the cursors from the first page, with the
+    /// same text and format, gives each repository once.
+    fn search(
+        &self,
+        text: &str,
+        format: Option<ModelFormat>,
+        page: &PageRequest,
+    ) -> Result<Page<RemoteModel>, CatalogError>;
 
-    /// The files of `repository` that a model can be loaded from, or
-    /// [`CatalogError::RepositoryNotFound`] when there is no such
-    /// repository.
+    /// The files of `repository`, folders included, each with its size and
+    /// checksum, or [`CatalogError::RepositoryNotFound`] when there is no
+    /// such repository. Which of them make up a model is the domain's
+    /// rule (`ModelPackage::in_repository`). A file whose checksum the
+    /// catalogue does not give is left out.
     fn list_files(&self, repository: &RepositoryId) -> Result<Vec<ModelFile>, CatalogError>;
 }
 

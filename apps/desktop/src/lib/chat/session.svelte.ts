@@ -235,7 +235,7 @@ export class ChatSession {
       await this.#backend.loadModel(model.path)
       this.#model = { status: 'ready', file: model.name, path: model.path }
     } catch (rejection) {
-      // A failed load may have freed the previous model: claim none.
+      // A refused load leaves no model, not even the previous one.
       this.#model = { status: 'none' }
       this.#error = errorCode(rejection)
     }

@@ -21,7 +21,7 @@ const WEIGHTS: &str = "model.safetensors";
 /// The list of the parts the safetensors weights are spread over.
 const WEIGHTS_INDEX: &str = "model.safetensors.index.json";
 /// The files every safetensors model needs besides its weights: its
-/// configuration and its tokenizer, as the candle engine reads them.
+/// configuration and its tokenizer, as the safetensors engine reads them.
 const REQUIRED: [&str; 3] = ["config.json", "tokenizer.json", "tokenizer_config.json"];
 /// The files a safetensors model may have that the engine reads when they
 /// are there: more tokens that end a reply, and a chat template of its own.

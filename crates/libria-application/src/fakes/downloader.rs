@@ -10,7 +10,8 @@ use crate::ports::{DownloadError, DownloadOutcome, DownloadedFile, ModelDownload
 /// bytes, and keeps count of the bytes each file has on disk, so use cases
 /// can be tested without a network or a disk. It can be told how much
 /// space is free, that a file is already partly there, that the content
-/// served is damaged, or that the connection drops.
+/// served is damaged, that the connection drops, or that files cannot be
+/// deleted.
 ///
 /// Files are written in `/downloads/<repository>/<file name>`, with a
 /// `.part` extension while partial. It has no clock: what it writes is
@@ -33,6 +34,7 @@ struct State {
     on_disk: Vec<OnDisk>,
     served_checksums: Vec<(RemoteFile, Checksum)>,
     connection_drop: Option<(u64, DownloadError)>,
+    discard_failure: Option<DownloadError>,
     download_calls: Vec<DownloadCall>,
 }
 
@@ -64,6 +66,7 @@ impl Default for FakeModelDownloader {
                 on_disk: Vec::new(),
                 served_checksums: Vec::new(),
                 connection_drop: None,
+                discard_failure: None,
                 download_calls: Vec::new(),
             })),
         }
@@ -116,6 +119,13 @@ impl FakeModelDownloader {
     /// the downloads after it go through.
     pub fn dropping_connection_at(self, at_byte: u64, error: DownloadError) -> Self {
         self.lock().connection_drop = Some((at_byte, error));
+        self
+    }
+
+    /// The same downloader, but deleting a file fails with `error`, every
+    /// time, as on a disk that became read-only.
+    pub fn refusing_to_discard_with(self, error: DownloadError) -> Self {
+        self.lock().discard_failure = Some(error);
         self
     }
 
@@ -231,7 +241,11 @@ impl ModelDownloader for FakeModelDownloader {
     }
 
     fn discard(&mut self, file: &RemoteFile) -> Result<(), DownloadError> {
-        self.lock().on_disk.retain(|on_disk| on_disk.file != *file);
+        let mut state = self.lock();
+        if let Some(error) = &state.discard_failure {
+            return Err(error.clone());
+        }
+        state.on_disk.retain(|on_disk| on_disk.file != *file);
         Ok(())
     }
 

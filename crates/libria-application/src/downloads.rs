@@ -403,6 +403,12 @@ impl DownloadQueue {
         }
     }
 
+    /// Whether the download `id` has left the list: the user cancelled
+    /// it, perhaps once its transfer had stopped looking at its signal.
+    pub(crate) fn is_withdrawn(&self, id: DownloadId) -> bool {
+        self.entries.iter().all(|entry| entry.id != id)
+    }
+
     /// Notes that the transfer of the download `id` stopped without saying
     /// how it ended, as when it panics: the download fails with
     /// [`ApplicationError::TransferStopped`], keeping what arrived, and the

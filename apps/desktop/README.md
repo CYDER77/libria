@@ -62,7 +62,7 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
   `system.rs`), and only loads models and writes replies. The *transfer*
   thread owns a downloader and only fetches files, one at a time; the
   coordinator keeps a second downloader on the same folder, to measure
-  and delete partial files. The repository and the
+  and delete what downloads left. The repository and the
   library are the SQLite store of `libria-store` (see [Where
   conversations and models are
   kept](#where-conversations-and-models-are-kept)), the clock and ids
@@ -107,7 +107,10 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
   reports the progress at most four times a second (`pacing.rs`), and
   the coordinator pushes the whole list to the page as the `downloads`
   event after each change. Pausing keeps the partial file, which
-  resuming continues; cancelling deletes it. A complete file whose
+  resuming continues; cancelling deletes it, even when the transfer
+  had just stopped (paused, failed or complete) as the cancel came: the
+  coordinator then deletes its files, and the model does not enter the
+  library. A complete file whose
   SHA-256 is the catalogue's enters the library, with its repository's
   licence, and the page hears the `library` event. The list is kept in
   `libria.db` (table `downloads`) each time a download is asked for or
@@ -128,7 +131,9 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
   refused as `model_loaded` for the model loaded or loading.
 - **Changing model.** `load_model` is refused as `model_in_use` while a
   reply is queued or being written, and as `busy` while another model
-  loads. A message sent during a load waits for it.
+  loads. A message sent during a load waits for it. A model of another
+  format is loaded once the model before is freed; a refused load
+  leaves no model loaded, not even the one before.
 - **Renaming and deleting** work at any time. A reply being written is
   added to the conversation as it is stored when the reply ends, so a
   new title is kept; deleting a conversation withdraws its reply, or

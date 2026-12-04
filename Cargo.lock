@@ -3192,7 +3192,7 @@ dependencies = [
 
 [[package]]
 name = "libria-application"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libria-domain",
  "thiserror 2.0.21",
@@ -3201,7 +3201,7 @@ dependencies = [
 
 [[package]]
 name = "libria-candle"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "candle-core",
  "candle-nn",
@@ -3219,7 +3219,7 @@ dependencies = [
 
 [[package]]
 name = "libria-desktop"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libria-application",
  "libria-candle",
@@ -3243,7 +3243,7 @@ dependencies = [
 
 [[package]]
 name = "libria-domain"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "thiserror 2.0.21",
  "uuid",
@@ -3251,7 +3251,7 @@ dependencies = [
 
 [[package]]
 name = "libria-hub"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "fs4",
  "futures",
@@ -3271,7 +3271,7 @@ dependencies = [
 
 [[package]]
 name = "libria-llama"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libria-application",
  "libria-domain",
@@ -3281,7 +3281,7 @@ dependencies = [
 
 [[package]]
 name = "libria-store"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libria-application",
  "libria-domain",

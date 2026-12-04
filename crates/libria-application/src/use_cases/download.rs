@@ -184,12 +184,26 @@ pub(crate) fn discard_all(
 /// complete model enters the library with its licence, added at the time
 /// the download ended, and is given back; it leaves the queue. A download
 /// paused or failed stays in the queue, to be resumed.
+///
+/// A download the user cancelled after its transfer last looked at its
+/// signal ended as if no cancel had come: paused, failed or even
+/// complete. What the user asked for wins: what is on disk of its files
+/// is deleted through `downloader`, and nothing enters the library. The
+/// use case fails only when those files cannot be deleted.
 pub fn finish_download(
     queue: &mut DownloadQueue,
+    downloader: &mut dyn ModelDownloader,
     library: &mut dyn ModelLibrary,
     clock: &dyn Clock,
     finished: FinishedDownload,
-) -> Option<LocalModel> {
+) -> Result<Option<LocalModel>, ApplicationError> {
+    if queue.is_withdrawn(finished.id) {
+        // Noted first, so that the next download starts even when the
+        // files cannot be deleted.
+        queue.finish(finished.id, &Ok(Ended::Cancelled));
+        discard_all(downloader, &finished.package)?;
+        return Ok(None);
+    }
     let FinishedDownload {
         id,
         package,
@@ -204,7 +218,7 @@ pub fn finish_download(
         other => (other, None),
     };
     queue.finish(id, &ended);
-    added
+    Ok(added)
 }
 
 /// Records the complete download of `package`, at `path`, in the library.
@@ -222,7 +236,8 @@ fn add_to_library(
 
 /// Use case: the user cancels the download of `key`. It leaves the queue,
 /// and what it left on disk of every file is deleted: at once when it is
-/// not running, by [`run_download`] as it stops otherwise.
+/// not running, by [`run_download`] as it stops otherwise, or by
+/// [`finish_download`] when the transfer had stopped looking already.
 pub fn cancel_download(
     queue: &mut DownloadQueue,
     downloader: &mut dyn ModelDownloader,
@@ -343,7 +358,7 @@ mod tests {
         library: &mut FakeModelLibrary,
     ) -> Option<LocalModel> {
         let (finished, _) = run_next(queue, downloader);
-        finish_download(queue, library, &clock(), finished)
+        finish_download(queue, downloader, library, &clock(), finished).unwrap()
     }
 
     /// The state of the only download of `queue`.
@@ -585,7 +600,14 @@ mod tests {
                 queue.pause(&key());
             }
         });
-        let added = finish_download(&mut queue, &mut library, &clock(), finished);
+        let added = finish_download(
+            &mut queue,
+            &mut downloader,
+            &mut library,
+            &clock(),
+            finished,
+        )
+        .unwrap();
 
         assert_eq!(added, None);
         assert_eq!(only_state(&queue), DownloadState::Paused);
@@ -606,11 +628,18 @@ mod tests {
                 queue.pause(&key());
             }
         });
-        finish_download(&mut queue, &mut library, &clock(), paused);
+        finish_download(&mut queue, &mut downloader, &mut library, &clock(), paused).unwrap();
 
         queue.resume(&key());
         let (finished, reported) = run_next(&mut queue, &mut downloader);
-        let added = finish_download(&mut queue, &mut library, &clock(), finished);
+        let added = finish_download(
+            &mut queue,
+            &mut downloader,
+            &mut library,
+            &clock(),
+            finished,
+        )
+        .unwrap();
 
         assert_eq!(downloader.download_calls()[1].from_byte, 2_000);
         assert_eq!(reported, [3_000, 4_000]);
@@ -630,12 +659,19 @@ mod tests {
                 queue.pause(&DownloadKey::of(&package));
             }
         });
-        finish_download(&mut queue, &mut library, &clock(), paused);
+        finish_download(&mut queue, &mut downloader, &mut library, &clock(), paused).unwrap();
         assert_eq!(on_disk(&downloader, &package), [3_000, 500, 1_000]);
 
         queue.resume(&DownloadKey::of(&package));
         let (finished, reported) = run_next(&mut queue, &mut downloader);
-        let added = finish_download(&mut queue, &mut library, &clock(), finished);
+        let added = finish_download(
+            &mut queue,
+            &mut downloader,
+            &mut library,
+            &clock(),
+            finished,
+        )
+        .unwrap();
 
         let resumed_from: Vec<u64> = downloader.download_calls()[3..]
             .iter()
@@ -658,7 +694,14 @@ mod tests {
                 queue.cancel(&key());
             }
         });
-        let added = finish_download(&mut queue, &mut library, &clock(), finished);
+        let added = finish_download(
+            &mut queue,
+            &mut downloader,
+            &mut library,
+            &clock(),
+            finished,
+        )
+        .unwrap();
 
         assert_eq!(added, None);
         assert_eq!(queue.downloads().count(), 0);
@@ -681,10 +724,12 @@ mod tests {
         });
         finish_download(
             &mut queue,
+            &mut downloader,
             &mut FakeModelLibrary::default(),
             &clock(),
             finished,
-        );
+        )
+        .unwrap();
 
         assert_eq!(on_disk(&downloader, &package), [0, 0, 0]);
     }
@@ -702,10 +747,12 @@ mod tests {
         let finished = run_download(&mut downloader, job, &mut |_| {});
         finish_download(
             &mut queue,
+            &mut downloader,
             &mut FakeModelLibrary::default(),
             &clock(),
             finished,
-        );
+        )
+        .unwrap();
 
         assert_eq!(downloader.download_calls(), []);
         assert_eq!(only_state(&queue), DownloadState::Paused);
@@ -725,10 +772,12 @@ mod tests {
         let finished = run_download(&mut downloader, job, &mut |_| {});
         finish_download(
             &mut queue,
+            &mut downloader,
             &mut FakeModelLibrary::default(),
             &clock(),
             finished,
-        );
+        )
+        .unwrap();
 
         assert_eq!(downloader.download_calls(), []);
         assert_eq!(queue.downloads().count(), 0);
@@ -763,7 +812,7 @@ mod tests {
 
         let (failed, _) = run_next(&mut queue, &mut downloader);
         let failed_error = failed.error().cloned();
-        finish_download(&mut queue, &mut library, &clock(), failed);
+        finish_download(&mut queue, &mut downloader, &mut library, &clock(), failed).unwrap();
         queue.resume(&key());
         let (complete, _) = run_next(&mut queue, &mut downloader);
 
@@ -781,7 +830,14 @@ mod tests {
 
         request_download(&mut queue, &downloader, remote_file(), licence());
         let (finished, reported) = run_next(&mut queue, &mut downloader);
-        let added = finish_download(&mut queue, &mut library, &clock(), finished);
+        let added = finish_download(
+            &mut queue,
+            &mut downloader,
+            &mut library,
+            &clock(),
+            finished,
+        )
+        .unwrap();
 
         assert!(added.is_some());
         assert_eq!(downloader.download_calls()[1].from_byte, 2_000);
@@ -834,5 +890,94 @@ mod tests {
 
         assert_eq!(queue.downloads().count(), 0);
         assert_eq!(on_disk(&downloader, &remote_file()), [1_500]);
+    }
+
+    // The three tests below cancel a download once its transfer has looked
+    // at its signal for the last time, before its end is recorded: the
+    // transfer ended as if no cancel had come.
+
+    #[test]
+    fn a_download_cancelled_once_its_transfer_paused_deletes_its_bytes() {
+        let mut downloader = downloader();
+        let mut library = FakeModelLibrary::default();
+        let mut queue = requested(&downloader);
+        let job = queue.start_next().unwrap();
+        let paused = run_download(&mut downloader, job, &mut |progress| {
+            if progress.downloaded_bytes() == 2_000 {
+                queue.pause(&key());
+            }
+        });
+        cancel_download(&mut queue, &mut downloader, &key()).unwrap();
+
+        let added =
+            finish_download(&mut queue, &mut downloader, &mut library, &clock(), paused).unwrap();
+
+        assert_eq!(added, None);
+        assert_eq!(queue.downloads().count(), 0);
+        assert!(!queue.is_downloading());
+        assert_eq!(on_disk(&downloader, &remote_file()), [0]);
+    }
+
+    #[test]
+    fn a_download_cancelled_once_its_transfer_failed_deletes_its_bytes() {
+        let failure = DownloadError::Network("connection reset".to_owned());
+        let mut downloader = downloader().dropping_connection_at(2_000, failure);
+        let mut library = FakeModelLibrary::default();
+        let mut queue = requested(&downloader);
+        let (failed, _) = run_next(&mut queue, &mut downloader);
+        cancel_download(&mut queue, &mut downloader, &key()).unwrap();
+
+        let added =
+            finish_download(&mut queue, &mut downloader, &mut library, &clock(), failed).unwrap();
+
+        assert_eq!(added, None);
+        assert_eq!(queue.downloads().count(), 0);
+        assert_eq!(on_disk(&downloader, &remote_file()), [0]);
+    }
+
+    #[test]
+    fn a_download_cancelled_once_its_transfer_completed_is_deleted_not_added() {
+        let package = safetensors();
+        let mut downloader = downloader();
+        let mut library = FakeModelLibrary::default();
+        let mut queue = requested_package(&downloader, package.clone());
+        let (complete, _) = run_next(&mut queue, &mut downloader);
+        cancel_download(&mut queue, &mut downloader, &DownloadKey::of(&package)).unwrap();
+
+        let added = finish_download(
+            &mut queue,
+            &mut downloader,
+            &mut library,
+            &clock(),
+            complete,
+        )
+        .unwrap();
+
+        assert_eq!(added, None);
+        assert!(library_models(&library).is_empty());
+        assert!(!queue.is_downloading());
+        assert_eq!(on_disk(&downloader, &package), [0, 0, 0]);
+    }
+
+    #[test]
+    fn a_withdrawn_download_whose_bytes_cannot_be_deleted_says_so() {
+        let failure = DownloadError::Storage("read-only disk".to_owned());
+        let mut downloader = downloader();
+        let mut library = FakeModelLibrary::default();
+        let mut queue = requested(&downloader);
+        let job = queue.start_next().unwrap();
+        let paused = run_download(&mut downloader, job, &mut |progress| {
+            if progress.downloaded_bytes() == 2_000 {
+                queue.pause(&key());
+            }
+        });
+        cancel_download(&mut queue, &mut downloader, &key()).unwrap();
+        let mut downloader = downloader.refusing_to_discard_with(failure.clone());
+
+        let finished = finish_download(&mut queue, &mut downloader, &mut library, &clock(), paused);
+
+        assert_eq!(finished, Err(ApplicationError::Download(failure)));
+        assert_eq!(queue.downloads().count(), 0);
+        assert!(!queue.is_downloading());
     }
 }

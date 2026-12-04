@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-04
+
+Safetensors models: found, downloaded and run from the app, with
+candle, beside GGUF models, one model in memory at a time whichever its
+format.
+
 ### Added
 
 - In `libria-domain`: the `Safetensors` model format, whose models are
@@ -70,6 +76,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   paths it refuses to load, and writes at most `max_tokens` chunks.
 - `libria-llama`'s real-model tests are now its run of the engine
   contract (`tests/contract.rs`).
+- A refused load leaves no model loaded, not even the one before:
+  `load_model` unloads the engine when it fails. An engine may keep its
+  model when it refuses another before reading it (a damaged GGUF file,
+  a safetensors folder that lacks a file), but the window then said that
+  no model was loaded while that model kept its memory, and it could be
+  removed from the library while still in use.
+- `finish_download` takes the downloader, to delete the files of a
+  download cancelled as its transfer ended, and fails only when they
+  cannot be deleted (the desktop app logs it). `FakeModelDownloader`
+  can be told to fail its deletions (`refusing_to_discard_with`).
+
+### Fixed
+
+- A download cancelled just after its transfer had stopped (paused,
+  failed, or even complete) kept its files on disk, out of the list,
+  until the clean-up of abandoned downloads three days later; a complete
+  one even entered the library. What the user asked for now wins: its
+  files are deleted and nothing enters the library.
+- Three tests of the desktop worker failed now and then: two paused or
+  closed the app before the download had reached the point they
+  assumed, and one sent a message before the coordinator knew the
+  engine had stopped. They now wait for the download to stand where they
+  need it, and send that message to another conversation.
+
+### Known limitations
+
+- Safetensors models run with candle only in the Qwen2 family (Qwen2,
+  Qwen2.5); Discover marks the other architectures, and they are
+  refused when they load. Their weights are not quantized: about two
+  bytes of memory per weight, and slower replies than a `Q4_K_M` GGUF
+  file of the same model.
+- Switching from a GGUF model to a safetensors one, or back, gives the
+  first model's memory back; about 100 MB stay with the system's
+  memory allocator, reused by the next model.
+- The memory hint of Discover counts the model loaded as taken, so it
+  is pessimistic when the model chosen would replace it.
+- Models published in several files (`…-00001-of-00003.gguf`) are not
+  listed, and repositories with restricted access are refused: LibrIA
+  uses no Hugging Face account. Download those yourself and import them.
+- The model is not reloaded at start, and a refused load unloads the
+  model in use before.
+- A crash, or a kill, loses the reply being written (the user's message
+  is kept), and so does closing the window while the model still reads
+  a long conversation before its first word.
+- A full context window still ends a conversation, and a reply cut
+  short by a limit is recorded as complete.
+- GGUF models of an architecture unknown to the bundled llama.cpp, such
+  as LFM3, and chat formats its built-in template engine does not
+  recognise, such as Gemma 4, are refused.
+- The desktop app runs models on the CPU only; generation settings
+  cannot be changed.
+- No installer; tested on Arch Linux only.
 
 ## [0.3.0] - 2026-12-03
 
@@ -549,7 +607,8 @@ The first release: chat with a local GGUF model in a desktop window.
 - Generation settings use their defaults and cannot be changed.
 - No installer; tested on Arch Linux only.
 
-[Unreleased]: https://github.com/CYDER77/libria/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/CYDER77/libria/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/CYDER77/libria/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/CYDER77/libria/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/CYDER77/libria/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/CYDER77/libria/releases/tag/v0.1.0

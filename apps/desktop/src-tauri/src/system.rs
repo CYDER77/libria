@@ -43,8 +43,9 @@ pub struct MachineMemory;
 impl SystemMemory for MachineMemory {
     fn available_bytes(&self) -> Option<u64> {
         // A fresh reading each time: the port is asked rarely (when a
-        // repository's files are listed), and reading only the RAM is
-        // quick.
+        // repository's files are listed, and before a safetensors model
+        // loads, just after the model before it was freed), and reading
+        // only the RAM is quick.
         let mut system = System::new();
         system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
         // 0 is what sysinfo gives when the system did not tell.

@@ -11,6 +11,7 @@
 mod database;
 mod downloads;
 mod error;
+mod files;
 mod library;
 mod repository;
 mod schema;

@@ -1,11 +1,12 @@
 use std::path::Path;
 
 use libria_application::ports::{DownloadList, DownloadListError, SavedDownload};
-use libria_domain::{ModelFile, RemoteFile, RepositoryId, Sha256};
+use libria_domain::{ModelPackage, RemotePackage, RepositoryId};
 use rusqlite::{Connection, Row, params};
 
 use crate::database;
 use crate::error::StoreError;
+use crate::files::{self, DOWNLOAD_FILES};
 
 /// Keeps the downloads the user asked for and that have not ended in the
 /// SQLite database file, beside the conversations and the library, so
@@ -19,9 +20,9 @@ pub struct SqliteDownloadList {
     connection: Connection,
 }
 
-/// The columns of a download, in the order every statement below lists
+/// The columns of a download, in the order every `SELECT` below lists
 /// them.
-const COLUMNS: &str = "repository, file_name, size_bytes, sha256, licence";
+const COLUMNS: &str = "id, repository, format, licence";
 
 impl SqliteDownloadList {
     /// Opens the database file at `path`, creating it when missing, and
@@ -41,26 +42,35 @@ impl SqliteDownloadList {
         let mut statement = self
             .connection
             .prepare(&format!("SELECT {COLUMNS} FROM downloads ORDER BY id"))?;
-        let rows = statement.query_map([], DownloadRow::read)?;
-        rows.map(|row| row?.into_download()).collect()
+        let rows: Vec<DownloadRow> = statement
+            .query_map([], DownloadRow::read)?
+            .collect::<Result<_, _>>()?;
+        rows.into_iter()
+            .map(|row| row.into_download(&self.connection))
+            .collect()
     }
 
-    /// Writes `downloads` in place of the table's rows, all or nothing.
+    /// Writes `downloads`, with their files, in place of the table's rows,
+    /// all or nothing.
     fn write_all(&mut self, downloads: &[SavedDownload]) -> Result<(), StoreError> {
         let transaction = self.connection.transaction()?;
+        // Their files' rows go with them (ON DELETE CASCADE).
         transaction.execute("DELETE FROM downloads", [])?;
-        let mut insert = transaction.prepare(&format!(
-            "INSERT INTO downloads ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5)"
-        ))?;
+        let mut insert = transaction.prepare(
+            "INSERT INTO downloads (repository, format, licence) VALUES (?1, ?2, ?3) \
+             RETURNING id",
+        )?;
         for download in downloads {
-            let file = &download.file;
-            insert.execute(params![
-                file.repository.as_str(),
-                file.file.name(),
-                file.file.size_bytes(),
-                file.file.sha256().as_hex(),
-                download.licence,
-            ])?;
+            let package = &download.package;
+            let id: i64 = insert.query_row(
+                params![
+                    package.repository.as_str(),
+                    files::format_text(package.package.format()),
+                    download.licence,
+                ],
+                |row| row.get(0),
+            )?;
+            files::replace(&transaction, &DOWNLOAD_FILES, id, package.package.files())?;
         }
         drop(insert);
         transaction.commit()?;
@@ -80,10 +90,9 @@ impl DownloadList for SqliteDownloadList {
 
 /// A row of the `downloads` table, its columns as SQLite gives them.
 struct DownloadRow {
+    id: i64,
     repository: String,
-    file_name: String,
-    size_bytes: u64,
-    sha256: String,
+    format: String,
     licence: Option<String>,
 }
 
@@ -91,26 +100,23 @@ impl DownloadRow {
     /// Reads the columns in the order [`COLUMNS`] lists them.
     fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
-            repository: row.get(0)?,
-            file_name: row.get(1)?,
-            size_bytes: row.get(2)?,
-            sha256: row.get(3)?,
-            licence: row.get(4)?,
+            id: row.get(0)?,
+            repository: row.get(1)?,
+            format: row.get(2)?,
+            licence: row.get(3)?,
         })
     }
 
-    /// Rebuilds the download, checking the domain's rules on the way.
-    fn into_download(self) -> Result<SavedDownload, StoreError> {
-        let file = RemoteFile {
+    /// Rebuilds the download, with its files read from `connection`,
+    /// checking the domain's rules on the way.
+    fn into_download(self, connection: &Connection) -> Result<SavedDownload, StoreError> {
+        let files = files::read(connection, &DOWNLOAD_FILES, self.id)?;
+        let package = RemotePackage {
             repository: RepositoryId::new(&self.repository)?,
-            file: ModelFile::new(
-                &self.file_name,
-                self.size_bytes,
-                Sha256::from_hex(&self.sha256)?,
-            )?,
+            package: ModelPackage::new(files::parse_format(&self.format)?, files)?,
         };
         Ok(SavedDownload {
-            file,
+            package,
             licence: self.licence,
         })
     }

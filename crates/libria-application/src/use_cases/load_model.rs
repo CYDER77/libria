@@ -22,7 +22,13 @@ mod tests {
     use crate::ports::InferenceError;
 
     fn some_model() -> LocalModel {
-        LocalModel::imported("/models/tiny.gguf", 64, Timestamp::from_unix_millis(0)).unwrap()
+        LocalModel::imported(
+            "/models/tiny.gguf",
+            64,
+            ModelFormat::Gguf,
+            Timestamp::from_unix_millis(0),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -39,7 +45,9 @@ mod tests {
     #[test]
     fn a_model_whose_path_names_no_file_is_refused_before_the_engine() {
         let mut engine = FakeEngine::default();
-        let nameless = LocalModel::imported("/", 64, Timestamp::from_unix_millis(0)).unwrap();
+        let nameless =
+            LocalModel::imported("/", 64, ModelFormat::Gguf, Timestamp::from_unix_millis(0))
+                .unwrap();
 
         assert_eq!(
             load_model(&mut engine, &nameless),

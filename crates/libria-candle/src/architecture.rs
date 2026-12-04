@@ -9,6 +9,14 @@ use crate::errors::failure;
 use crate::folder::CONFIG;
 use crate::memory::{AttentionShape, count};
 
+/// The `model_type` of every architecture this engine runs, as a model's
+/// `config.json` names it: what the catalogue shows a model with, to say
+/// whether this version of LibrIA can run it.
+pub const SUPPORTED_ARCHITECTURES: &[&str] = &[QWEN2];
+
+/// Alibaba's Qwen2 and Qwen2.5 families.
+const QWEN2: &str = "qwen2";
+
 /// The architectures this engine runs: a closed list, read from the
 /// `model_type` of the model's `config.json` and mapped to candle's own
 /// implementation of each (ADR 0001). Each comes with its settings, read
@@ -29,7 +37,7 @@ impl Architecture {
             InferenceError::EngineFailure(format!("{CONFIG} does not name its model_type"))
         })?;
         match model_type.as_str() {
-            "qwen2" => Ok(Self::Qwen2(parse(config)?)),
+            QWEN2 => Ok(Self::Qwen2(parse(config)?)),
             _ => Err(InferenceError::UnsupportedArchitecture(model_type)),
         }
     }
@@ -170,6 +178,23 @@ mod tests {
                 head_dim: 4,
             }
         );
+    }
+
+    #[test]
+    fn every_architecture_listed_as_supported_is_run_and_no_other() {
+        for name in SUPPORTED_ARCHITECTURES {
+            let config = format!(r#"{{"model_type": "{name}"}}"#);
+
+            // Refused for its missing settings, never for its name.
+            assert!(
+                !matches!(
+                    Architecture::from_config(&config),
+                    Err(InferenceError::UnsupportedArchitecture(_))
+                ),
+                "{name}"
+            );
+        }
+        assert_eq!(SUPPORTED_ARCHITECTURES, ["qwen2"]);
     }
 
     #[test]

@@ -59,7 +59,7 @@
   const deleting = $derived(session.conversations.find(({ id }) => id === deletingId) ?? null)
   /** The model the user asked to remove, until they confirm or cancel. */
   let removing = $state<LocalModelView | null>(null)
-  /** The file the user asked to download, until they accept its licence or cancel. */
+  /** The model the user asked to download, until they accept its licence or cancel. */
   let confirming = $state<{ model: RemoteModelView; file: FileChoice } | null>(null)
   const asking = $derived(deleting !== null || removing !== null || confirming !== null)
   // Taken again each time the list changes, so that "today" follows the date.
@@ -121,7 +121,7 @@
     }
   }
 
-  /** What removing `model` does to its file. */
+  /** What removing `model` does to its files. */
   function removalDetail(model: LocalModelView): string {
     return model.origin.kind === 'downloaded'
       ? i18n.m.models.removeDeletes(formatBytes(model.sizeBytes, i18n.locale))
@@ -292,6 +292,7 @@
     <LicenceDialog
       model={confirming.model}
       file={confirming.file}
+      availableMemory={catalogue.opened?.availableMemory ?? null}
       onConfirm={confirmDownload}
       onCancel={() => (confirming = null)}
       onOpenLink={(url) => backend.openLink(url)}

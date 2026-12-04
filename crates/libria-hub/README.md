@@ -21,12 +21,18 @@ repository's page, where the user reads its licence.
   called. `HubCatalog::new(client)` and
   `HubDownloader::new(client, models_dir)` share it.
 - **Search** lists the repositories the hub tags `gguf` (every repository
-  holding a GGUF file), most downloaded first, with their licence (read
-  from the `license:` tag), download count and gated status.
-- **Listing a repository's files** gives its GGUF files, folders
-  included, with their size and the SHA-256 the hub publishes. A GGUF
-  file stored in Git rather than Git LFS has no published SHA-256 and is
-  left out.
+  holding a GGUF file), those it tags `safetensors` and files under text
+  generation (`pipeline_tag=text-generation`, which leaves out image,
+  audio and embedding models), or both, most downloaded first, with
+  their formats, licence (read from the `license:` tag), download count,
+  gated status and architecture (`model_type` in the `config.json` the
+  hub gives with the results).
+- **Listing a repository's files** gives every file, folders included,
+  with its size and its checksum: the SHA-256 the hub publishes for a
+  file stored with Git LFS (model weights), the Git blob id for a small
+  file stored in Git itself (`config.json`, the tokenizer). The
+  application picks the models from them. A file whose checksum the hub
+  does not give right is left out.
 - **Downloading** writes `<models_dir>/<owner>/<name>/<path in the
   repository>`, never into the Hugging Face cache other tools share. The
   caller chooses `models_dir`. While incomplete, the file is
@@ -35,14 +41,17 @@ repository's page, where the user reads its licence.
   While nothing arrives (the hub is slow or silent), the progress is
   asked again every quarter second, so a pause or a cancel never waits
   for the network. The next download asks the hub only for the missing
-  bytes (an HTTP `Range` request) and computes the SHA-256 of the whole
-  file, kept bytes included. A complete file already there, of the catalogue's
-  size, is read back for its SHA-256 without asking the hub: the app may
-  have closed after a download, before its model entered the library. A
+  bytes (an HTTP `Range` request) and computes the checksum of the whole
+  file, kept bytes included: its SHA-256, or its Git blob id (the SHA-1
+  of `blob <size>\0` then its bytes) for a file kept in Git. A complete
+  file already there, of the catalogue's size, is read back for its
+  checksum without asking the hub: the app may have closed after a
+  download, before its model entered the library. `bytes_on_disk` counts
+  such a file whole, a partial one by its size. A
   repository or file name that would lead out of the models folder
   (`..`, an absolute path) is refused before anything is asked, written
   or deleted.
-- **The checksum of the kept bytes is saved** beside the partial file,
+- **The SHA-256 of the kept bytes is saved** beside the partial file,
   in `<file>.part.state`, when a download stops or fails and every
   128 MiB, so that a resume does not read back gigabytes it already
   hashed: it reads only the bytes after the saved state (at most
@@ -53,6 +62,8 @@ repository's page, where the user reads its licence.
   bytes than the file has. Should the final SHA-256 still differ from
   the catalogue's after taking up a saved state, the whole file is read
   back before anything is decided: a bad state never costs a download.
+  The Git blob id of a file kept in Git is not saved: such files weigh a
+  few megabytes, and are read back.
   Reading bytes back asks the progress again after each mebibyte, so it
   can be stopped too. The state is deleted with its file (once
   complete, cancelled or abandoned).
@@ -103,6 +114,18 @@ repository's page, where the user reads its licence.
   for that many results plus the page, and skips the first ones. A
   workaround: later pages cost more, and a repository can be given twice,
   or skipped, if the hub's order changes between two pages.
+- **A search in both formats is two searches, merged.** The hub's search
+  takes one tag, and cannot ask for one tag or another. So a search in
+  any format asks for the GGUF repositories and the safetensors ones,
+  and merges them, most downloaded first; a repository offering both is
+  given once. Its cursor holds a position in each list ("12,8"). A
+  workaround with the same costs as the positions above, twice; to
+  replace if the hub ever searches several tags at once.
+- **SHA-1 for the small files.** The hub publishes no SHA-256 for a file
+  stored in Git rather than Git LFS, only its Git blob id, a SHA-1. SHA-1
+  is broken against a forger, but here it only checks that the bytes
+  received over HTTPS are those the hub listed, as Git does: the same
+  trust as the SHA-256 of the weights, given by the same hub.
 - **Timeouts.** reqwest sets none by default, so the crate gives hf-hub
   its own client with a connection timeout and a read timeout (silence
   between two reads), not a total timeout: a model download can rightly

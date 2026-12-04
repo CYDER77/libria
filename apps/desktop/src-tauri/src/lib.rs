@@ -18,12 +18,13 @@ mod worker;
 pub use catalogue::Catalogue;
 pub use error_code::ErrorCode;
 pub use startup::StartupError;
+pub use system::{engines, startup_environment};
 pub use views::{
-    ConversationSummaryView, ConversationView, DOWNLOADS_EVENT, DownloadRequestView,
-    DownloadStateView, DownloadView, FailureView, FileChoiceView, GENERATION_STATE_EVENT,
-    GenerationStateView, LIBRARY_EVENT, LocalModelView, MemoryFitView, MessageView,
-    ModelOriginView, RemoteModelView, RepositoryFilesView, RoleView, SearchPageView,
-    StartupProblemView, StateChangeView,
+    ChecksumView, ConversationSummaryView, ConversationView, DOWNLOADS_EVENT, DownloadRequestView,
+    DownloadStateView, DownloadView, FailureView, FileChoiceView, FormatView,
+    GENERATION_STATE_EVENT, GenerationStateView, LIBRARY_EVENT, LocalModelView, MemoryFitView,
+    MessageView, ModelOriginView, PackageFileView, RemoteModelView, RepositoryFilesView, RoleView,
+    SearchPageView, StartupProblemView, StateChangeView,
 };
 pub use worker::{ChatWorker, Shutdown, WorkerEvents, WorkerPorts};
 
@@ -35,7 +36,7 @@ use libria_hub::{HubCatalog, HubClient, HubDownloader, HubOptions};
 use tauri::{App, AppHandle, Emitter, Manager, RunEvent};
 
 use crate::startup::StartupReport;
-use crate::system::{MachineMemory, RandomIds, SystemClock, engines};
+use crate::system::{MachineMemory, RandomIds, SystemClock};
 
 /// How long the app waits, as it closes, for the reply being written to
 /// stop and be recorded. Stopping takes a few milliseconds, except while
@@ -133,6 +134,7 @@ fn start_worker(app: &App) -> Result<ChatWorker, StartupError> {
         MachineMemory,
         downloader(),
         move |repository| pages.page_url(repository),
+        libria_candle::SUPPORTED_ARCHITECTURES,
     )));
     let ports = WorkerPorts {
         engine: Box::new(engines()),

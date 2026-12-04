@@ -1,7 +1,8 @@
 //! Tests against the real Hugging Face hub, on one tiny public repository
 //! of llama.cpp's maintainers: `ggml-org/tiny-llamas`, whose
-//! `stories260K.gguf` weighs about 1 MB. They need the network, so they
-//! are ignored by default: run them with `just test-hub`.
+//! `stories260K.gguf` weighs about 1 MB; and on the small files of a
+//! public safetensors model, `Qwen/Qwen2.5-0.5B-Instruct`. They need the
+//! network, so they are ignored by default: run them with `just test-hub`.
 //!
 //! They check what the fake hub of the other tests cannot: that the real
 //! hub still answers the way this crate expects.
@@ -14,7 +15,7 @@ use std::ops::ControlFlow;
 use libria_application::ports::{
     DownloadError, DownloadOutcome, ModelCatalog, ModelDownloader, PageRequest,
 };
-use libria_domain::{ModelFile, RemoteFile, RepositoryId, Sha256};
+use libria_domain::{Checksum, ModelFile, ModelFormat, RemoteFile, RepositoryId, Sha256};
 use libria_hub::{HubCatalog, HubClient, HubDownloader, HubOptions};
 use tempfile::TempDir;
 
@@ -22,6 +23,9 @@ const REPOSITORY: &str = "ggml-org/tiny-llamas";
 const FILE: &str = "stories260K.gguf";
 const FILE_SIZE: u64 = 1_185_376;
 const FILE_SHA256: &str = "047bf46455a544931cff6fef14d7910154c56afbc23ab1c5e56a72e69912c04b";
+
+/// A public safetensors model of the `qwen2` architecture.
+const SAFETENSORS_REPOSITORY: &str = "Qwen/Qwen2.5-0.5B-Instruct";
 
 fn client() -> HubClient {
     HubClient::new(&HubOptions::default()).unwrap()
@@ -42,12 +46,10 @@ fn remote_file(name: &str) -> RemoteFile {
 #[ignore = "needs the network: run with `just test-hub`"]
 fn a_search_finds_the_repository_with_its_gated_status() {
     let catalog = HubCatalog::new(client());
-    let page = PageRequest {
-        size: NonZeroUsize::new(20).unwrap(),
-        after: None,
-    };
 
-    let found = catalog.search(REPOSITORY, &page).unwrap();
+    let found = catalog
+        .search(REPOSITORY, Some(ModelFormat::Gguf), &first_page())
+        .unwrap();
 
     let model = found
         .items
@@ -55,6 +57,64 @@ fn a_search_finds_the_repository_with_its_gated_status() {
         .find(|model| model.repository == repository())
         .expect("the repository is not among the results");
     assert!(!model.gated);
+    assert!(model.offers(ModelFormat::Gguf));
+}
+
+fn first_page() -> PageRequest {
+    PageRequest {
+        size: NonZeroUsize::new(20).unwrap(),
+        after: None,
+    }
+}
+
+#[test]
+#[ignore = "needs the network: run with `just test-hub`"]
+fn a_safetensors_search_finds_a_text_model_with_its_architecture() {
+    let catalog = HubCatalog::new(client());
+    let wanted = RepositoryId::new(SAFETENSORS_REPOSITORY).unwrap();
+
+    let found = catalog
+        .search(
+            SAFETENSORS_REPOSITORY,
+            Some(ModelFormat::Safetensors),
+            &first_page(),
+        )
+        .unwrap();
+
+    let model = found
+        .items
+        .iter()
+        .find(|model| model.repository == wanted)
+        .expect("the repository is not among the results");
+    assert!(model.offers(ModelFormat::Safetensors));
+    assert_eq!(model.architecture.as_deref(), Some("qwen2"));
+}
+
+#[test]
+#[ignore = "needs the network: run with `just test-hub`"]
+fn a_small_file_kept_in_git_is_downloaded_and_matches_its_git_blob_id() {
+    let catalog = HubCatalog::new(client());
+    let repository = RepositoryId::new(SAFETENSORS_REPOSITORY).unwrap();
+    let config = catalog
+        .list_files(&repository)
+        .unwrap()
+        .into_iter()
+        .find(|file| file.name() == "config.json")
+        .expect("no config.json listed");
+    assert!(matches!(config.checksum(), Checksum::GitBlobSha1(_)));
+    let folder = TempDir::new().unwrap();
+    let mut downloader = HubDownloader::new(client(), folder.path());
+    let file = RemoteFile {
+        repository,
+        file: config,
+    };
+
+    let result = downloader.download(&file, &mut |_| ControlFlow::Continue(()));
+
+    let Ok(DownloadOutcome::Complete(downloaded)) = result else {
+        panic!("expected a complete download, got {result:?}");
+    };
+    assert_eq!(&downloaded.checksum, file.file.checksum());
 }
 
 #[test]
@@ -65,7 +125,11 @@ fn the_files_come_with_the_size_and_sha256_the_hub_publishes() {
     let files = catalog.list_files(&repository()).unwrap();
 
     assert!(files.contains(&remote_file(FILE).file), "{files:?}");
-    assert!(files.iter().all(|file| file.name().ends_with(".gguf")));
+    let readme = files.iter().find(|file| file.name() == "README.md");
+    assert!(
+        readme.is_some_and(|file| matches!(file.checksum(), Checksum::GitBlobSha1(_))),
+        "{files:?}"
+    );
 }
 
 #[test]
@@ -86,7 +150,7 @@ fn a_file_is_downloaded_resumed_and_checked() {
         })
         .unwrap();
     assert_eq!(cancelled, DownloadOutcome::Cancelled);
-    let kept = downloader.partial_size(&file).unwrap();
+    let kept = downloader.bytes_on_disk(&file).unwrap();
     assert!(kept > 0);
 
     let mut least_reported = u64::MAX;
@@ -99,7 +163,7 @@ fn a_file_is_downloaded_resumed_and_checked() {
         panic!("expected a complete download, got {result:?}");
     };
     assert!(least_reported >= kept, "{least_reported} < {kept}");
-    assert_eq!(downloaded.sha256.as_hex(), FILE_SHA256);
+    assert_eq!(downloaded.checksum.as_hex(), FILE_SHA256);
     assert_eq!(
         std::fs::metadata(&downloaded.path).unwrap().len(),
         FILE_SIZE

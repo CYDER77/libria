@@ -13,7 +13,7 @@ use libria_application::use_cases;
 use libria_domain::RepositoryId;
 
 use crate::error_code::code_of;
-use crate::{ErrorCode, RepositoryFilesView, SearchPageView};
+use crate::{ErrorCode, FormatView, RepositoryFilesView, SearchPageView};
 
 /// How many repositories a page of results holds: a screenful, give or
 /// take, so the first answer comes quickly.
@@ -26,45 +26,61 @@ const PAGE_SIZE: NonZeroUsize = match NonZeroUsize::new(20) {
 type PageAddress = Box<dyn Fn(&RepositoryId) -> String + Send + Sync>;
 
 /// The catalogue, the computer's memory, and a downloader that only
-/// measures the partial files left by earlier downloads. Shared by every
-/// command (`Sync`), each call blocking until the catalogue answers.
+/// measures the files left by earlier downloads. Shared by every command
+/// (`Sync`), each call blocking until the catalogue answers.
 pub struct Catalogue {
     catalog: Box<dyn ModelCatalog + Send + Sync>,
     memory: Box<dyn SystemMemory + Send + Sync>,
     downloads: Box<dyn ModelDownloader + Send + Sync>,
     page_url: PageAddress,
+    supported_architectures: &'static [&'static str],
 }
 
 impl Catalogue {
     /// A catalogue searching `catalog`, telling files apart by whether
-    /// they fit in `memory`, finding their partial files with `downloads`
-    /// (on the folder the worker downloads to), and naming each
-    /// repository's page with `page_url`.
+    /// they fit in `memory`, finding what earlier downloads left of them
+    /// with `downloads` (on the folder the worker downloads to), naming
+    /// each repository's page with `page_url`, and telling the
+    /// architectures the safetensors engine runs by
+    /// `supported_architectures`.
     pub fn new(
         catalog: impl ModelCatalog + Send + Sync + 'static,
         memory: impl SystemMemory + Send + Sync + 'static,
         downloads: impl ModelDownloader + Send + Sync + 'static,
         page_url: impl Fn(&RepositoryId) -> String + Send + Sync + 'static,
+        supported_architectures: &'static [&'static str],
     ) -> Self {
         Self {
             catalog: Box::new(catalog),
             memory: Box::new(memory),
             downloads: Box::new(downloads),
             page_url: Box::new(page_url),
+            supported_architectures,
         }
     }
 
     /// One page of the repositories whose name contains `text` (every one,
-    /// most downloaded first, when it is blank), starting `after` the
-    /// cursor a previous page gave, or at the first one.
-    pub fn search(&self, text: &str, after: Option<String>) -> Result<SearchPageView, ErrorCode> {
+    /// most downloaded first, when it is blank), offering a model in
+    /// `format` (in any format when `None`), starting `after` the cursor a
+    /// previous page gave, or at the first one.
+    pub fn search(
+        &self,
+        text: &str,
+        format: Option<FormatView>,
+        after: Option<String>,
+    ) -> Result<SearchPageView, ErrorCode> {
         let request = PageRequest {
             size: PAGE_SIZE,
             after: after.map(PageCursor::new),
         };
-        let page =
-            use_cases::search_models(self.catalog.as_ref(), text, &request).map_err(code_of)?;
-        Ok(SearchPageView::new(page, &self.page_url))
+        let format = format.map(Into::into);
+        let page = use_cases::search_models(self.catalog.as_ref(), text, format, &request)
+            .map_err(code_of)?;
+        Ok(SearchPageView::new(
+            page,
+            &self.page_url,
+            self.supported_architectures,
+        ))
     }
 
     /// The files of `repository` ("owner/name"), smallest first, with
@@ -86,7 +102,7 @@ impl Catalogue {
 mod tests {
     use libria_application::fakes::{FakeModelCatalog, FakeModelDownloader, FakeSystemMemory};
     use libria_application::ports::CatalogError;
-    use libria_domain::{ModelFile, RemoteFile, RemoteModel, Sha256};
+    use libria_domain::{ModelFile, ModelFormat, RemoteFile, RemoteModel, Sha256};
 
     use super::*;
     use crate::views::MemoryFitView;
@@ -99,6 +115,8 @@ mod tests {
             licence: Some("apache-2.0".to_owned()),
             downloads: 1_000,
             gated: false,
+            formats: vec![ModelFormat::Gguf],
+            architecture: None,
         }
     }
 
@@ -125,6 +143,7 @@ mod tests {
             FakeSystemMemory::with_available(10 * GIB),
             downloads,
             page_url,
+            &["qwen2"],
         )
     }
 
@@ -143,8 +162,8 @@ mod tests {
     fn a_search_gives_a_page_of_twenty_results_and_the_cursor_to_the_next() {
         let catalogue = catalogue_of_25();
 
-        let first = catalogue.search("qwen", None).unwrap();
-        let second = catalogue.search("qwen", first.next.clone()).unwrap();
+        let first = catalogue.search("qwen", None, None).unwrap();
+        let second = catalogue.search("qwen", None, first.next.clone()).unwrap();
 
         assert_eq!(first.models.len(), 20);
         assert_eq!(first.models[0].repository, "Qwen/Model-0");
@@ -152,6 +171,41 @@ mod tests {
         assert_eq!(second.models.len(), 5);
         assert_eq!(second.models[0].repository, "Qwen/Model-20");
         assert_eq!(second.next, None);
+    }
+
+    #[test]
+    fn a_search_in_one_format_gives_the_repositories_offering_it_and_their_architecture() {
+        let mut safetensors = model("Qwen/Qwen2.5-0.5B-Instruct");
+        safetensors.formats = vec![ModelFormat::Safetensors];
+        safetensors.architecture = Some("qwen2".to_owned());
+        let mut unsupported = model("state-spaces/mamba-130m");
+        unsupported.formats = vec![ModelFormat::Safetensors];
+        unsupported.architecture = Some("mamba".to_owned());
+        let catalogue = catalogue_of(
+            FakeModelCatalog::with_models(vec![
+                model("Qwen/Qwen2.5-0.5B-Instruct-GGUF"),
+                safetensors,
+                unsupported,
+            ]),
+            FakeModelDownloader::default(),
+        );
+
+        let page = catalogue
+            .search("", Some(FormatView::Safetensors), None)
+            .unwrap();
+
+        let found: Vec<_> = page
+            .models
+            .iter()
+            .map(|model| (model.repository.as_str(), model.architecture_supported))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("Qwen/Qwen2.5-0.5B-Instruct", Some(true)),
+                ("state-spaces/mamba-130m", Some(false)),
+            ]
+        );
     }
 
     #[test]
@@ -195,7 +249,7 @@ mod tests {
             FakeModelDownloader::default(),
         );
 
-        assert_eq!(catalogue.search("", None), Err(ErrorCode::Offline));
+        assert_eq!(catalogue.search("", None, None), Err(ErrorCode::Offline));
         assert_eq!(
             catalogue.list_files("Qwen/Qwen2.5-7B-Instruct-GGUF"),
             Err(ErrorCode::Offline)

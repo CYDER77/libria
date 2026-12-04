@@ -28,7 +28,9 @@ use libria_application::ports::{
 };
 use libria_application::queue::{GenerationQueue, StateChange};
 use libria_application::use_cases::{self, ReplyJob, WrittenReply};
-use libria_domain::{ConversationId, DownloadProgress, GenerationParams, LocalModel, RemoteFile};
+use libria_domain::{
+    ConversationId, DownloadProgress, GenerationParams, LocalModel, RemotePackage,
+};
 
 use crate::error_code::code_of;
 use crate::pacing::{PROGRESS_INTERVAL, ProgressPacer};
@@ -150,7 +152,7 @@ enum Request {
 /// What the user asks of the downloads.
 enum DownloadAction {
     Start {
-        file: RemoteFile,
+        package: RemotePackage,
         licence: Option<String>,
     },
     Pause(DownloadKey),
@@ -318,16 +320,17 @@ impl ChatWorker {
         self.ask(|answer| Request::ListDownloads { answer })
     }
 
-    /// Queues the download of `file`, of a repository published under
-    /// `licence`, which the user accepted; or resumes it when it is paused
-    /// or failed. Returns at once: the file is fetched on the transfer
-    /// thread, one at a time, and enters the library once complete.
+    /// Queues the download of the model `package`, of a repository
+    /// published under `licence`, which the user accepted; or resumes it
+    /// when it is paused or failed. Returns at once: its files are fetched
+    /// on the transfer thread, one at a time, and the model enters the
+    /// library once all of them are complete.
     pub fn start_download(
         &self,
-        file: RemoteFile,
+        package: RemotePackage,
         licence: Option<String>,
     ) -> Result<(), ErrorCode> {
-        self.download(DownloadAction::Start { file, licence })
+        self.download(DownloadAction::Start { package, licence })
     }
 
     /// Pauses the download of `key`, keeping what arrived.
@@ -637,11 +640,11 @@ impl Coordinator {
 
     fn act_on_download(&mut self, action: DownloadAction) -> Result<(), ErrorCode> {
         match action {
-            DownloadAction::Start { file, licence } => {
+            DownloadAction::Start { package, licence } => {
                 use_cases::request_download(
                     &mut self.downloads,
                     self.downloader.as_ref(),
-                    file,
+                    package,
                     licence,
                 );
             }
@@ -839,8 +842,8 @@ mod tests {
     };
     use libria_application::queue::GenerationState;
     use libria_domain::{
-        DownloadProgress, GenerationParams, Message, ModelDescriptor, ModelFile, RemoteFile,
-        RepositoryId, Sha256, Timestamp,
+        DownloadProgress, GenerationParams, Message, ModelDescriptor, ModelFile, ModelFormat,
+        ModelPackage, RemoteFile, RepositoryId, Sha256, Timestamp,
     };
     use libria_store::{SqliteConversationRepository, SqliteModelLibrary};
     use tempfile::TempDir;
@@ -849,7 +852,7 @@ mod tests {
     use super::*;
     use crate::views::ModelOriginView;
     use crate::views::parse_id;
-    use crate::{DownloadStateView, GenerationStateView, MessageView, RoleView};
+    use crate::{DownloadStateView, FormatView, GenerationStateView, MessageView, RoleView};
 
     /// How long a test waits for a request that should be answered at once.
     const TIME_LIMIT: Duration = Duration::from_secs(5);
@@ -874,8 +877,13 @@ mod tests {
         let mut library = FakeModelLibrary::default()
             .with_gguf_file(file_to_import(), 64)
             .with_file(not_a_model(), b"Remember the milk.");
-        let model =
-            LocalModel::imported(some_model_path(), 64, Timestamp::from_unix_millis(0)).unwrap();
+        let model = LocalModel::imported(
+            some_model_path(),
+            64,
+            ModelFormat::Gguf,
+            Timestamp::from_unix_millis(0),
+        )
+        .unwrap();
         library.add(&model).unwrap();
         library
     }
@@ -1457,6 +1465,7 @@ mod tests {
             LocalModelView {
                 path: "/home/me/Downloads/llama.gguf".to_owned(),
                 name: "llama.gguf".to_owned(),
+                format: FormatView::Gguf,
                 size_bytes: 64,
                 added_at: 0,
                 missing: false,
@@ -1768,8 +1777,17 @@ mod tests {
         }
     }
 
+    /// The model made of [`remote_file`] alone.
+    fn remote_package() -> RemotePackage {
+        let file = remote_file();
+        RemotePackage {
+            repository: file.repository,
+            package: ModelPackage::new(ModelFormat::Gguf, vec![file.file]).unwrap(),
+        }
+    }
+
     fn key() -> DownloadKey {
-        DownloadKey::of(&remote_file())
+        DownloadKey::of(&remote_package())
     }
 
     /// A fake downloader fetching 1,000 bytes at a time.
@@ -1805,8 +1823,8 @@ mod tests {
             self.inner.available_space()
         }
 
-        fn partial_size(&self, file: &RemoteFile) -> Result<u64, DownloadError> {
-            self.inner.partial_size(file)
+        fn bytes_on_disk(&self, file: &RemoteFile) -> Result<u64, DownloadError> {
+            self.inner.bytes_on_disk(file)
         }
 
         fn download(
@@ -1848,8 +1866,8 @@ mod tests {
             self.inner.available_space()
         }
 
-        fn partial_size(&self, file: &RemoteFile) -> Result<u64, DownloadError> {
-            self.inner.partial_size(file)
+        fn bytes_on_disk(&self, file: &RemoteFile) -> Result<u64, DownloadError> {
+            self.inner.bytes_on_disk(file)
         }
 
         fn download(
@@ -1958,13 +1976,13 @@ mod tests {
     }
 
     fn start_download(worker: &ChatWorker) {
-        worker.start_download(remote_file(), licence()).unwrap();
+        worker.start_download(remote_package(), licence()).unwrap();
     }
 
     /// The download of [`remote_file`], as the list of downloads keeps it.
     fn saved() -> SavedDownload {
         SavedDownload {
-            file: remote_file(),
+            package: remote_package(),
             licence: licence(),
         }
     }
@@ -2057,7 +2075,7 @@ mod tests {
         wait_for_downloads(&heard, |list| {
             only(list, DownloadStateView::Paused, Some(2_000))
         });
-        assert_eq!(disk.bytes_on_disk(&remote_file()), 2_000);
+        assert_eq!(disk.bytes_on_disk(&remote_file()), Ok(2_000));
 
         worker.resume_download(key()).unwrap();
         drop(open);
@@ -2080,7 +2098,7 @@ mod tests {
         drop(open);
 
         wait_for_downloads(&heard, <[DownloadView]>::is_empty);
-        eventually(|| disk.bytes_on_disk(&remote_file()) == 0);
+        eventually(|| disk.bytes_on_disk(&remote_file()) == Ok(0));
         assert!(heard.library.try_recv().is_err());
     }
 
@@ -2102,7 +2120,7 @@ mod tests {
 
         worker.cancel_download(key()).unwrap();
 
-        assert_eq!(disk.bytes_on_disk(&remote_file()), 0);
+        assert_eq!(disk.bytes_on_disk(&remote_file()), Ok(0));
         assert_eq!(worker.list_downloads(), Ok(vec![]));
     }
 
@@ -2200,7 +2218,7 @@ mod tests {
 
         assert_eq!(outcome, Shutdown::Complete);
         // The second piece is written; the transfer waits to report it.
-        assert_eq!(disk.bytes_on_disk(&remote_file()), 2_000);
+        assert_eq!(disk.bytes_on_disk(&remote_file()), Ok(2_000));
         let (next_run, heard) = downloading_worker_keeping(disk.clone(), list);
         let restored = next_run.list_downloads().unwrap();
         assert!(

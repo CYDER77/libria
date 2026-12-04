@@ -7,10 +7,12 @@ use crate::ports::{LibraryError, ModelLibrary};
 
 /// A library that keeps its list in memory, with a disk of its own, also
 /// in memory, so use cases can be tested without a real disk. Like a real
-/// library, it checks a file's first bytes before importing it, and
-/// deletes a model's file only when the file is the library's.
+/// library, it checks a file's first bytes, or a folder's files, before
+/// importing it, and deletes a model's files only when they are the
+/// library's.
 ///
-/// Files written through [`LibraryDisk`] go to `/disk/<name>`.
+/// Files written through [`LibraryDisk`] go to `/disk/<name>`. Its disk
+/// holds only files: a folder is there while a file is in it.
 #[derive(Debug, Default)]
 pub struct FakeModelLibrary {
     models: Vec<LocalModel>,
@@ -59,6 +61,40 @@ impl FakeModelLibrary {
         self.files.push((path, content.to_vec()));
     }
 
+    /// The files directly in the folder at `path`: their names and sizes.
+    fn folder_files(&self, path: &Path) -> Vec<(String, u64)> {
+        self.files
+            .iter()
+            .filter(|(file, _)| file.parent() == Some(path))
+            .filter_map(|(file, content)| {
+                let name = file.file_name()?.to_str()?.to_owned();
+                Some((name, content.len() as u64))
+            })
+            .collect()
+    }
+
+    /// The model at `path`, a GGUF file or a safetensors folder, checked
+    /// as a real library checks it.
+    fn model_at(&self, path: &Path, added_at: Timestamp) -> Result<LocalModel, LibraryError> {
+        let (format, size_bytes) = match self.content(path) {
+            Some(content) => {
+                let format =
+                    ModelFormat::from_signature(content).ok_or(LibraryError::UnsupportedFormat)?;
+                (format, content.len() as u64)
+            }
+            None if self.folder_exists(path) => {
+                let files = self.folder_files(path);
+                let format =
+                    ModelFormat::from_folder_files(files.iter().map(|(name, _)| name.as_str()))
+                        .ok_or(LibraryError::UnsupportedFormat)?;
+                (format, files.iter().map(|(_, size)| size).sum())
+            }
+            None => return Err(LibraryError::FileNotFound),
+        };
+        LocalModel::imported(path, size_bytes, format, added_at)
+            .map_err(|_| LibraryError::FileNotFound)
+    }
+
     fn store(&mut self, model: &LocalModel) {
         match self.position(model.path()) {
             Some(index) => self.models[index] = model.clone(),
@@ -83,8 +119,9 @@ impl ModelLibrary for FakeModelLibrary {
     fn remove(&mut self, path: &Path) -> Result<(), LibraryError> {
         let index = self.position(path).ok_or(LibraryError::NotInLibrary)?;
         let model = self.models.remove(index);
-        if model.file_belongs_to_library() {
-            self.delete_file(model.path());
+        // A folder of this disk goes with its last file.
+        for file in model.files_written() {
+            self.delete_file(&file);
         }
         Ok(())
     }
@@ -93,12 +130,7 @@ impl ModelLibrary for FakeModelLibrary {
         if let Some(index) = self.position(path) {
             return Ok(self.models[index].clone());
         }
-        let content = self.content(path).ok_or(LibraryError::FileNotFound)?;
-        if ModelFormat::from_signature(content).is_none() {
-            return Err(LibraryError::UnsupportedFormat);
-        }
-        let model = LocalModel::imported(path, content.len() as u64, added_at)
-            .map_err(|_| LibraryError::FileNotFound)?;
+        let model = self.model_at(path, added_at)?;
         self.models.push(model.clone());
         Ok(model)
     }
@@ -107,7 +139,10 @@ impl ModelLibrary for FakeModelLibrary {
         let present: Vec<bool> = self
             .models
             .iter()
-            .map(|model| self.file_exists(model.path()))
+            .map(|model| match model.format() {
+                ModelFormat::Gguf => self.file_exists(model.path()),
+                ModelFormat::Safetensors => self.folder_exists(model.path()),
+            })
             .collect();
         for (model, present) in self.models.iter_mut().zip(present) {
             model.set_missing(!present);
@@ -127,8 +162,19 @@ impl LibraryDisk for FakeModelLibrary {
         self.files.retain(|(file, _)| file != path);
     }
 
+    fn delete_folder(&mut self, path: &Path) {
+        self.files
+            .retain(|(file, _)| !file.starts_with(path) || file == path);
+    }
+
     fn file_exists(&self, path: &Path) -> bool {
         self.content(path).is_some()
+    }
+
+    fn folder_exists(&self, path: &Path) -> bool {
+        self.files
+            .iter()
+            .any(|(file, _)| file.starts_with(path) && file != path)
     }
 }
 

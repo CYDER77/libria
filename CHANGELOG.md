@@ -28,19 +28,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before it loads, and a model refused when it needs more memory than
   the computer has to spare. CPU by default, `cuda` and `metal`
   features. It runs the engine contract; `just test-safetensors` runs
-  its rules that need a real model. The desktop app does not use it yet.
+  its rules that need a real model.
 - The `InferenceError` port gains `MissingModelFile` (naming the file a
   model's folder lacks), `UnsupportedArchitecture` (naming it) and
   `NotEnoughMemory` (with the bytes needed and free); the desktop app
   reports them with error codes of their own (`missing_model_file`,
   `unsupported_architecture`, `not_enough_memory`), translated, their
   details in the log.
+- Safetensors models in the desktop app: Discover searches GGUF models,
+  safetensors models or both (a format filter), shows each repository's
+  formats and architecture, and marks an architecture this version
+  cannot run. A safetensors model is one choice, named after its
+  repository, downloaded as one unit: every file it needs (weights,
+  configuration, tokenizer), all or nothing, the others left out. An
+  unquantized model too large for the free memory gets a warning with the
+  memory it needs, repeated before the download. My models shows each
+  model's format and imports a safetensors model's folder. The desktop
+  app runs safetensors models with candle, so one session can chat with a
+  GGUF model, then a safetensors one (`just test-both-formats`).
+- Small files a repository keeps in Git (a model's configuration and
+  tokenizer) are checked by their Git blob id, the SHA-1 the hub gives
+  them, as large ones are by their SHA-256.
+- Migration 5 of the database: the files of each downloaded model and of
+  each unfinished download, and each model's format.
 
 ### Changed
 
 - The desktop app loads models through the engine registry, with
-  llama.cpp for GGUF models; safetensors models are refused until their
-  engine comes.
+  llama.cpp for GGUF models and candle for safetensors models. It sets
+  `RAYON_NUM_THREADS` to the number of physical cores at start, unless
+  already set, since candle writes at half speed otherwise; development
+  builds optimise candle's crates, unoptimised some 65 times slower.
+- The application's catalogue, downloads and library work on a model as
+  a set of files (`ModelPackage`): a search may name a format, a
+  repository's file list gives one choice per model with the memory it
+  needs, a download fetches every file of its model, and a model of the
+  library may be a folder, its size the sum of its files, removed with
+  every file the library wrote for it (an imported folder is never
+  deleted). The downloader port's `partial_size` becomes `bytes_on_disk`.
 - `FakeEngine` can be told the format it runs, a context window, and
   paths it refuses to load, and writes at most `max_tokens` chunks.
 - `libria-llama`'s real-model tests are now its run of the engine

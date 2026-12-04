@@ -207,15 +207,16 @@ The code follows a hexagonal (ports and adapters) architecture:
   GPU. See its [README](crates/libria-llama/README.md).
 - `crates/libria-candle`: inference adapter that runs safetensors models
   (Hugging Face's folders) with candle, on the CPU or, with the `cuda` or
-  `metal` feature, on the GPU. Qwen2 and Qwen2.5 only so far, and not
-  used by the desktop app yet. See its [README](crates/libria-candle/README.md).
+  `metal` feature, on the GPU. Qwen2 and Qwen2.5 only so far. See its
+  [README](crates/libria-candle/README.md).
 - `crates/libria-store`: storage adapter that keeps conversations, the
   library of model files and the unfinished downloads in a SQLite file,
   with versioned schema migrations. See its [README](crates/libria-store/README.md).
 - `crates/libria-hub`: model catalogue adapter that searches the Hugging
-  Face hub for GGUF models and downloads their files into a models
-  folder, resuming an interrupted download and checking its SHA-256. See
-  its [README](crates/libria-hub/README.md).
+  Face hub for GGUF and safetensors models and downloads their files
+  into a models folder, resuming an interrupted download and checking
+  each file's SHA-256 (or Git blob id for the small files kept in Git).
+  See its [README](crates/libria-hub/README.md).
 - `apps/desktop`: the Tauri desktop app. One thread owns the
   conversations, the library of models and the downloads (stored by
   `libria-store`), the generation and download queues, and always
@@ -239,6 +240,8 @@ just ci           # format, clippy, tests, frontend checks and cargo-deny
 just test-model   # tests with a real model, read from LIBRIA_TEST_MODEL
 just test-safetensors  # tests with a real safetensors model folder,
                        # read from LIBRIA_TEST_SAFETENSORS_MODEL
+just test-both-formats  # chats with a GGUF model, then a safetensors
+                        # one, in the desktop worker (both variables)
 just test-hub     # tests against the real Hugging Face hub (network)
 ```
 

@@ -203,10 +203,12 @@ impl From<DomainError> for ErrorCode {
             // no repository id, or no file name, names nothing there.
             DomainError::InvalidRepositoryId => Self::RepositoryNotFound,
             DomainError::EmptyFileName => Self::RemoteFileNotFound,
-            // The page sends back the checksum the catalogue gave it, and
-            // the downloader checks the progress it reports: only a bug
-            // breaks these.
-            DomainError::InvalidChecksum | DomainError::ProgressBeyondTotal => Self::Internal,
+            // The page sends back the files and checksums the catalogue
+            // gave it, and the downloader checks the progress it reports:
+            // only a bug breaks these.
+            DomainError::InvalidChecksum
+            | DomainError::InvalidPackage
+            | DomainError::ProgressBeyondTotal => Self::Internal,
         }
     }
 }

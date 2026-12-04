@@ -55,8 +55,8 @@ pub enum ApplicationError {
     /// read or written.
     #[error(transparent)]
     DownloadList(#[from] DownloadListError),
-    /// The disk has too little free space for the rest of the file, so
-    /// the download was not started.
+    /// The disk has too little free space for the rest of the model's
+    /// files, so the download was not started.
     #[error("{needed_bytes} bytes are needed on disk but only {available_bytes} are free")]
     NotEnoughDiskSpace {
         /// The bytes still to download.
@@ -64,7 +64,7 @@ pub enum ApplicationError {
         /// The bytes free on the disk.
         available_bytes: u64,
     },
-    /// The downloaded file's SHA-256 is not the one the catalogue gave: the
+    /// A downloaded file's checksum is not the one the catalogue gave: the
     /// file was damaged or changed on the way, so it was deleted.
     #[error("the downloaded file's checksum does not match the catalogue's")]
     ChecksumMismatch,

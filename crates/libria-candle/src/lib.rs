@@ -58,5 +58,6 @@ mod settings;
 mod stop_tokens;
 mod text_stream;
 
+pub use architecture::SUPPORTED_ARCHITECTURES;
 pub use engine::CandleEngine;
 pub use settings::CandleSettings;

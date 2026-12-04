@@ -110,7 +110,15 @@ Any value removes the cost; the value itself matters little. This is what
 ADR 0001 measured as "12 threads against the default 24". A program that
 uses this crate should set `RAYON_NUM_THREADS` to its physical core
 count before any thread starts (setting the environment later is not
-sound); the crate cannot do it itself.
+sound); the crate cannot do it itself. The desktop app does it first
+thing in `main`, unless the user set it (`startup_environment` in its
+`system.rs`), and optimises candle's crates in development builds too
+(the workspace's `Cargo.toml`), since unoptimised they write some 65
+times slower.
+
+The architectures it runs are listed in `SUPPORTED_ARCHITECTURES`, which
+the desktop app passes to its catalogue to mark the repositories it
+cannot run before they are downloaded.
 
 ## Cargo features
 

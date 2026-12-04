@@ -7,6 +7,8 @@ import {
   fileChoice,
   importedModel,
   remoteModel,
+  safetensorsChoice,
+  safetensorsRepository,
 } from '../testing/fake-backend'
 import { ModelsSession } from './models.svelte'
 
@@ -48,6 +50,8 @@ describe('the library', () => {
       {
         repository: QWEN.repository,
         file: SMALL.name,
+        format: 'gguf',
+        fileCount: 1,
         sizeBytes: SMALL.sizeBytes,
         downloadedBytes: 100,
         licence: 'apache-2.0',
@@ -77,6 +81,25 @@ describe('the library', () => {
     backend.dialogAnswer = null
 
     await models.importFile()
+
+    expect(backend.imports).toEqual([])
+  })
+
+  it('imports a safetensors folder chosen in the folder dialog without loading it', async () => {
+    await started()
+
+    await models.importFolder()
+
+    expect(backend.imports).toEqual([backend.folderAnswer])
+    expect(backend.loads).toEqual([])
+    expect(models.library.map(({ format }) => format)).toEqual(['safetensors'])
+  })
+
+  it('imports no folder when the folder dialog is cancelled', async () => {
+    await started()
+    backend.folderAnswer = null
+
+    await models.importFolder()
 
     expect(backend.imports).toEqual([])
   })
@@ -133,12 +156,29 @@ describe('downloads', () => {
     expect(backend.downloadRequests).toEqual([
       {
         repository: QWEN.repository,
-        name: SMALL.name,
-        sizeBytes: SMALL.sizeBytes,
-        sha256: SMALL.sha256,
+        format: 'gguf',
+        files: SMALL.files,
         licence: 'apache-2.0',
       },
     ])
+  })
+
+  it('asks for every file of a safetensors model, as one download', async () => {
+    const repository = safetensorsRepository('Qwen/Qwen2.5-0.5B-Instruct')
+    const choice = safetensorsChoice(1_000_000_000)
+    await started()
+
+    await models.download(repository, choice)
+
+    expect(backend.downloadRequests).toEqual([
+      {
+        repository: repository.repository,
+        format: 'safetensors',
+        files: choice.files,
+        licence: 'apache-2.0',
+      },
+    ])
+    expect(models.downloads.map(({ fileCount }) => fileCount)).toEqual([4])
   })
 
   it('follow the worker: one runs, the others wait their turn', async () => {

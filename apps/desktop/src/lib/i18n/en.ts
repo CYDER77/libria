@@ -1,4 +1,4 @@
-import type { ErrorCode, MemoryFit, StartupProblemKind } from '../api'
+import type { ErrorCode, MemoryFit, ModelFormat, StartupProblemKind } from '../api'
 
 /**
  * Every user-visible text of the UI, in English. This object is the
@@ -19,7 +19,7 @@ export const en = {
     fileFilter: 'GGUF models',
     emptyTitle: 'Choose a model to begin',
     emptyBody:
-      'LibrIA runs entirely on your computer. Download a chat (instruct) model from Hugging Face, or use a GGUF file you already have.',
+      'LibrIA runs entirely on your computer. Download a chat (instruct) model from Hugging Face, or use a GGUF file or a safetensors model you already have.',
     loading: (file: string) => `Loading ${file}…`,
     ready: 'The model is ready. Write your first message.',
     none: 'No model loaded',
@@ -31,25 +31,31 @@ export const en = {
     mine: 'My models',
     discover: 'Discover',
     cancel: 'Cancel',
+    formats: {
+      gguf: 'GGUF',
+      safetensors: 'Safetensors',
+    } satisfies Record<ModelFormat, string>,
+    fileCount: (count: number) => (count === 1 ? '1 file' : `${count} files`),
     // My models
-    importFile: 'Import a file…',
+    importFile: 'Import a GGUF file…',
+    importFolder: 'Import a safetensors folder…',
     downloadsTitle: 'Downloads',
     onThisComputer: 'On this computer',
     noModels:
-      'No model yet. Find one in Discover, or import a GGUF file you already have.',
+      'No model yet. Find one in Discover, or import a GGUF file or a safetensors model’s folder you already have.',
     downloadedFrom: (repository: string) => `Downloaded from ${repository}`,
     importedFrom: (folder: string) => `Imported from ${folder}`,
     licence: (licence: string) => `Licence: ${licence}`,
     noLicence: 'No licence declared',
     inUse: 'In use',
-    missing: 'File not found',
+    missing: 'Not found',
     use: 'Use',
     useNamed: (name: string) => `Use ${name}`,
     remove: 'Remove',
     removeNamed: (name: string) => `Remove ${name}`,
     removeQuestion: (name: string) => `Remove ${name}?`,
-    removeDeletes: (size: string) => `The file will be deleted from your disk (${size} freed).`,
-    removeForgets: 'The file stays where it is; LibrIA only forgets it.',
+    removeDeletes: (size: string) => `Its files will be deleted from your disk (${size} freed).`,
+    removeForgets: 'Its files stay where they are; LibrIA only forgets them.',
     inUseCannotRemove: 'Load another model before removing this one.',
     // Downloads
     progress: (done: string, total: string) => `${done} of ${total}`,
@@ -74,15 +80,21 @@ export const en = {
     // Discover
     search: 'Search Hugging Face',
     searchPlaceholder: 'Model name: qwen, llama, mistral…',
+    formatFilter: 'Format',
+    allFormats: 'All formats',
     popular: 'Most downloaded',
     results: (text: string) => `Results for “${text}”`,
-    noResults: (text: string) => `No GGUF model matches “${text}”.`,
+    noResults: (text: string) => `No model matches “${text}”.`,
     searching: 'Searching…',
     moreResults: 'More results',
     by: (author: string) => `by ${author}`,
     downloads: (count: string) => `${count} downloads`,
     gated: 'Restricted access',
     gatedHint: 'Its publisher asks users to accept terms on Hugging Face first.',
+    architecture: (architecture: string) => `Architecture: ${architecture}`,
+    architectureUnsupported: (architecture: string) => `${architecture}: not supported yet`,
+    architectureUnsupportedHint:
+      'This version of LibrIA cannot run this architecture in the safetensors format.',
     tryAgain: 'Try again',
     // A repository
     backToResults: 'Results',
@@ -90,7 +102,15 @@ export const en = {
     memoryHint: (memory: string) => `Hints for the ${memory} of free memory`,
     memoryUnknown: 'The free memory is unknown, so there is no hint.',
     readingFiles: 'Reading the files…',
-    noFiles: 'This repository has no GGUF file LibrIA can download.',
+    noFiles: 'This repository has no model LibrIA can download.',
+    unquantized: 'Unquantized',
+    unquantizedHint: 'Its weights are kept at 16 or 32 bits each: the largest form of the model.',
+    safetensorsSlower:
+      'A safetensors model runs about four times slower than the same model as a quantized GGUF file, and takes more memory.',
+    tooLargeUnquantized: (needed: string, available: string) =>
+      `Unquantized, this model needs about ${needed} of memory, and ${available} are free: it will most likely not load. Look for a quantized GGUF version of it, which is much smaller.`,
+    architectureWarning: (architecture: string) =>
+      `This version of LibrIA cannot run the ${architecture} architecture in the safetensors format: the model would download but not load.`,
     fit: {
       fits: 'Fits in memory',
       tight: 'Tight',
@@ -182,8 +202,8 @@ export const en = {
   errors: {
     empty_message: 'Write something before sending.',
     invalid_model_path: 'This path does not point to a model file.',
-    model_not_found: 'The model file cannot be found or read.',
-    unsupported_format: 'This file is not a GGUF model.',
+    model_not_found: 'The model’s file or folder cannot be found or read.',
+    unsupported_format: 'This is neither a GGUF file nor the folder of a safetensors model.',
     incomplete_model:
       'This file holds only part of a model and cannot chat on its own. Choose the model’s main file.',
     missing_model_file:

@@ -1,8 +1,11 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use libria_domain::RemotePackage;
+
+use super::download::discard_all;
 use crate::ApplicationError;
-use crate::ports::{Clock, DownloadList, ModelDownloader, SavedDownload};
+use crate::ports::{Clock, DownloadList, ModelDownloader};
 
 /// How long a partial download stays on disk without being written to
 /// before it counts as abandoned: long enough to continue it after a
@@ -12,9 +15,10 @@ pub const ABANDONED_AFTER: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 /// Use case, run as the app starts: deletes the partial downloads no one
 /// has written to for [`ABANDONED_AFTER`], to give their space back, and
 /// gives their paths. A more recent one is kept, for the next download of
-/// its file to continue. A download kept in `list` whose bytes are
-/// deleted is forgotten with them; one that never got a byte stays, as
-/// the user asked for it.
+/// its file to continue. A download kept in `list` that lost bytes is
+/// forgotten, and the files of its model already complete are deleted
+/// too: a model is downloaded whole or not at all. One that never got a
+/// byte stays, as the user asked for it.
 pub fn discard_abandoned_downloads(
     downloader: &mut dyn ModelDownloader,
     list: &mut dyn DownloadList,
@@ -23,36 +27,47 @@ pub fn discard_abandoned_downloads(
     let kept = list.load()?;
     // Measured before and after, since the downloader names the files it
     // deleted by their paths, which only it knows how to make.
-    let had_bytes: Vec<bool> = kept
+    let before: Vec<Option<u64>> = kept
         .iter()
-        .map(|download| has_bytes(downloader, download))
+        .map(|download| measure(downloader, &download.package))
         .collect();
     let cutoff = clock.now().earlier_by(ABANDONED_AFTER);
     let discarded = downloader.discard_partials_written_before(cutoff)?;
-    let still: Vec<SavedDownload> = kept
-        .iter()
-        .zip(had_bytes)
-        .filter(|(download, had)| !had || has_bytes(downloader, download))
-        .map(|(download, _)| download.clone())
-        .collect();
+    let mut still = Vec::with_capacity(kept.len());
+    for (download, before) in kept.iter().zip(before) {
+        if lost_bytes(before, measure(downloader, &download.package)) {
+            discard_all(downloader, &download.package)?;
+        } else {
+            still.push(download.clone());
+        }
+    }
     if still.len() < kept.len() {
         list.replace(&still)?;
     }
     Ok(discarded)
 }
 
-/// Whether an earlier download of `download`'s file left bytes on disk. A
-/// partial file that cannot be measured counts as some: it is not known
-/// to be gone.
-fn has_bytes(downloader: &dyn ModelDownloader, download: &SavedDownload) -> bool {
-    downloader
-        .partial_size(&download.file)
-        .map_or(true, |bytes| bytes > 0)
+/// The bytes earlier downloads left on disk of the files of `package`, or
+/// `None` when one cannot be measured.
+fn measure(downloader: &dyn ModelDownloader, package: &RemotePackage) -> Option<u64> {
+    package
+        .files()
+        .map(|file| downloader.bytes_on_disk(&file).ok())
+        .sum()
+}
+
+/// Whether fewer bytes are on disk after than before. Bytes that could
+/// not be measured are not known to be gone.
+fn lost_bytes(before: Option<u64>, after: Option<u64>) -> bool {
+    matches!((before, after), (Some(before), Some(after)) if after < before)
 }
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::{ModelFile, RemoteFile, RepositoryId, Sha256, Timestamp};
+    use libria_domain::{
+        GitBlobSha1, ModelFile, ModelFormat, ModelPackage, RemoteFile, RepositoryId, Sha256,
+        Timestamp,
+    };
 
     use super::*;
     use crate::fakes::{FakeClock, FakeDownloadList, FakeModelDownloader};
@@ -67,6 +82,38 @@ mod tests {
         RemoteFile {
             repository: RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct-GGUF").unwrap(),
             file: ModelFile::new(name, 4_000, Sha256::from_hex(&"ab".repeat(32)).unwrap()).unwrap(),
+        }
+    }
+
+    /// The GGUF model of the file `name`.
+    fn gguf(name: &str) -> RemotePackage {
+        let file = remote_file(name);
+        RemotePackage {
+            repository: file.repository,
+            package: ModelPackage::new(ModelFormat::Gguf, vec![file.file]).unwrap(),
+        }
+    }
+
+    /// A safetensors model of two files: 4,000 bytes of weights and a
+    /// 500-byte configuration.
+    fn safetensors() -> RemotePackage {
+        let files = vec![
+            ModelFile::new(
+                "model.safetensors",
+                4_000,
+                Sha256::from_hex(&"ef".repeat(32)).unwrap(),
+            )
+            .unwrap(),
+            ModelFile::new(
+                "config.json",
+                500,
+                GitBlobSha1::from_hex(&"cd".repeat(20)).unwrap(),
+            )
+            .unwrap(),
+        ];
+        RemotePackage {
+            repository: RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct").unwrap(),
+            package: ModelPackage::new(ModelFormat::Safetensors, files).unwrap(),
         }
     }
 
@@ -108,7 +155,7 @@ mod tests {
                 "/downloads/Qwen/Qwen2.5-0.5B-Instruct-GGUF/old.gguf.part"
             )]
         );
-        assert_eq!(downloader.bytes_on_disk(&remote_file("old.gguf")), 0);
+        assert_eq!(downloader.bytes_on_disk(&remote_file("old.gguf")), Ok(0));
     }
 
     #[test]
@@ -125,14 +172,17 @@ mod tests {
         assert_eq!(discarded, [] as [PathBuf; 0]);
         assert_eq!(
             downloader.bytes_on_disk(&remote_file("just-in-time.gguf")),
-            1_000
+            Ok(1_000)
         );
-        assert_eq!(downloader.bytes_on_disk(&remote_file("recent.gguf")), 1_000);
+        assert_eq!(
+            downloader.bytes_on_disk(&remote_file("recent.gguf")),
+            Ok(1_000)
+        );
     }
 
     fn saved(name: &str) -> SavedDownload {
         SavedDownload {
-            file: remote_file(name),
+            package: gguf(name),
             licence: None,
         }
     }
@@ -155,5 +205,30 @@ mod tests {
             list.load().unwrap(),
             [saved("never-started.gguf"), saved("recent.gguf")]
         );
+    }
+
+    #[test]
+    fn a_model_whose_partial_file_was_discarded_loses_its_complete_files_too() {
+        let model = safetensors();
+        let files: Vec<RemoteFile> = model.files().collect();
+        let mut downloader = FakeModelDownloader::default()
+            .with_partial_file(&files[0], 4_000)
+            .with_partial_file_written_at(
+                &files[1],
+                200,
+                Timestamp::from_unix_millis(NOW - 4 * DAY_MILLIS),
+            );
+        let saved = SavedDownload {
+            package: model,
+            licence: None,
+        };
+        let mut list = FakeDownloadList::holding(&[saved]);
+        let clock = FakeClock::at(Timestamp::from_unix_millis(NOW));
+
+        discard_abandoned_downloads(&mut downloader, &mut list, &clock).unwrap();
+
+        assert_eq!(downloader.bytes_on_disk(&files[0]), Ok(0));
+        assert_eq!(downloader.bytes_on_disk(&files[1]), Ok(0));
+        assert_eq!(list.load(), Ok(vec![]));
     }
 }

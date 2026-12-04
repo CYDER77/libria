@@ -1,12 +1,14 @@
 //! The real time, the real random ids and the real memory, behind the
 //! application's [`Clock`], [`IdGenerator`] and [`SystemMemory`] ports,
-//! and the inference engines for this computer, with their settings.
+//! the inference engines for this computer, with their settings, and the
+//! environment the app gives itself before any thread starts.
 
 use std::num::NonZeroU32;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use libria_application::engines::EngineRegistry;
 use libria_application::ports::{Clock, IdGenerator, SystemMemory};
+use libria_candle::{CandleEngine, CandleSettings};
 use libria_domain::{ConversationId, ModelFormat, Timestamp};
 use libria_llama::{LlamaEngine, LlamaSettings};
 use sysinfo::{MemoryRefreshKind, System};
@@ -51,15 +53,44 @@ impl SystemMemory for MachineMemory {
 }
 
 /// The engines that run the models on this computer, one per format:
-/// llama.cpp for GGUF models. Safetensors models are refused until their
-/// engine (candle, ADR 0001) is added here.
+/// llama.cpp for GGUF models, candle for safetensors models (ADR 0001),
+/// which checks the memory to spare before it loads one. Public so that
+/// the real-model tests run the app's own engines.
 pub fn engines() -> EngineRegistry {
     let mut engines = EngineRegistry::default();
     engines.register(
         ModelFormat::Gguf,
         Box::new(LlamaEngine::new(engine_settings())),
     );
+    engines.register(
+        ModelFormat::Safetensors,
+        Box::new(CandleEngine::new(
+            CandleSettings::default(),
+            Box::new(MachineMemory),
+        )),
+    );
     engines
+}
+
+/// The variable that sets how many threads candle computes on. Without
+/// it, candle 0.11.1 counts the cores again before every matrix product,
+/// and writes at half speed (see libria-candle's README).
+const RAYON_NUM_THREADS: &str = "RAYON_NUM_THREADS";
+
+/// The environment variables the app sets for itself, which must be set
+/// before any thread starts: the hub's privacy settings
+/// ([`libria_hub::PRIVATE_ENVIRONMENT`]), and candle's thread count, one
+/// per physical core, unless `already_set` says the user chose one.
+pub fn startup_environment(already_set: impl Fn(&str) -> bool) -> Vec<(&'static str, String)> {
+    let mut variables: Vec<(&'static str, String)> = libria_hub::PRIVATE_ENVIRONMENT
+        .iter()
+        .map(|(name, value)| (*name, (*value).to_owned()))
+        .collect();
+    if !already_set(RAYON_NUM_THREADS) {
+        let threads = threads_for(System::physical_core_count());
+        variables.push((RAYON_NUM_THREADS, threads.to_string()));
+    }
+    variables
 }
 
 /// The inference engine's settings for this computer: its defaults, but
@@ -142,22 +173,44 @@ mod tests {
     }
 
     #[test]
-    fn the_app_runs_gguf_models_with_llama_cpp_and_no_safetensors_model_yet() {
+    fn the_app_runs_gguf_models_with_llama_cpp_and_safetensors_models_with_candle() {
         let mut engines = engines();
         let gguf =
             ModelDescriptor::new("Missing", "/no/such/model.gguf", ModelFormat::Gguf).unwrap();
         let safetensors =
             ModelDescriptor::new("Folder", "/no/such/folder", ModelFormat::Safetensors).unwrap();
 
-        // Not found, rather than refused: an engine looked for the file.
+        // Not found, rather than refused: an engine looked for the model.
         assert_eq!(
             engines.load_model(&gguf),
             Err(InferenceError::ModelNotFound)
         );
         assert_eq!(
             engines.load_model(&safetensors),
-            Err(InferenceError::UnsupportedFormat)
+            Err(InferenceError::ModelNotFound)
         );
+    }
+
+    #[test]
+    fn the_app_sets_candle_s_threads_to_the_physical_cores_and_keeps_the_hub_private() {
+        let variables = startup_environment(|_| false);
+
+        let threads = threads_for(System::physical_core_count()).to_string();
+        assert!(
+            variables.contains(&(RAYON_NUM_THREADS, threads)),
+            "{variables:?}"
+        );
+        for (name, value) in libria_hub::PRIVATE_ENVIRONMENT {
+            assert!(variables.contains(&(name, value.to_owned())), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_thread_count_the_user_set_for_candle_is_kept() {
+        let variables = startup_environment(|name| name == RAYON_NUM_THREADS);
+
+        assert!(variables.iter().all(|(name, _)| *name != RAYON_NUM_THREADS));
+        assert_eq!(variables.len(), libria_hub::PRIVATE_ENVIRONMENT.len());
     }
 
     #[test]

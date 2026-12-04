@@ -61,24 +61,38 @@ export type ErrorCode = (typeof ERROR_CODES)[number]
 export const TITLE_MAX_CHARS = 80
 
 /**
+ * A model's format: one GGUF file, run by llama.cpp, or a folder of
+ * safetensors weights, run by candle. Mirrors `FormatView`.
+ */
+export type ModelFormat = 'gguf' | 'safetensors'
+
+/**
  * Where a model of the library came from: downloaded from a repository of
- * the catalogue, with the licence it declared, or imported from a file the
- * user had. Mirrors `ModelOriginView`.
+ * the catalogue, with the licence it declared, or imported from a file or
+ * folder the user had. Mirrors `ModelOriginView`.
  */
 export type ModelOrigin =
-  | { kind: 'downloaded'; repository: string; file: string; licence: string | null }
+  | {
+      kind: 'downloaded'
+      repository: string
+      /** The path of its main file in the repository. */
+      file: string
+      licence: string | null
+    }
   | { kind: 'imported' }
 
-/** A model file of the library. Mirrors `LocalModelView`. */
+/** A model of the library: a GGUF file or a safetensors folder. Mirrors `LocalModelView`. */
 export interface LocalModelView {
-  /** Where its file is; names the model in `loadModel` and `removeModel`. */
+  /** Where its file or folder is; names the model in `loadModel` and `removeModel`. */
   path: string
-  /** The name of its file, to show. */
+  /** The name of its file or folder, to show. */
   name: string
+  format: ModelFormat
+  /** The size of all its files. */
   sizeBytes: number
   /** When it entered the library, in milliseconds since the Unix epoch. */
   addedAt: number
-  /** Whether its file was gone when the library last looked. */
+  /** Whether its file or folder was gone when the library last looked. */
   missing: boolean
   origin: ModelOrigin
 }
@@ -97,6 +111,15 @@ export interface RemoteModelView {
   downloads: number
   /** Whether its publisher asks users to accept terms first. */
   gated: boolean
+  /** The formats it offers models in. */
+  formats: ModelFormat[]
+  /** The architecture its configuration names ("qwen2"), if known. */
+  architecture: string | null
+  /**
+   * Whether this version of LibrIA runs that architecture in the
+   * safetensors format; null when the architecture is not known.
+   */
+  architectureSupported: boolean | null
   /** Its page on Hugging Face, where its licence can be read. */
   pageUrl: string
 }
@@ -111,22 +134,46 @@ export interface SearchPage {
 /** Whether a file is likely to fit in memory. Mirrors `MemoryFitView`. */
 export type MemoryFit = 'fits' | 'tight' | 'too_large'
 
-/** One file of a repository. Mirrors `FileChoiceView`. */
-export interface FileChoice {
-  /** Its path in the repository; names the file in the other commands. */
-  name: string
-  sizeBytes: number
-  /** Its quantization as its name says ("Q4_K_M"), if it says one. */
-  quantization: string | null
-  /** The SHA-256 its content must have, sent back to download it. */
-  sha256: string
-  /** Null when the system did not say how much memory it has. */
-  memoryFit: MemoryFit | null
-  /** The bytes an earlier download left on disk. */
-  partialBytes: number
+/** The checksum a file's content must have. Mirrors `ChecksumView`. */
+export interface Checksum {
+  /** SHA-256 for the large files, the Git blob id for the small ones. */
+  kind: 'sha256' | 'git_blob_sha1'
+  hex: string
 }
 
-/** The files of a repository. Mirrors `RepositoryFilesView`. */
+/** One file of a model, as the catalogue gave it. Mirrors `PackageFileView`. */
+export interface PackageFile {
+  /** Its path in the repository. */
+  name: string
+  sizeBytes: number
+  checksum: Checksum
+}
+
+/**
+ * One model of a repository: a GGUF file, or a safetensors model and the
+ * files it is made of. Mirrors `FileChoiceView`.
+ */
+export interface FileChoice {
+  /** The path of its main file in the repository; names the choice in the other commands. */
+  name: string
+  format: ModelFormat
+  /** The size of all its files. */
+  sizeBytes: number
+  /** Its quantization as a GGUF file's name says ("Q4_K_M"), if it says one. */
+  quantization: string | null
+  /** Whether its weights are kept at 16 or 32 bits each, as a safetensors model's are. */
+  unquantized: boolean
+  /** Null when the system did not say how much memory it has. */
+  memoryFit: MemoryFit | null
+  /** The memory it likely needs once loaded. */
+  memoryNeeded: number
+  /** The bytes of its files earlier downloads left on disk. */
+  partialBytes: number
+  /** Its files, the main one first, sent back to download it. */
+  files: PackageFile[]
+}
+
+/** The models of a repository. Mirrors `RepositoryFilesView`. */
 export interface RepositoryFiles {
   /** The memory the computer had to spare, which the hints are for. */
   availableMemory: number | null
@@ -151,8 +198,12 @@ export interface DownloadFailure {
 /** A download not ended yet. Mirrors `DownloadView`. */
 export interface DownloadView {
   repository: string
-  /** The file's path in the repository. */
+  /** The path of the model's main file in the repository: names the download. */
   file: string
+  format: ModelFormat
+  /** How many files the model is made of. */
+  fileCount: number
+  /** The size of all its files. */
   sizeBytes: number
   /** The bytes on disk so far. */
   downloadedBytes: number
@@ -163,12 +214,12 @@ export interface DownloadView {
   failure: DownloadFailure | null
 }
 
-/** A file to download, as the catalogue gave it. Mirrors `DownloadRequestView`. */
+/** A model to download, as the catalogue gave it. Mirrors `DownloadRequestView`. */
 export interface DownloadRequest {
   repository: string
-  name: string
-  sizeBytes: number
-  sha256: string
+  format: ModelFormat
+  /** Its files, the main one first. */
+  files: PackageFile[]
   /** The licence the repository declared, which the user accepted. */
   licence: string | null
 }
@@ -254,8 +305,8 @@ export function startupProblem(): Promise<StartupProblem | null> {
 }
 
 /**
- * Adds the GGUF file at `path` to the library where it is, without copying
- * it; resolves with its entry.
+ * Adds the GGUF file, or the safetensors model's folder, at `path` to the
+ * library where it is, without copying it; resolves with its entry.
  */
 export function importModel(path: string): Promise<LocalModelView> {
   return invoke('import_model', { path })
@@ -272,7 +323,7 @@ export function listModels(): Promise<LocalModelView[]> {
 }
 
 /**
- * Takes the model at `path` out of the library, deleting its file when it
+ * Takes the model at `path` out of the library, deleting its files when it
  * was downloaded; refused with `model_loaded` for the model in use.
  */
 export function removeModel(path: string): Promise<void> {
@@ -280,11 +331,16 @@ export function removeModel(path: string): Promise<void> {
 }
 
 /**
- * One page of the catalogue's GGUF repositories whose name contains
- * `text`, the most downloaded first; `after` is the previous page's `next`.
+ * One page of the catalogue's repositories whose name contains `text` and
+ * that offer a model in `format` (in either when null), the most
+ * downloaded first; `after` is the previous page's `next`.
  */
-export function searchModels(text: string, after: string | null): Promise<SearchPage> {
-  return invoke('search_models', { text, after })
+export function searchModels(
+  text: string,
+  format: ModelFormat | null,
+  after: string | null,
+): Promise<SearchPage> {
+  return invoke('search_models', { text, format, after })
 }
 
 /** The files of `repository`, smallest first, with whether each fits in memory. */
@@ -407,6 +463,11 @@ function chooseModelFile(): Promise<string | null> {
   })
 }
 
+/** Asks the user for a safetensors model's folder with the system's folder dialog. */
+function chooseModelFolder(): Promise<string | null> {
+  return open({ multiple: false, directory: true })
+}
+
 /**
  * The real Backend: LibrIA's commands, the dialog and opener plugins, and
  * the webview's clipboard. Not unit-tested: it only forwards to Tauri.
@@ -414,6 +475,7 @@ function chooseModelFile(): Promise<string | null> {
 export const tauriBackend: Backend = {
   startupProblem,
   chooseModelFile,
+  chooseModelFolder,
   importModel,
   loadModel,
   listModels,

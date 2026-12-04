@@ -1,4 +1,4 @@
-use libria_domain::{ModelFile, RemoteModel, RepositoryId};
+use libria_domain::{ModelFile, ModelFormat, RemoteModel, RepositoryId};
 
 use crate::ports::{CatalogError, ModelCatalog, Page, PageCursor, PageRequest};
 
@@ -45,7 +45,12 @@ impl FakeModelCatalog {
 }
 
 impl ModelCatalog for FakeModelCatalog {
-    fn search(&self, text: &str, page: &PageRequest) -> Result<Page<RemoteModel>, CatalogError> {
+    fn search(
+        &self,
+        text: &str,
+        format: Option<ModelFormat>,
+        page: &PageRequest,
+    ) -> Result<Page<RemoteModel>, CatalogError> {
         self.check_reachable()?;
         let start = match &page.after {
             Some(cursor) => position_in(cursor)?,
@@ -56,6 +61,7 @@ impl ModelCatalog for FakeModelCatalog {
             .models
             .iter()
             .filter(|model| model.repository.as_str().to_lowercase().contains(&text))
+            .filter(|model| format.is_none_or(|format| model.offers(format)))
             .collect();
         let end = matches.len().min(start.saturating_add(page.size.get()));
         let items = matches.get(start..end).unwrap_or_default();

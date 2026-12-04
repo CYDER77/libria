@@ -20,7 +20,7 @@ use crate::startup::StartupReport;
 use crate::views::{parse_id, parse_key};
 use crate::{
     Catalogue, ChatWorker, ConversationSummaryView, ConversationView, DownloadRequestView,
-    DownloadView, ErrorCode, LocalModelView, RepositoryFilesView, SearchPageView,
+    DownloadView, ErrorCode, FormatView, LocalModelView, RepositoryFilesView, SearchPageView,
     StartupProblemView,
 };
 
@@ -33,8 +33,9 @@ pub fn startup_problem(report: State<'_, StartupReport>) -> Option<StartupProble
     report.0.clone()
 }
 
-/// Adds the GGUF model file at `path`, chosen by the user, to the library
-/// where it is, and resolves with its entry.
+/// Adds the model at `path`, chosen by the user, to the library where it
+/// is, and resolves with its entry: a GGUF file, or the folder of a
+/// safetensors model.
 #[tauri::command]
 pub async fn import_model(
     path: PathBuf,
@@ -44,8 +45,8 @@ pub async fn import_model(
     in_blocking_pool(move || worker.import_model(path)).await
 }
 
-/// Loads the model of the library whose file is at `path` in place of the
-/// current model. Resolves once the model is loaded.
+/// Loads the model of the library whose file or folder is at `path` in
+/// place of the current model. Resolves once the model is loaded.
 #[tauri::command]
 pub async fn load_model(path: PathBuf, worker: State<'_, ChatWorker>) -> Result<(), ErrorCode> {
     let worker = worker.inner().clone();
@@ -59,8 +60,8 @@ pub async fn list_models(worker: State<'_, ChatWorker>) -> Result<Vec<LocalModel
     in_blocking_pool(move || worker.list_models()).await
 }
 
-/// Takes the model at `path` out of the library, deleting its file when it
-/// was downloaded; refused for the model loaded.
+/// Takes the model at `path` out of the library, deleting its files when
+/// it was downloaded; refused for the model loaded.
 #[tauri::command]
 pub async fn remove_model(path: PathBuf, worker: State<'_, ChatWorker>) -> Result<(), ErrorCode> {
     let worker = worker.inner().clone();
@@ -68,19 +69,21 @@ pub async fn remove_model(path: PathBuf, worker: State<'_, ChatWorker>) -> Resul
 }
 
 /// Resolves with one page of the catalogue's repositories whose name
-/// contains `text`, after the cursor `after` gave by the previous page.
-/// Waits for the catalogue, over the network.
+/// contains `text`, offering a model in `format` (in any when it is not
+/// given), after the cursor `after` gave by the previous page. Waits for
+/// the catalogue, over the network.
 #[tauri::command]
 pub async fn search_models(
     text: String,
+    format: Option<FormatView>,
     after: Option<String>,
     catalogue: State<'_, Arc<Catalogue>>,
 ) -> Result<SearchPageView, ErrorCode> {
     let catalogue = Arc::clone(catalogue.inner());
-    in_blocking_pool(move || catalogue.search(&text, after)).await
+    in_blocking_pool(move || catalogue.search(&text, format, after)).await
 }
 
-/// Resolves with the files of `repository` ("owner/name"), smallest
+/// Resolves with the models of `repository` ("owner/name"), smallest
 /// first, with whether each fits in memory. Waits for the catalogue, over
 /// the network.
 #[tauri::command]
@@ -99,16 +102,17 @@ pub async fn list_downloads(worker: State<'_, ChatWorker>) -> Result<Vec<Downloa
     in_blocking_pool(move || worker.list_downloads()).await
 }
 
-/// Queues the download of the catalogue's `file`, whose licence the user
-/// accepted. Resolves at once; the `downloads` event tells how it goes.
+/// Queues the download of the catalogue's model `file`, every one of its
+/// files, whose licence the user accepted. Resolves at once; the
+/// `downloads` event tells how it goes.
 #[tauri::command]
 pub async fn start_download(
     file: DownloadRequestView,
     worker: State<'_, ChatWorker>,
 ) -> Result<(), ErrorCode> {
-    let remote = file.file()?;
+    let package = file.package()?;
     let worker = worker.inner().clone();
-    in_blocking_pool(move || worker.start_download(remote, file.licence)).await
+    in_blocking_pool(move || worker.start_download(package, file.licence)).await
 }
 
 /// Pauses the download of `file` in `repository`, keeping what arrived.

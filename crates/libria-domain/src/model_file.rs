@@ -1,22 +1,28 @@
-use crate::{DomainError, Quantization, RepositoryId, Sha256};
+use crate::{Checksum, DomainError, Quantization, RepositoryId};
 
-/// One file of a catalogue repository that a model can be loaded from:
-/// its name, its size, its quantization when the name says it, and the
-/// SHA-256 its content must have.
+/// One file of a catalogue repository: its name, its size, its
+/// quantization when the name says it, and the checksum its content must
+/// have. A model is one such file, or several (see
+/// [`ModelPackage`](crate::ModelPackage)).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelFile {
     name: String,
     size_bytes: u64,
     quantization: Option<Quantization>,
-    sha256: Sha256,
+    checksum: Checksum,
 }
 
 impl ModelFile {
     /// Describes a file, or returns [`DomainError::EmptyFileName`] when the
     /// name is blank. The name is the file's path inside its repository,
     /// folders included. The quantization is read from it (see
-    /// [`Quantization::from_file_name`]).
-    pub fn new(name: &str, size_bytes: u64, sha256: Sha256) -> Result<Self, DomainError> {
+    /// [`Quantization::from_file_name`]). The checksum is a SHA-256 or a
+    /// Git blob id, whichever the catalogue gives.
+    pub fn new(
+        name: &str,
+        size_bytes: u64,
+        checksum: impl Into<Checksum>,
+    ) -> Result<Self, DomainError> {
         if name.trim().is_empty() {
             return Err(DomainError::EmptyFileName);
         }
@@ -24,7 +30,7 @@ impl ModelFile {
             name: name.to_owned(),
             size_bytes,
             quantization: Quantization::from_file_name(name),
-            sha256,
+            checksum: checksum.into(),
         })
     }
 
@@ -43,9 +49,9 @@ impl ModelFile {
         self.quantization.as_ref()
     }
 
-    /// The SHA-256 the file's content must have.
-    pub fn sha256(&self) -> &Sha256 {
-        &self.sha256
+    /// The checksum the file's content must have.
+    pub fn checksum(&self) -> &Checksum {
+        &self.checksum
     }
 
     /// Whether the file is one part of a model split into several files,
@@ -104,6 +110,7 @@ pub struct RemoteFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{GitBlobSha1, Sha256};
 
     fn some_sha256() -> Sha256 {
         Sha256::from_hex(&"ab".repeat(32)).unwrap()
@@ -120,7 +127,16 @@ mod tests {
 
         assert_eq!(file.name(), "qwen2.5-0.5b-instruct-q4_k_m.gguf");
         assert_eq!(file.size_bytes(), 491_400_032);
-        assert_eq!(file.sha256(), &some_sha256());
+        assert_eq!(file.checksum(), &Checksum::Sha256(some_sha256()));
+    }
+
+    #[test]
+    fn a_small_file_kept_in_git_is_checked_by_its_git_blob_id() {
+        let blob = GitBlobSha1::from_hex(&"0d".repeat(20)).unwrap();
+
+        let file = ModelFile::new("config.json", 659, blob.clone()).unwrap();
+
+        assert_eq!(file.checksum(), &Checksum::GitBlobSha1(blob));
     }
 
     #[test]

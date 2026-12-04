@@ -71,7 +71,7 @@ fn no_token_of_the_user_s_hugging_face_login_is_sent() {
         size: NonZeroUsize::new(20).unwrap(),
         after: None,
     };
-    HubCatalog::new(client).search("", &page).unwrap();
+    HubCatalog::new(client).search("", None, &page).unwrap();
     let outcome = downloader
         .download(&served().file, &mut |_| ControlFlow::Continue(()))
         .unwrap();

@@ -3,47 +3,61 @@
 //! [`DownloadQueue::start_next`] hands it out, [`run_download`] (the only
 //! step that touches the network) fetches and checks it, and
 //! [`finish_download`] records it. [`cancel_download`] withdraws one.
+//!
+//! A model is downloaded as one unit, all its files or none: one GGUF
+//! file, or the files of a safetensors model, fetched one after the other.
 
 use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
 
-use libria_domain::{DownloadProgress, LocalModel, RemoteFile};
+use libria_domain::{DownloadProgress, LocalModel, ModelFormat, RemoteFile, RemotePackage};
 
 use crate::ApplicationError;
 use crate::downloads::{DownloadJob, DownloadKey, DownloadQueue, Ended, FinishedDownload, Stop};
-use crate::ports::{Clock, DownloadOutcome, ModelDownloader, ModelLibrary};
+use crate::ports::{Clock, DownloadError, DownloadOutcome, ModelDownloader, ModelLibrary};
 
-/// Use case: the user asks to download `file`, from a repository
-/// published under `licence` (as the catalogue's search gave it), once
-/// they have accepted it. The download waits its turn in `queue`, counting
-/// the bytes an earlier download left on disk, which it continues from. A
-/// download paused or failed is queued again.
+/// Use case: the user asks to download the model `package`, from a
+/// repository published under `licence` (as the catalogue's search gave
+/// it), once they have accepted it. The download waits its turn in
+/// `queue`, counting the bytes earlier downloads left on disk, which it
+/// continues from. A download paused or failed is queued again.
 pub fn request_download(
     queue: &mut DownloadQueue,
     downloader: &dyn ModelDownloader,
-    file: RemoteFile,
+    package: RemotePackage,
     licence: Option<String>,
 ) {
-    // A partial file that cannot be measured counts as none: the download
-    // itself will say what is wrong.
-    let partial_bytes = downloader.partial_size(&file).unwrap_or(0);
-    queue.request(file, licence, partial_bytes);
+    let on_disk = bytes_on_disk(downloader, &package);
+    queue.request(package, licence, on_disk);
 }
 
-/// Use case, the transfer: fetches the job's file, continuing after the
-/// bytes already on disk, and hands the progress to `on_progress` as the
-/// bytes arrive. Touches nothing but the downloader, so it can run on a
-/// thread of its own.
+/// The bytes of all the files of `package` that earlier downloads left on
+/// disk. A file that cannot be measured counts as none: the download
+/// itself will say what is wrong.
+pub(crate) fn bytes_on_disk(downloader: &dyn ModelDownloader, package: &RemotePackage) -> u64 {
+    package
+        .files()
+        .map(|file| downloader.bytes_on_disk(&file).unwrap_or(0))
+        .sum()
+}
+
+/// Use case, the transfer: fetches each file of the job's model in turn,
+/// continuing after the bytes already on disk, and hands the progress of
+/// the whole model to `on_progress` as the bytes arrive. Touches nothing
+/// but the downloader, so it can run on a thread of its own.
 ///
 /// - It is refused with [`ApplicationError::NotEnoughDiskSpace`], before
 ///   anything is downloaded, when the disk cannot hold the bytes still
-///   missing.
-/// - Paused, it keeps what arrived; cancelled, it deletes it. It stops
-///   after the piece being written once asked, and does not start when
-///   asked before.
+///   missing, of every file.
+/// - Paused, it keeps what arrived; cancelled, it deletes every file of
+///   the model. It stops after the piece being written once asked, and
+///   does not start when asked before.
 /// - Cut by a failure, it keeps what arrived, which the next attempt
 ///   continues.
-/// - Complete, its SHA-256 is compared with the catalogue's: when they
-///   differ the file is deleted ([`ApplicationError::ChecksumMismatch`]).
+/// - Each file, once complete, has its checksum compared with the
+///   catalogue's: when they differ that file is deleted and the download
+///   stops ([`ApplicationError::ChecksumMismatch`]); the files before it,
+///   checked, are kept.
 pub fn run_download(
     downloader: &mut dyn ModelDownloader,
     job: DownloadJob,
@@ -52,13 +66,13 @@ pub fn run_download(
     let ended = transfer(downloader, &job, on_progress);
     FinishedDownload {
         id: job.id,
-        file: job.file,
+        package: job.package,
         licence: job.licence,
         ended,
     }
 }
 
-/// Fetches and checks the job's file, unless it was stopped before its
+/// Fetches and checks the job's files, unless it was stopped before its
 /// turn came; deletes what arrived when it is cancelled.
 fn transfer(
     downloader: &mut dyn ModelDownloader,
@@ -66,52 +80,86 @@ fn transfer(
     on_progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<Ended, ApplicationError> {
     let fetched = match job.signal.stop() {
-        Some(_) => Ok(DownloadOutcome::Cancelled),
+        Some(_) => Ok(None),
         None => fetch(downloader, job, on_progress),
     };
     // Cancelled while it failed: what the user asked for wins.
     if job.signal.stop() == Some(Stop::Cancel) {
-        downloader.discard(&job.file)?;
+        discard_all(downloader, &job.package)?;
         return Ok(Ended::Cancelled);
     }
     match fetched? {
-        DownloadOutcome::Cancelled => Ok(Ended::Paused),
-        DownloadOutcome::Complete(downloaded) => {
-            if downloaded.sha256 != *job.file.file.sha256() {
-                downloader.discard(&job.file)?;
-                return Err(ApplicationError::ChecksumMismatch);
-            }
-            Ok(Ended::Complete(downloaded.path))
-        }
+        None => Ok(Ended::Paused),
+        Some(path) => Ok(Ended::Complete(path)),
     }
 }
 
-/// Downloads the job's file once the disk is known to hold it, stopping
-/// as soon as its signal is raised.
+/// Downloads every file of the job's model, once the disk is known to
+/// hold them, stopping as soon as its signal is raised. Gives where the
+/// model is once every file is complete and checked, or `None` when it
+/// was stopped.
 fn fetch(
     downloader: &mut dyn ModelDownloader,
     job: &DownloadJob,
     on_progress: &mut dyn FnMut(DownloadProgress),
-) -> Result<DownloadOutcome, ApplicationError> {
-    check_disk_space(downloader, &job.file)?;
-    let outcome = downloader.download(&job.file, &mut |progress| {
-        on_progress(progress);
-        match job.signal.stop() {
-            Some(_) => ControlFlow::Break(()),
-            None => ControlFlow::Continue(()),
-        }
-    })?;
-    Ok(outcome)
+) -> Result<Option<PathBuf>, ApplicationError> {
+    check_disk_space(downloader, &job.package)?;
+    let total = job.package.package.size_bytes();
+    let mut files_before = 0;
+    let mut main_path = None;
+    for file in job.package.files() {
+        let mut report = |progress: DownloadProgress| {
+            // A file's progress never exceeds its size, so the sum never
+            // exceeds the model's.
+            if let Ok(whole) =
+                DownloadProgress::new(files_before + progress.downloaded_bytes(), total)
+            {
+                on_progress(whole);
+            }
+            match job.signal.stop() {
+                Some(_) => ControlFlow::Break(()),
+                None => ControlFlow::Continue(()),
+            }
+        };
+        let path = match downloader.download(&file, &mut report)? {
+            DownloadOutcome::Cancelled => return Ok(None),
+            DownloadOutcome::Complete(downloaded) => {
+                if downloaded.checksum != *file.file.checksum() {
+                    downloader.discard(&file)?;
+                    return Err(ApplicationError::ChecksumMismatch);
+                }
+                downloaded.path
+            }
+        };
+        main_path.get_or_insert(path);
+        files_before += file.file.size_bytes();
+    }
+    // A package always holds a file, so the main one was downloaded.
+    let main_path = main_path.ok_or(ApplicationError::TransferStopped)?;
+    Ok(Some(model_path(job.package.package.format(), &main_path)))
 }
 
-/// Refuses a download when the disk cannot hold the bytes of `file` still
-/// missing.
+/// Where a downloaded model is, from where its main file was written: the
+/// file itself for GGUF, its folder for safetensors, whose files all sit
+/// at its root.
+fn model_path(format: ModelFormat, main_file: &Path) -> PathBuf {
+    match (format, main_file.parent()) {
+        (ModelFormat::Safetensors, Some(folder)) => folder.to_owned(),
+        _ => main_file.to_owned(),
+    }
+}
+
+/// Refuses a download when the disk cannot hold the bytes of the model's
+/// files still missing.
 fn check_disk_space(
     downloader: &dyn ModelDownloader,
-    file: &RemoteFile,
+    package: &RemotePackage,
 ) -> Result<(), ApplicationError> {
-    let already_on_disk = downloader.partial_size(file)?;
-    let needed_bytes = file.file.size_bytes().saturating_sub(already_on_disk);
+    let mut needed_bytes = 0;
+    for file in package.files() {
+        let already_on_disk = downloader.bytes_on_disk(&file)?;
+        needed_bytes += file.file.size_bytes().saturating_sub(already_on_disk);
+    }
     let available_bytes = downloader.available_space()?;
     if available_bytes < needed_bytes {
         return Err(ApplicationError::NotEnoughDiskSpace {
@@ -122,8 +170,18 @@ fn check_disk_space(
     Ok(())
 }
 
+/// Deletes what is on disk of every file of `package`.
+pub(crate) fn discard_all(
+    downloader: &mut dyn ModelDownloader,
+    package: &RemotePackage,
+) -> Result<(), DownloadError> {
+    package
+        .files()
+        .try_for_each(|file: RemoteFile| downloader.discard(&file))
+}
+
 /// Use case, last step: records how the download ended in `queue`. A
-/// complete file enters the library with its licence, added at the time
+/// complete model enters the library with its licence, added at the time
 /// the download ended, and is given back; it leaves the queue. A download
 /// paused or failed stays in the queue, to be resumed.
 pub fn finish_download(
@@ -134,12 +192,12 @@ pub fn finish_download(
 ) -> Option<LocalModel> {
     let FinishedDownload {
         id,
-        file,
+        package,
         licence,
         ended,
     } = finished;
     let (ended, added) = match ended {
-        Ok(Ended::Complete(path)) => match add_to_library(library, clock, path, file, licence) {
+        Ok(Ended::Complete(path)) => match add_to_library(library, clock, path, package, licence) {
             Ok(model) => (Ok(Ended::Complete(model.path().to_owned())), Some(model)),
             Err(error) => (Err(error), None),
         },
@@ -149,44 +207,45 @@ pub fn finish_download(
     added
 }
 
-/// Records the complete download of `file`, written at `path`, in the
-/// library.
+/// Records the complete download of `package`, at `path`, in the library.
 fn add_to_library(
     library: &mut dyn ModelLibrary,
     clock: &dyn Clock,
-    path: std::path::PathBuf,
-    file: RemoteFile,
+    path: PathBuf,
+    package: RemotePackage,
     licence: Option<String>,
 ) -> Result<LocalModel, ApplicationError> {
-    let model = LocalModel::downloaded(path, file, licence, clock.now())?;
+    let model = LocalModel::downloaded(path, package, licence, clock.now())?;
     library.add(&model)?;
     Ok(model)
 }
 
 /// Use case: the user cancels the download of `key`. It leaves the queue,
-/// and what it left on disk is deleted: at once when it is not running,
-/// by [`run_download`] as it stops otherwise.
+/// and what it left on disk of every file is deleted: at once when it is
+/// not running, by [`run_download`] as it stops otherwise.
 pub fn cancel_download(
     queue: &mut DownloadQueue,
     downloader: &mut dyn ModelDownloader,
     key: &DownloadKey,
 ) -> Result<(), ApplicationError> {
-    if let Some(file) = queue.cancel(key) {
-        downloader.discard(&file)?;
+    if let Some(package) = queue.cancel(key) {
+        discard_all(downloader, &package)?;
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::{ModelFile, RepositoryId, Sha256, Timestamp};
+    use libria_domain::{
+        GitBlobSha1, ModelFile, ModelFormat, ModelPackage, RepositoryId, Sha256, Timestamp,
+    };
 
     use super::*;
     use crate::downloads::DownloadState;
     use crate::fakes::{FakeClock, FakeModelDownloader, FakeModelLibrary};
     use crate::ports::{DownloadError, LibraryError};
 
-    /// The licence of the repository the file comes from.
+    /// The licence of the repository the model comes from.
     fn licence() -> Option<String> {
         Some("apache-2.0".to_owned())
     }
@@ -196,18 +255,47 @@ mod tests {
         FakeClock::at(Timestamp::from_unix_millis(5_000))
     }
 
-    /// A 4,000-byte file, which the downloaders below fetch 1,000 bytes at
-    /// a time.
-    fn remote_file() -> RemoteFile {
-        RemoteFile {
+    /// A 4,000-byte GGUF file, which the downloaders below fetch 1,000
+    /// bytes at a time.
+    fn remote_file() -> RemotePackage {
+        let file = ModelFile::new(
+            "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+            4_000,
+            Sha256::from_hex(&"ab".repeat(32)).unwrap(),
+        )
+        .unwrap();
+        RemotePackage {
             repository: RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct-GGUF").unwrap(),
-            file: ModelFile::new(
-                "qwen2.5-0.5b-instruct-q4_k_m.gguf",
-                4_000,
-                Sha256::from_hex(&"ab".repeat(32)).unwrap(),
+            package: ModelPackage::new(ModelFormat::Gguf, vec![file]).unwrap(),
+        }
+    }
+
+    /// A safetensors model of three files: 3,000 bytes of weights, then a
+    /// 500-byte configuration and a 1,500-byte tokenizer kept in Git.
+    fn safetensors() -> RemotePackage {
+        let blob = |byte: u8| GitBlobSha1::from_hex(&format!("{byte:02x}").repeat(20)).unwrap();
+        let files = vec![
+            ModelFile::new(
+                "model.safetensors",
+                3_000,
+                Sha256::from_hex(&"ef".repeat(32)).unwrap(),
             )
             .unwrap(),
+            ModelFile::new("config.json", 500, blob(1)).unwrap(),
+            ModelFile::new("tokenizer.json", 1_500, blob(2)).unwrap(),
+        ];
+        RemotePackage {
+            repository: RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct").unwrap(),
+            package: ModelPackage::new(ModelFormat::Safetensors, files).unwrap(),
         }
+    }
+
+    /// The file of `package` named `name`.
+    fn file_of(package: &RemotePackage, name: &str) -> RemoteFile {
+        package
+            .files()
+            .find(|file| file.file.name() == name)
+            .unwrap()
     }
 
     fn key() -> DownloadKey {
@@ -218,11 +306,19 @@ mod tests {
         FakeModelDownloader::default().in_steps_of(1_000)
     }
 
+    /// A queue where the user asked for `package`.
+    fn requested_package(
+        downloader: &FakeModelDownloader,
+        package: RemotePackage,
+    ) -> DownloadQueue {
+        let mut queue = DownloadQueue::new();
+        request_download(&mut queue, downloader, package, licence());
+        queue
+    }
+
     /// A queue where the user asked for [`remote_file`].
     fn requested(downloader: &FakeModelDownloader) -> DownloadQueue {
-        let mut queue = DownloadQueue::new();
-        request_download(&mut queue, downloader, remote_file(), licence());
-        queue
+        requested_package(downloader, remote_file())
     }
 
     /// Starts the next download of `queue` and runs it; gives how it ended
@@ -261,16 +357,42 @@ mod tests {
         library.list().unwrap()
     }
 
+    /// The bytes `downloader` has on disk of each file of `package`.
+    fn on_disk(downloader: &FakeModelDownloader, package: &RemotePackage) -> Vec<u64> {
+        package
+            .files()
+            .map(|file| downloader.bytes_on_disk(&file).unwrap())
+            .collect()
+    }
+
     #[test]
     fn a_request_counts_the_bytes_an_earlier_download_left() {
-        let downloader = downloader().with_partial_file(&remote_file(), 1_500);
+        let downloader = downloader().with_partial_file(
+            &file_of(&remote_file(), "qwen2.5-0.5b-instruct-q4_k_m.gguf"),
+            1_500,
+        );
 
         let queue = requested(&downloader);
 
         let download = queue.downloads().next().unwrap();
         assert_eq!(download.state(), &DownloadState::Queued);
         assert_eq!(download.progress().downloaded_bytes(), 1_500);
+        assert_eq!(download.progress().total_bytes(), 4_000);
         assert_eq!(download.licence(), Some("apache-2.0"));
+    }
+
+    #[test]
+    fn a_request_counts_every_file_of_the_model_complete_or_partial() {
+        let package = safetensors();
+        let downloader = downloader()
+            .with_partial_file(&file_of(&package, "model.safetensors"), 3_000)
+            .with_partial_file(&file_of(&package, "config.json"), 200);
+
+        let queue = requested_package(&downloader, package);
+
+        let progress = queue.downloads().next().unwrap().progress();
+        assert_eq!(progress.downloaded_bytes(), 3_200);
+        assert_eq!(progress.total_bytes(), 5_000);
     }
 
     #[test]
@@ -282,7 +404,10 @@ mod tests {
         let added = download_next(&mut queue, &mut downloader, &mut library);
 
         let expected = LocalModel::downloaded(
-            FakeModelDownloader::path_of(&remote_file()),
+            FakeModelDownloader::path_of(&file_of(
+                &remote_file(),
+                "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+            )),
             remote_file(),
             licence(),
             Timestamp::from_unix_millis(5_000),
@@ -295,6 +420,22 @@ mod tests {
     }
 
     #[test]
+    fn a_safetensors_model_enters_the_library_as_its_folder_once_every_file_is_complete() {
+        let mut downloader = downloader();
+        let mut library = FakeModelLibrary::default();
+        let mut queue = requested_package(&downloader, safetensors());
+
+        let added = download_next(&mut queue, &mut downloader, &mut library).unwrap();
+
+        let weights = FakeModelDownloader::path_of(&file_of(&safetensors(), "model.safetensors"));
+        assert_eq!(added.path(), weights.parent().unwrap());
+        assert_eq!(added.format(), ModelFormat::Safetensors);
+        assert_eq!(added.size_bytes(), 5_000);
+        assert_eq!(on_disk(&downloader, &safetensors()), [3_000, 500, 1_500]);
+        assert_eq!(library_models(&library), [added]);
+    }
+
+    #[test]
     fn the_progress_is_reported_as_the_bytes_arrive() {
         let mut downloader = downloader();
         let mut queue = requested(&downloader);
@@ -302,6 +443,16 @@ mod tests {
         let (_, reported) = run_next(&mut queue, &mut downloader);
 
         assert_eq!(reported, [1_000, 2_000, 3_000, 4_000]);
+    }
+
+    #[test]
+    fn the_progress_of_a_model_of_several_files_counts_the_files_before() {
+        let mut downloader = downloader();
+        let mut queue = requested_package(&downloader, safetensors());
+
+        let (_, reported) = run_next(&mut queue, &mut downloader);
+
+        assert_eq!(reported, [1_000, 2_000, 3_000, 3_500, 4_500, 5_000]);
     }
 
     #[test]
@@ -325,6 +476,30 @@ mod tests {
     }
 
     #[test]
+    fn a_disk_without_room_for_every_file_of_the_model_is_refused_before_downloading() {
+        let package = safetensors();
+        let mut downloader = downloader()
+            .with_partial_file(&file_of(&package, "model.safetensors"), 3_000)
+            .with_available_space(1_999);
+        let mut queue = requested_package(&downloader, package);
+
+        download_next(
+            &mut queue,
+            &mut downloader,
+            &mut FakeModelLibrary::default(),
+        );
+
+        assert_eq!(
+            only_state(&queue),
+            DownloadState::Failed(ApplicationError::NotEnoughDiskSpace {
+                needed_bytes: 2_000,
+                available_bytes: 1_999,
+            })
+        );
+        assert_eq!(downloader.download_calls(), []);
+    }
+
+    #[test]
     fn a_disk_with_exactly_room_for_the_file_is_enough() {
         let mut downloader = downloader().with_available_space(4_000);
         let mut queue = requested(&downloader);
@@ -341,7 +516,10 @@ mod tests {
     #[test]
     fn a_resumed_download_only_needs_room_for_the_bytes_still_missing() {
         let mut downloader = downloader()
-            .with_partial_file(&remote_file(), 3_000)
+            .with_partial_file(
+                &file_of(&remote_file(), "qwen2.5-0.5b-instruct-q4_k_m.gguf"),
+                3_000,
+            )
             .with_available_space(1_000);
         let mut queue = requested(&downloader);
 
@@ -356,8 +534,9 @@ mod tests {
 
     #[test]
     fn a_file_whose_checksum_does_not_match_is_deleted_and_the_download_fails() {
+        let file = file_of(&remote_file(), "qwen2.5-0.5b-instruct-q4_k_m.gguf");
         let other = Sha256::from_hex(&"cd".repeat(32)).unwrap();
-        let mut downloader = downloader().serving_content_with(&remote_file(), other);
+        let mut downloader = downloader().serving_content_with(&file, other);
         let mut library = FakeModelLibrary::default();
         let mut queue = requested(&downloader);
 
@@ -368,7 +547,27 @@ mod tests {
             only_state(&queue),
             DownloadState::Failed(ApplicationError::ChecksumMismatch)
         );
-        assert_eq!(downloader.bytes_on_disk(&remote_file()), 0);
+        assert_eq!(downloader.bytes_on_disk(&file), Ok(0));
+        assert!(library_models(&library).is_empty());
+    }
+
+    #[test]
+    fn a_damaged_file_of_a_model_is_deleted_and_the_files_before_it_are_kept() {
+        let package = safetensors();
+        let config = file_of(&package, "config.json");
+        let other = GitBlobSha1::from_hex(&"99".repeat(20)).unwrap();
+        let mut downloader = downloader().serving_content_with(&config, other);
+        let mut library = FakeModelLibrary::default();
+        let mut queue = requested_package(&downloader, package.clone());
+
+        let added = download_next(&mut queue, &mut downloader, &mut library);
+
+        assert_eq!(added, None);
+        assert_eq!(
+            only_state(&queue),
+            DownloadState::Failed(ApplicationError::ChecksumMismatch)
+        );
+        assert_eq!(on_disk(&downloader, &package), [3_000, 0, 0]);
         assert!(library_models(&library).is_empty());
     }
 
@@ -392,7 +591,7 @@ mod tests {
         assert_eq!(only_state(&queue), DownloadState::Paused);
         let progress = queue.downloads().next().unwrap().progress();
         assert_eq!(progress.downloaded_bytes(), 2_000);
-        assert_eq!(downloader.bytes_on_disk(&remote_file()), 2_000);
+        assert_eq!(on_disk(&downloader, &remote_file()), [2_000]);
         assert!(library_models(&library).is_empty());
     }
 
@@ -420,6 +619,34 @@ mod tests {
     }
 
     #[test]
+    fn a_model_paused_on_a_later_file_resumes_there_after_checking_the_complete_ones() {
+        let package = safetensors();
+        let mut downloader = downloader();
+        let mut library = FakeModelLibrary::default();
+        let mut queue = requested_package(&downloader, package.clone());
+        let job = queue.start_next().unwrap();
+        let paused = run_download(&mut downloader, job, &mut |progress| {
+            if progress.downloaded_bytes() == 4_500 {
+                queue.pause(&DownloadKey::of(&package));
+            }
+        });
+        finish_download(&mut queue, &mut library, &clock(), paused);
+        assert_eq!(on_disk(&downloader, &package), [3_000, 500, 1_000]);
+
+        queue.resume(&DownloadKey::of(&package));
+        let (finished, reported) = run_next(&mut queue, &mut downloader);
+        let added = finish_download(&mut queue, &mut library, &clock(), finished);
+
+        let resumed_from: Vec<u64> = downloader.download_calls()[3..]
+            .iter()
+            .map(|call| call.from_byte)
+            .collect();
+        assert_eq!(resumed_from, [3_000, 500, 1_000]);
+        assert_eq!(reported, [3_000, 3_500, 5_000]);
+        assert!(added.is_some());
+    }
+
+    #[test]
     fn a_cancelled_download_deletes_its_bytes_and_leaves_the_queue() {
         let mut downloader = downloader();
         let mut library = FakeModelLibrary::default();
@@ -436,13 +663,38 @@ mod tests {
         assert_eq!(added, None);
         assert_eq!(queue.downloads().count(), 0);
         assert!(!queue.is_downloading());
-        assert_eq!(downloader.bytes_on_disk(&remote_file()), 0);
+        assert_eq!(on_disk(&downloader, &remote_file()), [0]);
         assert!(library_models(&library).is_empty());
     }
 
     #[test]
+    fn a_cancelled_model_deletes_every_one_of_its_files() {
+        let package = safetensors();
+        let mut downloader = downloader();
+        let mut queue = requested_package(&downloader, package.clone());
+        let job = queue.start_next().unwrap();
+
+        let finished = run_download(&mut downloader, job, &mut |progress| {
+            if progress.downloaded_bytes() == 4_500 {
+                queue.cancel(&DownloadKey::of(&package));
+            }
+        });
+        finish_download(
+            &mut queue,
+            &mut FakeModelLibrary::default(),
+            &clock(),
+            finished,
+        );
+
+        assert_eq!(on_disk(&downloader, &package), [0, 0, 0]);
+    }
+
+    #[test]
     fn a_download_stopped_before_its_turn_came_fetches_nothing() {
-        let mut downloader = downloader().with_partial_file(&remote_file(), 1_500);
+        let mut downloader = downloader().with_partial_file(
+            &file_of(&remote_file(), "qwen2.5-0.5b-instruct-q4_k_m.gguf"),
+            1_500,
+        );
         let mut queue = requested(&downloader);
         let job = queue.start_next().unwrap();
         queue.pause(&key());
@@ -457,12 +709,15 @@ mod tests {
 
         assert_eq!(downloader.download_calls(), []);
         assert_eq!(only_state(&queue), DownloadState::Paused);
-        assert_eq!(downloader.bytes_on_disk(&remote_file()), 1_500);
+        assert_eq!(on_disk(&downloader, &remote_file()), [1_500]);
     }
 
     #[test]
     fn a_download_cancelled_before_its_turn_came_deletes_what_was_left() {
-        let mut downloader = downloader().with_partial_file(&remote_file(), 1_500);
+        let mut downloader = downloader().with_partial_file(
+            &file_of(&remote_file(), "qwen2.5-0.5b-instruct-q4_k_m.gguf"),
+            1_500,
+        );
         let mut queue = requested(&downloader);
         let job = queue.start_next().unwrap();
         queue.cancel(&key());
@@ -477,7 +732,7 @@ mod tests {
 
         assert_eq!(downloader.download_calls(), []);
         assert_eq!(queue.downloads().count(), 0);
-        assert_eq!(downloader.bytes_on_disk(&remote_file()), 0);
+        assert_eq!(on_disk(&downloader, &remote_file()), [0]);
     }
 
     #[test]
@@ -494,7 +749,7 @@ mod tests {
             only_state(&queue),
             DownloadState::Failed(ApplicationError::Download(failure))
         );
-        assert_eq!(downloader.bytes_on_disk(&remote_file()), 2_000);
+        assert_eq!(on_disk(&downloader, &remote_file()), [2_000]);
         assert!(library_models(&library).is_empty());
     }
 
@@ -551,27 +806,33 @@ mod tests {
 
     #[test]
     fn cancelling_a_paused_download_deletes_what_it_left() {
-        let mut downloader = downloader().with_partial_file(&remote_file(), 1_500);
-        let mut queue = requested(&downloader);
-        queue.pause(&key());
+        let package = safetensors();
+        let mut downloader = downloader()
+            .with_partial_file(&file_of(&package, "model.safetensors"), 3_000)
+            .with_partial_file(&file_of(&package, "config.json"), 200);
+        let mut queue = requested_package(&downloader, package.clone());
+        queue.pause(&DownloadKey::of(&package));
 
-        cancel_download(&mut queue, &mut downloader, &key()).unwrap();
+        cancel_download(&mut queue, &mut downloader, &DownloadKey::of(&package)).unwrap();
 
         assert_eq!(queue.downloads().count(), 0);
-        assert_eq!(downloader.bytes_on_disk(&remote_file()), 0);
+        assert_eq!(on_disk(&downloader, &package), [0, 0, 0]);
     }
 
     #[test]
     fn cancelling_the_running_download_leaves_its_bytes_for_the_transfer_to_delete() {
         // The transfer writes these bytes on another thread: deleting them
         // here would race with it.
-        let mut downloader = downloader().with_partial_file(&remote_file(), 1_500);
+        let mut downloader = downloader().with_partial_file(
+            &file_of(&remote_file(), "qwen2.5-0.5b-instruct-q4_k_m.gguf"),
+            1_500,
+        );
         let mut queue = requested(&downloader);
         queue.start_next();
 
         cancel_download(&mut queue, &mut downloader, &key()).unwrap();
 
         assert_eq!(queue.downloads().count(), 0);
-        assert_eq!(downloader.bytes_on_disk(&remote_file()), 1_500);
+        assert_eq!(on_disk(&downloader, &remote_file()), [1_500]);
     }
 }

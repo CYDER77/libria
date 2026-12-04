@@ -4,17 +4,20 @@ use std::path::Path;
 
 use libria_application::ports::{LibraryError, ModelLibrary};
 use libria_domain::{
-    LocalModel, ModelFile, ModelFormat, ModelOrigin, RemoteFile, RepositoryId, Sha256, Timestamp,
+    LocalModel, ModelFormat, ModelOrigin, ModelPackage, RemotePackage, RepositoryId, Timestamp,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::database;
 use crate::error::StoreError;
+use crate::files::{self, MODEL_FILES};
 
-/// Keeps the library of model files in the SQLite database file, beside
-/// the conversations, so the list outlives the app. The files themselves
-/// stay where they are; this adapter reads an imported file's first bytes
-/// and deletes a downloaded file when its model is removed.
+/// Keeps the library of models in the SQLite database file, beside the
+/// conversations, so the list outlives the app: GGUF files and
+/// safetensors folders, with the files of each downloaded one. The files
+/// themselves stay where they are; this adapter reads an imported file's
+/// first bytes, or an imported folder's file names, and deletes the files
+/// it downloaded when their model is removed.
 ///
 /// It holds a connection of its own to the file. Like the conversation
 /// repository, it may move to another thread but is used by one thread at
@@ -25,8 +28,11 @@ pub struct SqliteModelLibrary {
 }
 
 /// The columns of a model, in the order every `SELECT` below lists them.
-const COLUMNS: &str =
-    "path, size_bytes, added_at, missing, source_repository, file_name, sha256, licence";
+const COLUMNS: &str = "id, path, format, size_bytes, added_at, missing, source_repository, licence";
+
+/// The columns a model is written with: [`COLUMNS`] but its id.
+const WRITTEN_COLUMNS: &str =
+    "path, format, size_bytes, added_at, missing, source_repository, licence";
 
 impl SqliteModelLibrary {
     /// Opens the database file at `path`, creating it when missing, and
@@ -46,62 +52,75 @@ impl SqliteModelLibrary {
         let mut statement = self
             .connection
             .prepare(&format!("SELECT {COLUMNS} FROM models ORDER BY id"))?;
-        let rows = statement.query_map([], ModelRow::read)?;
-        rows.map(|row| row?.into_model()).collect()
+        let rows: Vec<ModelRow> = statement
+            .query_map([], ModelRow::read)?
+            .collect::<Result<_, _>>()?;
+        rows.into_iter()
+            .map(|row| row.into_model(&self.connection))
+            .collect()
     }
 
     fn find(&self, path: &Path) -> Result<Option<LocalModel>, StoreError> {
         find(&self.connection, path)
     }
 
+    /// Writes `model` and its files, all or nothing, in place of the model
+    /// at its path if there is one, which keeps its row.
     fn write(&mut self, model: &LocalModel) -> Result<(), StoreError> {
-        let (repository, file_name, sha256) = match model.origin() {
-            ModelOrigin::Downloaded { file, .. } => (
-                Some(file.repository.as_str()),
-                Some(file.file.name()),
-                Some(file.file.sha256().as_hex()),
-            ),
-            ModelOrigin::Imported => (None, None, None),
+        let (repository, files) = match model.origin() {
+            ModelOrigin::Downloaded { package, .. } => {
+                (Some(package.repository.as_str()), package.package.files())
+            }
+            ModelOrigin::Imported => (None, &[][..]),
         };
-        self.connection.execute(
+        let transaction = self.connection.transaction()?;
+        let id: i64 = transaction.query_row(
             &format!(
-                "INSERT INTO models ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+                "INSERT INTO models ({WRITTEN_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
                  ON CONFLICT (path) DO UPDATE SET \
+                     format = excluded.format, \
                      size_bytes = excluded.size_bytes, \
                      added_at = excluded.added_at, \
                      missing = excluded.missing, \
                      source_repository = excluded.source_repository, \
-                     file_name = excluded.file_name, \
-                     sha256 = excluded.sha256, \
-                     licence = excluded.licence"
+                     licence = excluded.licence \
+                 RETURNING id"
             ),
             params![
                 path_text(model.path())?,
+                files::format_text(model.format()),
                 model.size_bytes(),
                 model.added_at().as_unix_millis(),
                 model.is_missing(),
                 repository,
-                file_name,
-                sha256,
                 model.licence(),
             ],
+            |row| row.get(0),
         )?;
+        files::replace(&transaction, &MODEL_FILES, id, files)?;
+        transaction.commit()?;
         Ok(())
     }
 
-    /// Takes the model at `path` out of the table and, when the file is
-    /// the library's, deletes it, all or nothing: when the file cannot be
-    /// deleted, the model stays. Says whether there was a model.
+    /// Takes the model at `path` out of the table and deletes the files
+    /// the library wrote for it, then a safetensors model's folder when
+    /// nothing else is left in it. When a file cannot be deleted, the
+    /// model stays, and removing it again deletes what is left. Says
+    /// whether there was a model.
     fn delete(&mut self, path: &Path) -> Result<bool, StoreError> {
         let transaction = self.connection.transaction()?;
         let Some(model) = find(&transaction, path)? else {
             return Ok(false);
         };
+        // Its files' rows go with it (ON DELETE CASCADE).
         transaction.execute("DELETE FROM models WHERE path = ?1", [path_text(path)?])?;
-        if model.file_belongs_to_library() {
-            delete_file(model.path())?;
+        for file in model.files_written() {
+            delete_file(&file)?;
         }
-        // Should the commit fail now, the file is gone but the model is
+        if model.file_belongs_to_library() && model.format() == ModelFormat::Safetensors {
+            delete_empty_folder(model.path())?;
+        }
+        // Should the commit fail now, the files are gone but the model is
         // still listed; the next reconciliation marks it missing.
         transaction.commit()?;
         Ok(true)
@@ -115,8 +134,13 @@ impl SqliteModelLibrary {
         if let Some(model) = self.find(path)? {
             return Ok(model);
         }
-        let size_bytes = check_model_file(path)?;
-        let model = LocalModel::imported(path, size_bytes, added_at)
+        let metadata = fs::metadata(path).map_err(|_| LibraryError::FileNotFound)?;
+        let (format, size_bytes) = if metadata.is_dir() {
+            (ModelFormat::Safetensors, check_model_folder(path)?)
+        } else {
+            (ModelFormat::Gguf, check_model_file(path)?)
+        };
+        let model = LocalModel::imported(path, size_bytes, format, added_at)
             .map_err(|_| LibraryError::FileNotFound)?;
         self.write(&model)?;
         Ok(model)
@@ -124,14 +148,17 @@ impl SqliteModelLibrary {
 
     fn mark_missing_files(&mut self) -> Result<(), StoreError> {
         let transaction = self.connection.transaction()?;
-        let rows: Vec<(i64, String)> = transaction
-            .prepare("SELECT id, path FROM models")?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        let rows: Vec<(i64, String, String)> = transaction
+            .prepare("SELECT id, path, format FROM models")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<Result<_, _>>()?;
         let mut update = transaction.prepare("UPDATE models SET missing = ?1 WHERE id = ?2")?;
-        for (id, path) in rows {
-            // Follows links: a link to a model file is the model file.
-            let missing = !Path::new(&path).is_file();
+        for (id, path, format) in rows {
+            // Follows links: a link to a model is the model.
+            let missing = match files::parse_format(&format)? {
+                ModelFormat::Gguf => !Path::new(&path).is_file(),
+                ModelFormat::Safetensors => !Path::new(&path).is_dir(),
+            };
             update.execute(params![missing, id])?;
         }
         drop(update);
@@ -175,7 +202,7 @@ fn find(connection: &Connection, path: &Path) -> Result<Option<LocalModel>, Stor
             ModelRow::read,
         )
         .optional()?
-        .map(ModelRow::into_model)
+        .map(|row| row.into_model(connection))
         .transpose()
 }
 
@@ -201,6 +228,51 @@ fn check_model_file(path: &Path) -> Result<u64, LibraryError> {
     }
 }
 
+/// Checks that `path` is a folder that can be read and holds a safetensors
+/// model, told by its files' names (see
+/// [`ModelFormat::from_folder_files`]), and gives the size of the files
+/// directly in it.
+fn check_model_folder(path: &Path) -> Result<u64, LibraryError> {
+    let entries = fs::read_dir(path).map_err(|_| LibraryError::FileNotFound)?;
+    let mut names = Vec::new();
+    let mut size_bytes = 0;
+    for entry in entries {
+        let entry = entry.map_err(|_| LibraryError::FileNotFound)?;
+        // Follows links, as a Hugging Face cache's snapshot is made of
+        // links to its files.
+        let Ok(metadata) = fs::metadata(entry.path()) else {
+            continue;
+        };
+        if metadata.is_file() {
+            size_bytes += metadata.len();
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    match ModelFormat::from_folder_files(names.iter().map(String::as_str)) {
+        Some(_) => Ok(size_bytes),
+        None => Err(LibraryError::UnsupportedFormat),
+    }
+}
+
+/// Deletes the folder at `path` when it is empty; one that still holds
+/// something, or is already gone, is no error.
+fn delete_empty_folder(path: &Path) -> Result<(), StoreError> {
+    match fs::remove_dir(path) {
+        Err(error)
+            if !matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Err(StoreError::Delete {
+                path: path.to_owned(),
+                source: error,
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Deletes the file at `path`; a file already gone is no error.
 fn delete_file(path: &Path) -> Result<(), StoreError> {
     match fs::remove_file(path) {
@@ -221,13 +293,13 @@ fn path_text(path: &Path) -> Result<&str, StoreError> {
 
 /// A row of the `models` table, its columns as SQLite gives them.
 struct ModelRow {
+    id: i64,
     path: String,
+    format: String,
     size_bytes: u64,
     added_at: i64,
     missing: bool,
     source_repository: Option<String>,
-    file_name: Option<String>,
-    sha256: Option<String>,
     licence: Option<String>,
 }
 
@@ -235,31 +307,33 @@ impl ModelRow {
     /// Reads the columns in the order [`COLUMNS`] lists them.
     fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
-            path: row.get(0)?,
-            size_bytes: row.get(1)?,
-            added_at: row.get(2)?,
-            missing: row.get(3)?,
-            source_repository: row.get(4)?,
-            file_name: row.get(5)?,
-            sha256: row.get(6)?,
+            id: row.get(0)?,
+            path: row.get(1)?,
+            format: row.get(2)?,
+            size_bytes: row.get(3)?,
+            added_at: row.get(4)?,
+            missing: row.get(5)?,
+            source_repository: row.get(6)?,
             licence: row.get(7)?,
         })
     }
 
-    /// Rebuilds the model, checking the domain's rules on the way.
-    fn into_model(self) -> Result<LocalModel, StoreError> {
+    /// Rebuilds the model, with the files of a downloaded one read from
+    /// `connection`, checking the domain's rules on the way.
+    fn into_model(self, connection: &Connection) -> Result<LocalModel, StoreError> {
         let added_at = Timestamp::from_unix_millis(self.added_at);
-        // The table's CHECK makes the three source columns all set or all
-        // NULL; only an imported file has none.
-        let mut model = match (self.source_repository, self.file_name, self.sha256) {
-            (Some(repository), Some(name), Some(sha256)) => {
-                let source = RemoteFile {
+        let format = files::parse_format(&self.format)?;
+        // Only an imported model has no repository.
+        let mut model = match self.source_repository {
+            Some(repository) => {
+                let files = files::read(connection, &MODEL_FILES, self.id)?;
+                let source = RemotePackage {
                     repository: RepositoryId::new(&repository)?,
-                    file: ModelFile::new(&name, self.size_bytes, Sha256::from_hex(&sha256)?)?,
+                    package: ModelPackage::new(format, files)?,
                 };
                 LocalModel::downloaded(self.path, source, self.licence, added_at)?
             }
-            _ => LocalModel::imported(self.path, self.size_bytes, added_at)?,
+            None => LocalModel::imported(self.path, self.size_bytes, format, added_at)?,
         };
         model.set_missing(self.missing);
         Ok(model)

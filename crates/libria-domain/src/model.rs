@@ -38,6 +38,21 @@ impl ModelFormat {
             .starts_with(GGUF_SIGNATURE)
             .then_some(Self::Gguf)
     }
+
+    /// The format of a model that is a folder holding files named `names`,
+    /// or `None` when it does not look like a model: it is
+    /// [`Self::Safetensors`] when it holds `config.json` and its weights,
+    /// `model.safetensors` or `model.safetensors.index.json`. Whether every
+    /// file the engine reads is there is checked when the model loads,
+    /// which names the one missing.
+    pub fn from_folder_files<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<Self> {
+        let (mut config, mut weights) = (false, false);
+        for name in names {
+            config |= name == "config.json";
+            weights |= matches!(name, "model.safetensors" | "model.safetensors.index.json");
+        }
+        (config && weights).then_some(Self::Safetensors)
+    }
 }
 
 /// A model the user can chat with: how to show it, where to load it from,
@@ -157,6 +172,43 @@ mod tests {
                 ModelFormat::from_signature(first_bytes),
                 None,
                 "{first_bytes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_folder_with_a_configuration_and_safetensors_weights_is_safetensors() {
+        let single = ["config.json", "model.safetensors", "tokenizer.json"];
+        let split = [
+            "config.json",
+            "model.safetensors.index.json",
+            "model-00001-of-00002.safetensors",
+        ];
+
+        assert_eq!(
+            ModelFormat::from_folder_files(single),
+            Some(ModelFormat::Safetensors)
+        );
+        assert_eq!(
+            ModelFormat::from_folder_files(split),
+            Some(ModelFormat::Safetensors)
+        );
+    }
+
+    #[test]
+    fn a_folder_without_its_configuration_or_its_weights_has_no_known_format() {
+        let folders: [&[&str]; 4] = [
+            &["model.safetensors", "tokenizer.json"],
+            &["config.json", "pytorch_model.bin"],
+            &["config.json", "consolidated.safetensors"],
+            &[],
+        ];
+
+        for names in folders {
+            assert_eq!(
+                ModelFormat::from_folder_files(names.iter().copied()),
+                None,
+                "{names:?}"
             );
         }
     }

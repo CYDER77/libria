@@ -110,6 +110,9 @@ prompt for each item, in the suggested order.
   vision projector was the only choice left, and it looked like the
   model (diagnosis, point 1). The sum of the parts must decide the fit
   in memory: Qwen3.8-Flash-Next takes 67 GB at its smallest (point 6).
+  The mechanism exists since safetensors models: a `ModelPackage` is a
+  main file and the others downloaded with it, all or nothing, its size
+  and its fit counted over all of them.
 - **GPU in the desktop app.** `libria-llama` has `cuda` and `vulkan`
   features, but `libria-desktop` does not forward them, so the app runs
   on the CPU. Forward them as features of the desktop crate (Vulkan is
@@ -121,37 +124,17 @@ prompt for each item, in the suggested order.
 them; the spike that backs it is on the `spike/safetensors` branch
 (`spikes/candle-chat`).
 
-- **Run safetensors models in the desktop app.** `libria-candle` runs
-  them (ADR 0001) behind `InferenceEngine`, with a closed list of
-  architectures (`qwen2` so far), the chat template run by minijinja and
-  a memory check before loading; the desktop app does not register it
-  yet, since the library cannot hold a folder before "Models that are
-  folders". What is left, with that item: register `CandleEngine` for
-  `ModelFormat::Safetensors` in `system.rs`, given `MachineMemory`; have
-  `main.rs` set `RAYON_NUM_THREADS` to the physical core count in its
-  unsafe block, before any thread starts, since candle 0.11.1 otherwise
-  recounts the cores before every matrix product and writes at half
-  speed (17.6 tokens a second against 40 for Qwen2.5-0.5B; this, not the
-  thread count, is what ADR 0001 measured as 12 threads against 24);
-  optimise candle's crates in development builds, as `sha2` is, since
-  unoptimised it writes some 65 times slower under `just dev`; count the
-  weights in F16 in the memory-fit estimate of the file list; tell the
-  user that such a model runs about four times slower than its Q4_K_M
-  GGUF on the CPU. Then one family at a time beyond `qwen2`, each with a
-  real-model test. LoRA adapters (milestone 6) are merged at load time,
-  as the spike does.
-- **Models that are folders.** A safetensors model is a folder:
-  `config.json`, `tokenizer.json`, `tokenizer_config.json`,
-  `generation_config.json`, and its weights in one or more
-  `*.safetensors` files (with `model.safetensors.index.json` when
-  split). The library, the catalogue's file list and the downloads are
-  built around one file per model. Approach: `ModelFormat` gains a
-  safetensors variant, told by the folder's files rather than by the
-  first bytes of one; the catalogue lists a repository's safetensors
-  model as one choice, its size the sum of its weights; a download
-  fetches every file and adds the folder to the library once all are
-  complete with their checksums; import takes a folder. Shares its
-  mechanism with "Download models split into several files".
+- **Support more architectures in safetensors.** `libria-candle` runs
+  `qwen2` only (`SUPPORTED_ARCHITECTURES`); the catalogue marks the
+  others "not supported yet" and the engine refuses them at load. Add
+  one family at a time, each with a real-model test. LoRA adapters
+  (milestone 6) are merged at load time, as the spike does.
+- **Count F32 weights at F16 in the memory fit.** The file list
+  estimates a safetensors model's memory from its weights as stored, but
+  candle converts them to F16 at load: a model stored in F32 (rare among
+  chat models, most are BF16) is said to need twice what it does.
+  Approach: read `torch_dtype` from `config.json`, which the hub gives
+  with `config=true`, and halve the weights of an F32 model.
 
 ## Performance
 

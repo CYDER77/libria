@@ -1,4 +1,4 @@
-use crate::DomainError;
+use crate::{DomainError, ModelFormat};
 
 /// Identifies a repository of the model catalogue, as "owner/name"
 /// ("Qwen/Qwen2.5-7B-Instruct-GGUF"): the person or organisation that
@@ -62,6 +62,14 @@ pub struct RemoteModel {
     /// Whether the publisher asks users to accept terms, or to be
     /// approved, before they may download its files.
     pub gated: bool,
+    /// The formats its files are in, as the catalogue tags it, each once:
+    /// those a search can look for.
+    pub formats: Vec<ModelFormat>,
+    /// The architecture its `config.json` names (`model_type`, such as
+    /// "qwen2" or "llama"), when it has one: the family of networks its
+    /// safetensors model belongs to, which decides whether an engine runs
+    /// it.
+    pub architecture: Option<String>,
 }
 
 impl RemoteModel {
@@ -69,11 +77,17 @@ impl RemoteModel {
     pub fn author(&self) -> &str {
         self.repository.owner()
     }
+
+    /// Whether it has files in `format`.
+    pub fn offers(&self, format: ModelFormat) -> bool {
+        self.formats.contains(&format)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ModelFormat;
 
     #[test]
     fn a_repository_id_keeps_its_text_and_gives_its_owner_and_name() {
@@ -105,15 +119,31 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_remote_model_s_author_is_the_owner_of_its_repository() {
-        let model = RemoteModel {
+    fn llama() -> RemoteModel {
+        RemoteModel {
             repository: RepositoryId::new("bartowski/Llama-3.2-3B-Instruct-GGUF").unwrap(),
             licence: Some("llama3.2".to_owned()),
             downloads: 120_000,
             gated: false,
+            formats: vec![ModelFormat::Gguf],
+            architecture: None,
+        }
+    }
+
+    #[test]
+    fn a_remote_model_s_author_is_the_owner_of_its_repository() {
+        assert_eq!(llama().author(), "bartowski");
+    }
+
+    #[test]
+    fn a_remote_model_offers_the_formats_it_lists() {
+        let both = RemoteModel {
+            formats: vec![ModelFormat::Gguf, ModelFormat::Safetensors],
+            ..llama()
         };
 
-        assert_eq!(model.author(), "bartowski");
+        assert!(llama().offers(ModelFormat::Gguf));
+        assert!(!llama().offers(ModelFormat::Safetensors));
+        assert!(both.offers(ModelFormat::Safetensors));
     }
 }

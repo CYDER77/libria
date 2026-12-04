@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 
 use libria_application::ports::{ConversationRepository, LibraryError, ModelLibrary};
 use libria_domain::{
-    Conversation, ConversationId, LocalModel, ModelFile, RemoteFile, RepositoryId, Sha256,
-    Timestamp,
+    Conversation, ConversationId, GitBlobSha1, LocalModel, ModelFile, ModelFormat, ModelPackage,
+    RemotePackage, RepositoryId, Sha256, Timestamp,
 };
 use libria_store::{SqliteConversationRepository, SqliteModelLibrary};
 use rusqlite::Connection;
@@ -48,16 +48,39 @@ fn is_storage_failure<T>(result: Result<T, LibraryError>) -> bool {
 
 /// A model downloaded to `path`, with everything a model can carry.
 fn downloaded(path: impl Into<PathBuf>) -> LocalModel {
-    let source = RemoteFile {
+    let file = ModelFile::new(
+        "Q8_0/Qwen3-8B-Q8_0.gguf",
+        8_709_519_872,
+        Sha256::from_hex(&"cd".repeat(32)).unwrap(),
+    )
+    .unwrap();
+    let source = RemotePackage {
         repository: RepositoryId::new("unsloth/Qwen3-8B-GGUF").unwrap(),
-        file: ModelFile::new(
-            "Q8_0/Qwen3-8B-Q8_0.gguf",
-            8_709_519_872,
-            Sha256::from_hex(&"cd".repeat(32)).unwrap(),
-        )
-        .unwrap(),
+        package: ModelPackage::new(ModelFormat::Gguf, vec![file]).unwrap(),
     };
     LocalModel::downloaded(path, source, Some("apache-2.0".to_owned()), at(1_000)).unwrap()
+}
+
+/// A safetensors model downloaded to the folder `path`, its small files
+/// checked by their Git blob id.
+fn downloaded_folder(path: impl Into<PathBuf>) -> LocalModel {
+    let blob = GitBlobSha1::from_hex(&"ef".repeat(20)).unwrap();
+    let files = vec![
+        ModelFile::new(
+            "model.safetensors",
+            988_097_824,
+            Sha256::from_hex(&"ab".repeat(32)).unwrap(),
+        )
+        .unwrap(),
+        ModelFile::new("config.json", 659, blob.clone()).unwrap(),
+        ModelFile::new("tokenizer.json", 7_031_645, blob.clone()).unwrap(),
+        ModelFile::new("tokenizer_config.json", 7_305, blob).unwrap(),
+    ];
+    let source = RemotePackage {
+        repository: RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct").unwrap(),
+        package: ModelPackage::new(ModelFormat::Safetensors, files).unwrap(),
+    };
+    LocalModel::downloaded(path, source, None, at(1_500)).unwrap()
 }
 
 /// Writes a small GGUF file at `path`, its folders made as needed.
@@ -74,6 +97,7 @@ fn reopening_the_file_gives_back_the_same_library() {
     let mut library = open(&path);
     library.add(&downloaded("/models/qwen.gguf")).unwrap();
     library.import(&model_file, at(2_000)).unwrap();
+    library.add(&downloaded_folder("/models/Qwen")).unwrap();
     library.reconcile().unwrap();
     let listed = library.list().unwrap();
     drop(library);
@@ -83,6 +107,7 @@ fn reopening_the_file_gives_back_the_same_library() {
     assert_eq!(reopened.list(), Ok(listed.clone()));
     assert!(listed[0].is_missing());
     assert!(!listed[1].is_missing());
+    assert_eq!(listed[2].format(), ModelFormat::Safetensors);
 }
 
 #[test]
@@ -100,15 +125,27 @@ fn the_library_and_the_conversations_share_one_database_file() {
 }
 
 #[test]
-fn importing_a_folder_is_not_found() {
+fn importing_a_folder_that_holds_no_model_is_unsupported() {
     let (folder, path) = database_file();
     let mut library = open(&path);
 
     assert_eq!(
         library.import(folder.path(), at(0)),
-        Err(LibraryError::FileNotFound)
+        Err(LibraryError::UnsupportedFormat)
     );
     assert_eq!(library.list(), Ok(vec![]));
+}
+
+#[test]
+fn a_model_added_again_at_its_path_keeps_only_its_new_files() {
+    let (_folder, path) = database_file();
+    let mut library = open(&path);
+    library.add(&downloaded_folder("/models/Qwen")).unwrap();
+
+    let replacement = downloaded("/models/Qwen");
+    library.add(&replacement).unwrap();
+
+    assert_eq!(library.list(), Ok(vec![replacement]));
 }
 
 #[cfg(unix)]
@@ -154,7 +191,7 @@ fn a_stored_model_that_breaks_a_domain_rule_is_a_storage_failure() {
     library.add(&downloaded("/models/qwen.gguf")).unwrap();
 
     raw(&path)
-        .execute("UPDATE models SET sha256 = 'not a checksum'", [])
+        .execute("UPDATE model_files SET sha256 = 'not a checksum'", [])
         .unwrap();
 
     assert!(is_storage_failure(library.list()));

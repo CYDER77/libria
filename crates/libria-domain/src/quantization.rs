@@ -49,6 +49,12 @@ impl Quantization {
     pub fn label(&self) -> &str {
         &self.0
     }
+
+    /// Whether the weights are plain floats, not compressed: F16, BF16 or
+    /// F32.
+    pub fn is_float(&self) -> bool {
+        matches!(self.0.as_str(), "F16" | "BF16" | "F32")
+    }
 }
 
 /// The label of `piece`, one piece of a file name between separators,
@@ -140,6 +146,18 @@ mod tests {
     fn when_several_parts_look_like_a_quantization_the_last_one_wins() {
         // Quantized to Q4_K_M from an F16 conversion.
         assert_eq!(label("model-f16-Q4_K_M.gguf").as_deref(), Some("Q4_K_M"));
+    }
+
+    #[test]
+    fn only_f16_bf16_and_f32_are_plain_floats() {
+        let float = |name: &str| Quantization::from_file_name(name).unwrap().is_float();
+
+        assert!(float("model-F16.gguf"));
+        assert!(float("model-fp16.gguf"));
+        assert!(float("model-BF16.gguf"));
+        assert!(float("model-F32.gguf"));
+        assert!(!float("model-MXFP4.gguf"));
+        assert!(!float("model-Q8_0.gguf"));
     }
 
     #[test]

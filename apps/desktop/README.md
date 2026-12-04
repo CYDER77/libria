@@ -5,7 +5,7 @@ Svelte 5 + TypeScript built by Vite (no SvelteKit); the Rust side lives in
 `src-tauri/` (crate `libria-desktop`, executable `libria`).
 
 The window holds the chat screen: hold several conversations with a
-GGUF model, listed in a sidebar; stop a reply, rename or delete a
+GGUF or safetensors model, listed in a sidebar; stop a reply, rename or delete a
 conversation. In its place, the models screen finds models on Hugging
 Face, downloads them (the chat goes on meanwhile), and lists, loads,
 imports and removes the models on the computer. Replies are rendered as Markdown; the UI speaks
@@ -58,8 +58,8 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
   start, the generation queue and the download queue of
   `libria-application`. The *engine* thread owns the inference
   engines, in `libria-application`'s engine registry (llama.cpp for
-  GGUF models; `engines` in `system.rs`), and only loads models and
-  writes replies. The *transfer*
+  GGUF models, candle for safetensors models; `engines` in
+  `system.rs`), and only loads models and writes replies. The *transfer*
   thread owns a downloader and only fetches files, one at a time; the
   coordinator keeps a second downloader on the same folder, to measure
   and delete partial files. The repository and the
@@ -94,9 +94,12 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
 - **Online only when asked.** One Hugging Face client (`HubClient`),
   shared by the catalogue and the downloaders, is set up at start-up but
   sends nothing until the user opens Discover or resumes a download.
-  `main.rs` first sets `libria_hub::PRIVATE_ENVIRONMENT`, so that
+  `main.rs` first sets the variables `startup_environment` gives
+  (`system.rs`): `libria_hub::PRIVATE_ENVIRONMENT`, so that
   `hf-hub` sends no token of a Hugging Face login made with other tools
-  and `hf-xet` reports no statistics: they read these settings only from
+  and `hf-xet` reports no statistics, and `RAYON_NUM_THREADS`, one per
+  physical core unless already set, without which candle writes at half
+  speed. These libraries read these settings only from
   the environment, which can be changed safely only before any thread
   starts.
 - **Downloads** go one at a time, first asked first fetched; each one is
@@ -116,12 +119,13 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
   `internal`.
 - **Choosing a model.** `load_model` loads a model of the library, named
   by its path; a path that is not in the library is refused as
-  `model_not_in_library`. A file the user picks is first imported into
-  the library (`import_model`): it stays where it is, once checked to
-  start like a GGUF file (`unsupported_format` otherwise).
+  `model_not_in_library`. A file or folder the user picks is first
+  imported into the library (`import_model`): it stays where it is, once
+  checked to start like a GGUF file, or to hold a safetensors model
+  (`config.json` and its weights), `unsupported_format` otherwise.
 - **Removing a model** (`remove_model`) deletes a downloaded model's
-  file, never an imported one's, and is refused as `model_loaded` for
-  the model loaded or loading.
+  files, then its folder once empty, never an imported one's, and is
+  refused as `model_loaded` for the model loaded or loading.
 - **Changing model.** `load_model` is refused as `model_in_use` while a
   reply is queued or being written, and as `busy` while another model
   loads. A message sent during a load waits for it.
@@ -164,19 +168,20 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
 ### Commands
 
 A conversation is named by its id, a UUID in text form (`conversationId`);
-a download by its `repository` ("owner/name") and its `file`.
+a download by its `repository` ("owner/name") and its `file`, the path
+of the model's main file in it.
 
 | Command               | Arguments                                             | Resolves with                   |
 |-----------------------|-------------------------------------------------------|---------------------------------|
 | `startup_problem`     | none                                                  | `null`, or why the app opened without its conversations |
-| `import_model`        | `path`: string, a file chosen by the user             | a model of the library          |
+| `import_model`        | `path`: string, a file or folder chosen by the user   | a model of the library          |
 | `load_model`          | `path`: string, of a model of the library             | nothing, once loaded            |
 | `list_models`         | none                                                  | the models of the library       |
 | `remove_model`        | `path`: string, of a model of the library             | nothing                         |
-| `search_models`       | `text`: string, `after`: the previous page's `next`   | a page of repositories          |
-| `list_model_files`    | `repository`: string                                  | the repository's files          |
+| `search_models`       | `text`: string, `format`: `gguf`, `safetensors` or null, `after`: the previous page's `next` | a page of repositories |
+| `list_model_files`    | `repository`: string                                  | the repository's models         |
 | `list_downloads`      | none                                                  | the downloads not ended         |
-| `start_download`      | `file`: `{ repository, name, sizeBytes, sha256, licence }` | nothing, at once           |
+| `start_download`      | `file`: `{ repository, format, files, licence }`      | nothing, at once                |
 | `pause_download`      | `repository`, `file`                                  | nothing, at once                |
 | `resume_download`     | `repository`, `file`                                  | nothing, at once                |
 | `cancel_download`     | `repository`, `file`                                  | nothing, at once                |
@@ -192,17 +197,22 @@ A conversation is `{ id, title, state, messages: [{ role, text,
 interrupted }] }` and a summary `{ id, title, updatedAt, state }`, where
 `title` is null until there is one, `updatedAt` counts milliseconds since
 the Unix epoch, and `state` is `idle`, `queued` or `generating`. A
-model of the library is `{ path, name, sizeBytes, addedAt, missing,
-origin }`, `name` being its file's and `origin` either `{ kind:
-"downloaded", repository, file, licence }` or `{ kind: "imported" }`. A
-page of repositories is `{ models: [{ repository, author, name, licence,
-downloads, gated, pageUrl }], next }`; a repository's files are `{
-availableMemory, files: [{ name, sizeBytes, quantization, sha256,
-memoryFit, partialBytes }] }`, `memoryFit` being `fits`, `tight`,
-`too_large` or null when the memory is unknown. A download is `{
-repository, file, sizeBytes, downloadedBytes, licence, state, failure
-}`, `failure` being `{ code, neededBytes, availableBytes,
-retryAfterSeconds }` once it failed.
+model of the library is `{ path, name, format, sizeBytes, addedAt,
+missing, origin }`, `name` being its file's or folder's, `format` `gguf`
+or `safetensors`, and `origin` either `{ kind: "downloaded", repository,
+file, licence }` or `{ kind: "imported" }`. A page of repositories is `{
+models: [{ repository, author, name, licence, downloads, gated, formats,
+architecture, architectureSupported, pageUrl }], next }`,
+`architectureSupported` saying whether candle runs that architecture
+(null when unknown); a repository's models are `{ availableMemory,
+files: [{ name, format, sizeBytes, quantization, unquantized,
+memoryFit, memoryNeeded, partialBytes, files }] }`, `memoryFit` being
+`fits`, `tight`, `too_large` or null when the memory is unknown, and
+`files` the model's files, `{ name, sizeBytes, checksum: { kind:
+"sha256" | "git_blob_sha1", hex } }`, which `start_download` sends
+back. A download is `{ repository, file, format, fileCount, sizeBytes,
+downloadedBytes, licence, state, failure }`, `failure` being `{ code,
+neededBytes, availableBytes, retryAfterSeconds }` once it failed.
 A start-up problem is `{ problem, path }`, where `problem` is
 `data_folder` or `database` and `path` the folder or file concerned; no
 other command works then. `src/lib/api.ts` wraps the commands with
@@ -260,16 +270,18 @@ the same and says what could not be opened, where, and what to do; the
 log says why. Only a failure of Tauri itself leaves no window, and then
 only the log.
 
-The library of model files lives in the same file, table `models`: the
-files the user imported, where they are, and those LibrIA downloaded,
-into `models/` in the same folder (`models-dev/` for development
-builds). The downloads not ended are kept there too, table `downloads`.
+The library of models lives in the same file, tables `models` and
+`model_files`: the files and folders the user imported, where they are,
+and those LibrIA downloaded, into `models/` in the same folder
+(`models-dev/` for development builds), a safetensors model in a folder
+`models/<owner>/<name>/`. The downloads not ended are kept there too,
+tables `downloads` and `download_files`.
 Before the window opens, `startup.rs` also tidies the library: a model
 whose file is gone (deleted, moved, on a drive not plugged in) is marked
 missing, and kept; a partial download (`.part`) of the models folder not
 written to for three days is deleted, and its download forgotten. A failure there is only
 logged, at the warning level; each deleted download is logged at the
-info level. Removing a model deletes a downloaded model's file, never
+info level. Removing a model deletes a downloaded model's files, never
 an imported one's.
 
 While the app runs, recent changes sit in `libria.db-wal` beside the
@@ -359,22 +371,32 @@ src/
   Models button opens it too, and its download indicator ("↓ 42 %", or
   "↓ !" after a failure) opens My models. "Back to conversations" or
   Escape goes back; downloads go on meanwhile.
-- **Discover** searches once the user stops typing for 300 ms, and
-  keeps only the latest answer; an empty field lists the most downloaded
-  GGUF repositories. A repository lists its files, smallest first, with
-  their quantization, size and a hint against the free memory ("Fits in
-  memory", "Tight", "Too large"), and what each file can do now.
+- **Discover** searches once the user stops typing for 300 ms, in the
+  format chosen (All formats, GGUF, Safetensors), and keeps only the
+  latest answer; an empty field lists the most downloaded repositories.
+  Each shows its formats and architecture, marked "not supported yet"
+  when candle cannot run it. A repository lists its models, smallest
+  first: each GGUF file, and its safetensors model as one choice named
+  after the repository, with their format, quantization (or
+  "Unquantized"), size, number of files, a hint against the free memory
+  ("Fits in memory", "Tight", "Too large"), and what each can do now.
+  An unquantized model too large for the free memory gets a warning
+  with the memory it needs, an unsupported architecture another; a note
+  says a safetensors model runs about four times slower than a
+  quantized GGUF file.
 - **Licence first.** Every download, resumed ones included, opens a
-  dialog with the file, the repository's licence and a link to its page,
+  dialog with the model (and the warnings above, again), the
+  repository's licence and a link to its page,
   the reminder that LibrIA's licence does not cover models, and a box to
   tick before Download can be clicked. A repository with restricted
   access is warned about: without a Hugging Face account, its download
   is likely refused.
 - **My models** lists the downloads (progress, speed, time left, pause,
   resume, retry, cancel without confirmation) and the models on the
-  computer: size, origin, licence, "In use", "File not found". Use loads
-  a model and goes back to the chat; Remove asks first, saying whether
-  the file will be deleted; Import adds a file without loading it.
+  computer: format, size, origin, licence, "In use", "Not found". Use
+  loads a model and goes back to the chat; Remove asks first, saying
+  whether its files will be deleted; Import adds a GGUF file, or a
+  safetensors model's folder, without loading it.
 - **Remembered between runs**, in the webview's local storage (not in
   `libria.db`): the conversation open last (`libria.lastConversation`),
   reopened at start if it still exists, and whether the sidebar is folded

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use libria_application::ports::{DownloadError, DownloadOutcome, DownloadedFile, ModelDownloader};
-use libria_domain::{ModelFile, RemoteFile, RepositoryId, Sha256, Timestamp};
+use libria_domain::{GitBlobSha1, ModelFile, RemoteFile, RepositoryId, Sha256, Timestamp};
 use libria_hub::{HubClient, HubDownloader, HubOptions};
 use support::FakeHub;
 use tempfile::TempDir;
@@ -197,7 +197,7 @@ fn a_hub_sending_the_whole_file_despite_the_range_starts_it_again() {
 
     let downloaded = complete(setup.download(&served().file));
 
-    assert_eq!(&downloaded.sha256, served().file.file.sha256());
+    assert_eq!(&downloaded.checksum, served().file.file.checksum());
     assert_eq!(fs::read(setup.final_path()).unwrap(), content());
 }
 
@@ -210,7 +210,7 @@ fn a_partial_file_longer_than_the_file_is_started_again() {
 
     let downloaded = complete(setup.download(&served().file));
 
-    assert_eq!(&downloaded.sha256, served().file.file.sha256());
+    assert_eq!(&downloaded.checksum, served().file.file.checksum());
     assert_eq!(fs::read(setup.final_path()).unwrap(), content());
 }
 
@@ -223,7 +223,7 @@ fn a_partial_file_with_every_byte_is_finished_without_downloading() {
 
     let downloaded = complete(setup.download(&served().file));
 
-    assert_eq!(&downloaded.sha256, served().file.file.sha256());
+    assert_eq!(&downloaded.checksum, served().file.file.checksum());
     assert!(hub.requests().iter().all(|request| request.method != "GET"));
 }
 
@@ -236,7 +236,7 @@ fn a_file_left_complete_is_checked_without_asking_the_hub() {
 
     let downloaded = complete(setup.download(&served().file));
 
-    assert_eq!(&downloaded.sha256, served().file.file.sha256());
+    assert_eq!(&downloaded.checksum, served().file.file.checksum());
     assert_eq!(hub.requests().len(), asked);
 }
 
@@ -249,7 +249,7 @@ fn a_file_of_another_size_under_the_file_s_name_is_downloaded_again() {
 
     let downloaded = complete(setup.download(&served().file));
 
-    assert_eq!(&downloaded.sha256, served().file.file.sha256());
+    assert_eq!(&downloaded.checksum, served().file.file.checksum());
     assert_eq!(fs::read(setup.final_path()).unwrap(), content());
 }
 
@@ -276,7 +276,7 @@ fn a_file_of_a_gated_repository_is_access_denied_and_nothing_is_written() {
         setup.download(&served.file),
         Err(DownloadError::AccessDenied)
     );
-    assert_eq!(setup.downloader.partial_size(&served.file), Ok(0));
+    assert_eq!(setup.downloader.bytes_on_disk(&served.file), Ok(0));
 }
 
 #[test]
@@ -355,7 +355,10 @@ fn a_download_stalled_by_the_hub_still_stops_when_asked() {
         ended_in < Duration::from_secs(1),
         "ended {ended_in:?} after"
     );
-    assert_eq!(setup.downloader.partial_size(&served().file), Ok(32 * 1024));
+    assert_eq!(
+        setup.downloader.bytes_on_disk(&served().file),
+        Ok(32 * 1024)
+    );
 }
 
 #[test]
@@ -442,7 +445,7 @@ fn a_stopped_download_resumes_without_reading_back_what_it_kept() {
 
     let downloaded = resume(&mut setup);
 
-    assert_eq!(downloaded.sha256.as_hex(), CONTENT_SHA256);
+    assert_eq!(downloaded.checksum.as_hex(), CONTENT_SHA256);
 }
 
 #[test]
@@ -460,7 +463,7 @@ fn bytes_kept_beyond_the_saved_checksum_are_read_back() {
 
     let downloaded = resume(&mut setup);
 
-    assert_eq!(downloaded.sha256.as_hex(), CONTENT_SHA256);
+    assert_eq!(downloaded.checksum.as_hex(), CONTENT_SHA256);
 }
 
 #[test]
@@ -476,7 +479,7 @@ fn a_saved_checksum_of_more_bytes_than_kept_is_ignored() {
 
     let downloaded = resume(&mut setup);
 
-    assert_eq!(downloaded.sha256.as_hex(), CONTENT_SHA256);
+    assert_eq!(downloaded.checksum.as_hex(), CONTENT_SHA256);
 }
 
 #[test]
@@ -487,7 +490,7 @@ fn a_damaged_saved_checksum_is_ignored() {
 
     let downloaded = resume(&mut setup);
 
-    assert_eq!(downloaded.sha256.as_hex(), CONTENT_SHA256);
+    assert_eq!(downloaded.checksum.as_hex(), CONTENT_SHA256);
 }
 
 #[test]
@@ -509,7 +512,7 @@ fn a_saved_checksum_that_does_not_match_the_kept_bytes_does_not_cost_the_downloa
 
     let downloaded = resume(&mut setup);
 
-    assert_eq!(downloaded.sha256.as_hex(), CONTENT_SHA256);
+    assert_eq!(downloaded.checksum.as_hex(), CONTENT_SHA256);
 }
 
 #[test]
@@ -774,4 +777,54 @@ fn links_are_not_followed_out_of_the_models_folder() {
 
     assert_eq!(discarded, Ok(vec![]));
     assert!(target.exists());
+}
+
+/// A file of the content above kept in Git, with its blob id as `git
+/// hash-object` gives it.
+fn served_from_git() -> ServedFile {
+    let content = content();
+    let blob = {
+        use sha1::Digest;
+        let mut hasher = sha1::Sha1::new();
+        hasher.update(format!("blob {}\0", content.len()).as_bytes());
+        hasher.update(&content);
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    ServedFile {
+        file: RemoteFile {
+            repository: RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct").unwrap(),
+            file: ModelFile::new(
+                "tokenizer.json",
+                content.len() as u64,
+                GitBlobSha1::from_hex(&blob).unwrap(),
+            )
+            .unwrap(),
+        },
+        content,
+        connection_drops_at: None,
+    }
+}
+
+#[test]
+fn a_file_kept_in_git_stopped_midway_resumes_by_reading_back_its_bytes() {
+    let served = served_from_git();
+    let mut setup = Setup::new(&HubOptions::default());
+    stop_at_the_stall(&mut setup, &served);
+    let partial = setup
+        .models()
+        .join("Qwen/Qwen2.5-0.5B-Instruct/tokenizer.json.part");
+    assert_eq!(fs::metadata(&partial).unwrap().len(), STALL_AT);
+    // No checksum is saved for a file kept in Git: it is small.
+    assert!(!partial.with_extension("part.state").exists());
+
+    let hub = FakeHub::start().serving(std::slice::from_ref(&served));
+    setup.reach(&hub);
+    let downloaded = complete(setup.download(&served.file));
+
+    assert_eq!(&downloaded.checksum, served.file.file.checksum());
+    assert_eq!(fs::read(&downloaded.path).unwrap(), content());
 }

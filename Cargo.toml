@@ -62,3 +62,42 @@ undocumented_unsafe_blocks = "warn"
 # of several gigabytes took minutes.
 [profile.dev.package.sha2]
 opt-level = 3
+
+# The same for SHA-1, which checks a safetensors model's small files: they
+# weigh a few megabytes, but a tokenizer may weigh dozens.
+[profile.dev.package.sha1]
+opt-level = 3
+
+# candle writes a safetensors model's reply some 65 times slower
+# unoptimised: a development build (`just dev`) could not chat. Its
+# matrix products (gemm), its 16-bit numbers (half), their SIMD (pulp) and
+# the tokenizer are where the time goes.
+[profile.dev.package.candle-core]
+opt-level = 3
+
+[profile.dev.package.candle-nn]
+opt-level = 3
+
+[profile.dev.package.candle-transformers]
+opt-level = 3
+
+[profile.dev.package.gemm]
+opt-level = 3
+
+[profile.dev.package.gemm-common]
+opt-level = 3
+
+[profile.dev.package.gemm-f16]
+opt-level = 3
+
+[profile.dev.package.gemm-f32]
+opt-level = 3
+
+[profile.dev.package.half]
+opt-level = 3
+
+[profile.dev.package.pulp]
+opt-level = 3
+
+[profile.dev.package.tokenizers]
+opt-level = 3

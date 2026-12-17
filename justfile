@@ -51,6 +51,15 @@ test-both-formats:
 test-hub:
     cargo test -p libria-hub --test real_hub -- --ignored
 
+# The hub's answers are kept in compat/cache: `just census --offline` judges
+# the same facts again after a change of the code, `--refresh` asks for them
+# again; `--top N` and `--memory-gib N` change the lists' length and the
+# memory (tools/census/README.md). Not part of `ci`: the first run needs the
+# network, for a few minutes. Writes docs/compat/census-<date>.md and .csv.
+# Count how many of the hub's most downloaded models LibrIA can run.
+census *args:
+    cargo run -p libria-census -- {{args}}
+
 # Check advisories, licences, bans and sources of the dependency graph.
 deny:
     cargo deny check

@@ -3,9 +3,11 @@
 The LibrIA inference adapter for GGUF models. It implements the
 `InferenceEngine` port of `libria-application` with
 [llama.cpp](https://github.com/ggml-org/llama.cpp), through the
-[`llama-cpp-2`](https://crates.io/crates/llama-cpp-2) crate. No llama type
-appears in its public API: callers only see `LlamaEngine`, `LlamaSettings`
-and the port's own types.
+[`llama-cpp-2`](https://crates.io/crates/llama-cpp-2) crate. It also implements
+the `EngineDescription` port with `LlamaDescription`: what this build of
+llama.cpp can run, for the compatibility verdict. No llama type
+appears in its public API: callers only see `LlamaEngine`, `LlamaSettings`,
+`LlamaDescription` and the ports' own types.
 
 ## What it does
 
@@ -68,6 +70,16 @@ crate it is built with (found through `cargo metadata`), and fails while
 an architecture is in neither list or in a list but no longer in
 llama.cpp. **After updating `llama-cpp-2`**, sort the new ones into a
 list: a chat model's unless it is one of the kinds above.
+
+`LlamaDescription` gives the compatibility verdict the same facts, before
+anything is downloaded: the two lists of architectures, the 35 tensor
+types of the bundled `ggml.h` (a test reads its `ggml_type` enum in the
+same sources), and the engine's name with the crate's version (a test
+compares it with `cargo metadata`). It judges a chat template with
+llama.cpp's built-in engine itself, which needs no model: that function
+is not in `llama-cpp-2`'s safe API, so the crate depends on
+`llama-cpp-sys-2`, the same version `llama-cpp-2` builds, and calls it in
+its one `unsafe` block outside `llama-cpp-2` (`description.rs`).
 
 llama.cpp's own Jinja engine lives in its `common` helper library, which
 this crate leaves out to keep the build short, and `llama-cpp-2` does not

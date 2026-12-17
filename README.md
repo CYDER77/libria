@@ -211,8 +211,10 @@ The code follows a hexagonal (ports and adapters) architecture:
   conversations (turn-taking rules, title, creation and update times,
   last model used), messages, generation settings, model descriptors,
   the model catalogue's repositories and files (quantization read from
-  the file name, SHA-256), the models on disk, and an estimate of
-  whether a model fits in memory.
+  the file name, SHA-256), the models on disk, an estimate of
+  whether a model fits in memory, and the compatibility verdict: whether
+  a model can be run, with which warnings, or why not, from its facts
+  and what the engines can run.
 - `crates/libria-application`: use cases (load a model; create, list,
   open, rename and delete a conversation; send a message and stream the
   reply; search the model catalogue, list a repository's files, download
@@ -222,7 +224,8 @@ The code follows a hexagonal (ports and adapters) architecture:
   share one model (one reply at a time, first asked first written), the
   download queue (one file at a time, first asked first fetched), the
   engine registry (one inference engine per model format, one model in
-  memory at a time), and ports (traits: inference engine, conversation repository, clock, id
+  memory at a time), the judgement of a repository's models, and ports
+  (traits: inference engine, engine description, conversation repository, clock, id
   generator, reply listener, model catalogue, model downloader, model
   library, list of downloads, system memory), depends on the domain
   only. In-memory
@@ -249,6 +252,9 @@ The code follows a hexagonal (ports and adapters) architecture:
   answers; another owns the engine, and a third fetches files. Thin
   Tauri commands pass them requests, and a Svelte chat screen, with its
   list of conversations, and a models screen drive them. See its [README](apps/desktop/README.md).
+- `tools/census`: a developers' tool, never shipped, that counts how many
+  of the hub's most downloaded models LibrIA can run, with the app's
+  verdict; its reports are in `docs/compat`. See its [README](tools/census/README.md).
 
 ## Development
 
@@ -269,6 +275,8 @@ just test-safetensors  # tests with a real safetensors model folder,
 just test-both-formats  # chats with a GGUF model, then a safetensors
                         # one, in the desktop worker (both variables)
 just test-hub     # tests against the real Hugging Face hub (network)
+just census       # how many of the hub's most downloaded models LibrIA
+                  # can run (network the first time, then compat/cache)
 ```
 
 `just dev` loads the frontend from Vite's development server, so the

@@ -212,7 +212,7 @@ fn part_numbers(name: &str) -> Option<(u32, u32)> {
 }
 
 /// Whether `path` names a GGUF file, by its extension, in any case.
-fn is_gguf(path: &str) -> bool {
+pub(crate) fn is_gguf(path: &str) -> bool {
     path.rsplit_once('.')
         .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("gguf"))
 }

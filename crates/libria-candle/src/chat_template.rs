@@ -42,10 +42,26 @@ impl ChatTemplate {
         let source = template_file
             .or_else(|| config.chat_template.and_then(TemplateField::into_default))
             .ok_or(InferenceError::MissingChatTemplate)?;
+        Self::from_source(
+            source,
+            config.bos_token.map(SpecialToken::into_text),
+            config.eos_token.map(SpecialToken::into_text),
+        )
+    }
+
+    /// The template whose Jinja code is `source`, writing `bos_token` and
+    /// `eos_token` where it asks for them. Returns
+    /// [`InferenceError::UnsupportedChatTemplate`] when it does not compile
+    /// or fails on a one-message conversation.
+    pub(crate) fn from_source(
+        source: String,
+        bos_token: Option<String>,
+        eos_token: Option<String>,
+    ) -> Result<Self, InferenceError> {
         let template = Self {
             environment: environment(source)?,
-            bos_token: config.bos_token.map(SpecialToken::into_text),
-            eos_token: config.eos_token.map(SpecialToken::into_text),
+            bos_token,
+            eos_token,
         };
         let sample = Message::new(Role::User, "Hello")
             .map_err(|error| failure("the sample conversation cannot be written", error))?;

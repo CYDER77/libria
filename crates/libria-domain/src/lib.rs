@@ -7,7 +7,10 @@
 // The domain must never need unsafe code; `forbid` cannot be overridden.
 #![forbid(unsafe_code)]
 
+mod candidate;
+mod chat_template;
 mod checksum;
+mod compatibility;
 mod conversation;
 mod download;
 mod error;
@@ -22,8 +25,12 @@ mod quantization;
 mod remote_model;
 mod time;
 mod title;
+mod verdict;
 
+pub use candidate::{Candidate, CandidateForm};
+pub use chat_template::ChatTemplate;
 pub use checksum::{Checksum, GitBlobSha1, Sha256};
+pub use compatibility::{EngineAbilities, ModelFacts, TemplateFact, judge};
 pub use conversation::{Conversation, ConversationId, ConversationParts};
 pub use download::DownloadProgress;
 pub use error::DomainError;
@@ -38,3 +45,4 @@ pub use quantization::Quantization;
 pub use remote_model::{RemoteModel, RepositoryId};
 pub use time::Timestamp;
 pub use title::Title;
+pub use verdict::{Judgement, MissingFact, Reason, Verdict, Warning};

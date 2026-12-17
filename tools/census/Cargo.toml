@@ -1,0 +1,40 @@
+[package]
+name = "libria-census"
+description = "Counts how many of the hub's most downloaded models LibrIA can run. A developers' tool, never shipped."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libria-application.workspace = true
+libria-domain.workspace = true
+# The catalogue as Discover searches it, so that the census counts the
+# repositories the app lists, with the app's own filters.
+libria-hub.workspace = true
+# What each engine runs, and its check of a chat template.
+libria-llama.workspace = true
+libria-candle.workspace = true
+# The hub's answers that the catalogue port does not give (chat template,
+# configuration, tensor types), asked once and kept on disk. Blocking: the
+# census asks one thing at a time.
+reqwest = { version = "0.13.5", features = ["blocking"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+# The machine's memory, which the census judges models against.
+sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
+thiserror.workspace = true
+# Reads the watch list, compat/watchlist.toml.
+toml = "1.2.3"
+# Progress and failures, on the standard error output.
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[dev-dependencies]
+# The fake engines and memory the tests judge with.
+libria-application = { workspace = true, features = ["test-support"] }
+# A fresh cache folder per test.
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

@@ -4,3 +4,6 @@ CLAUDE.md
 /target/
 .mcp.json
 .agentsroom/
+
+# The hub answers the census keeps (`just census`), asked again at will.
+/compat/cache/

@@ -183,35 +183,15 @@ pub const NOT_CHAT_ARCHITECTURES: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::path::PathBuf;
-    use std::process::Command;
 
     use super::*;
-
-    /// The folder of the llama-cpp-sys-2 crate this one is built with, as
-    /// `cargo metadata` gives it.
-    fn llama_cpp_sys_folder() -> PathBuf {
-        let output = Command::new(env!("CARGO"))
-            .args(["metadata", "--format-version", "1", "--offline"])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        let package = metadata["packages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|package| package["name"] == "llama-cpp-sys-2")
-            .expect("llama-cpp-sys-2 is not among the dependencies");
-        let manifest = PathBuf::from(package["manifest_path"].as_str().unwrap());
-        manifest.parent().unwrap().to_owned()
-    }
+    use crate::test_dependencies;
 
     /// The architecture names of the built-in llama.cpp: those of its
     /// `LLM_ARCH_NAMES` table, but the one it gives an unknown architecture.
     fn llama_cpp_architectures() -> BTreeSet<String> {
-        let source = llama_cpp_sys_folder().join("llama.cpp/src/llama-arch.cpp");
+        let source =
+            test_dependencies::folder("llama-cpp-sys-2").join("llama.cpp/src/llama-arch.cpp");
         let text = std::fs::read_to_string(&source).unwrap();
         let start = text
             .find("LLM_ARCH_NAMES = {")

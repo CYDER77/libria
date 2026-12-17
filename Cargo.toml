@@ -6,9 +6,10 @@
 # with our Rust version and is the default for edition 2024 packages.
 # A virtual workspace does not infer it from the edition, so we set it.
 resolver = "3"
-# The library crates, then the desktop app (its Rust side sits next to
-# the frontend, where the Tauri CLI expects it).
-members = ["crates/*", "apps/desktop/src-tauri"]
+# The library crates, the desktop app (its Rust side sits next to the
+# frontend, where the Tauri CLI expects it), then the developers' tools,
+# which never ship.
+members = ["crates/*", "apps/desktop/src-tauri", "tools/*"]
 
 [workspace.package]
 version = "0.4.0"

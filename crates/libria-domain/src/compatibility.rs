@@ -1,0 +1,537 @@
+use crate::{
+    Candidate, CandidateForm, MemoryFit, MissingFact, ModelFormat, Quantization, Reason, Verdict,
+    Warning, estimate_memory_fit,
+};
+
+/// What the engine of one format can run, as plain data its adapter
+/// gives: what [`judge`] compares a model's facts with. Another build of
+/// an engine, or another engine for the same format, gives its own.
+///
+/// The fields are public because it is plain data: no rule links them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineAbilities {
+    /// The format of the models it runs.
+    pub format: ModelFormat,
+    /// Its name and version, for reports: "llama.cpp (llama-cpp-2
+    /// 0.1.161)".
+    pub engine: String,
+    /// The architectures of the chat models it runs, as the models name
+    /// them (`general.architecture` in GGUF, `model_type` in safetensors).
+    pub chat_architectures: Vec<String>,
+    /// The architectures it knows that are no chat models.
+    pub not_chat_architectures: Vec<String>,
+    /// The types of numbers it reads in weights, as the format names them
+    /// ("Q4_K", "BF16", "F8_E4M3"...).
+    pub tensor_types: Vec<String>,
+    /// The methods of compressed safetensors weights it reads, as a
+    /// model's `quantization_config` names them (`quant_method`).
+    pub quantization_methods: Vec<String>,
+}
+
+/// What is known of a model's chat template, once the engine that would
+/// run it has tried it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplateFact {
+    /// Nothing is known of it.
+    Unknown,
+    /// The model has none.
+    Absent,
+    /// The engine cannot apply it.
+    Refused,
+    /// The engine can apply it; `reasoning` says whether it lays out a
+    /// reasoning before the answer (see
+    /// [`ChatTemplate::writes_reasoning`](crate::ChatTemplate::writes_reasoning)).
+    Accepted {
+        /// Whether the model reasons before it answers.
+        reasoning: bool,
+    },
+}
+
+/// What is known of one candidate before it is run: its files, what the
+/// catalogue or its own header says of it, and the machine's memory. A
+/// fact set to `None` (or [`TemplateFact::Unknown`]) is not known.
+///
+/// The fields are public because it is plain data: no rule links them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelFacts {
+    /// The model, as its files tell it.
+    pub candidate: Candidate,
+    /// Its architecture, as the model names it.
+    pub architecture: Option<String>,
+    /// Its chat template, as the engine judged it.
+    pub chat_template: TemplateFact,
+    /// The types of numbers its weights hold. Not known for a GGUF model
+    /// until its header is read; when not known, nothing is checked.
+    pub tensor_types: Option<Vec<String>>,
+    /// The method its safetensors weights are compressed by, if they are.
+    pub quantization_method: Option<String>,
+    /// Whether its repository asks users to accept terms or to be
+    /// approved before downloading.
+    pub gated: bool,
+    /// The memory of the machine that would run it, in bytes. When not
+    /// known, its size is not checked.
+    pub available_memory: Option<u64>,
+}
+
+/// Whether LibrIA can run the model `facts` describe with `engine`, the
+/// engine of its format.
+///
+/// The checks run in the order of [`Reason`](crate::Reason)'s variants,
+/// and the first a known fact fails gives the verdict. A check whose fact
+/// is not known is passed over: when no other fails, the model is not
+/// judged. A model of another format than the engine's is one whose
+/// architecture the engine does not know.
+pub fn judge(facts: &ModelFacts, engine: &EngineAbilities) -> Verdict {
+    const CHECKS: [Check; 7] = [
+        files,
+        architecture,
+        quantization_method,
+        tensor_types,
+        chat_template,
+        access,
+        memory,
+    ];
+    let mut missing = Vec::new();
+    for check in CHECKS {
+        match check(facts, engine) {
+            Outcome::Passes => {}
+            Outcome::Fails(reason) => return Verdict::Unusable(reason),
+            Outcome::NotKnown(fact) => missing.push(fact),
+        }
+    }
+    if !missing.is_empty() {
+        return Verdict::NotJudged(missing);
+    }
+    let warnings = warnings(facts);
+    if warnings.is_empty() {
+        Verdict::Usable
+    } else {
+        Verdict::UsableWithWarnings(warnings)
+    }
+}
+
+/// One check of [`judge`], on one or two facts.
+type Check = fn(&ModelFacts, &EngineAbilities) -> Outcome;
+
+/// What a check found.
+enum Outcome {
+    Passes,
+    Fails(Reason),
+    NotKnown(MissingFact),
+}
+
+/// Whether the candidate's files make a whole model.
+fn files(facts: &ModelFacts, _: &EngineAbilities) -> Outcome {
+    match facts.candidate.form() {
+        CandidateForm::Model => Outcome::Passes,
+        CandidateForm::Companion => Outcome::Fails(Reason::CompanionFile),
+        CandidateForm::Split => Outcome::Fails(Reason::SplitModel),
+        CandidateForm::Incomplete => Outcome::Fails(Reason::MissingFiles),
+    }
+}
+
+/// Whether the engine runs the model's architecture as a chat model.
+fn architecture(facts: &ModelFacts, engine: &EngineAbilities) -> Outcome {
+    let Some(architecture) = &facts.architecture else {
+        return Outcome::NotKnown(MissingFact::Architecture);
+    };
+    // An engine of another format knows none of the model's architectures.
+    let same_format = facts.candidate.format() == engine.format;
+    let named = |list: &[String]| same_format && list.contains(architecture);
+    if named(&engine.chat_architectures) {
+        Outcome::Passes
+    } else if named(&engine.not_chat_architectures) {
+        Outcome::Fails(Reason::NotChatModel(architecture.clone()))
+    } else {
+        Outcome::Fails(Reason::UnknownArchitecture(architecture.clone()))
+    }
+}
+
+/// Whether the engine reads the safetensors weights' compression.
+fn quantization_method(facts: &ModelFacts, engine: &EngineAbilities) -> Outcome {
+    match &facts.quantization_method {
+        Some(method) if !engine.quantization_methods.contains(method) => {
+            Outcome::Fails(Reason::UnsupportedQuantization(method.clone()))
+        }
+        _ => Outcome::Passes,
+    }
+}
+
+/// Whether the engine knows every type of number of the weights, when
+/// they are known.
+fn tensor_types(facts: &ModelFacts, engine: &EngineAbilities) -> Outcome {
+    let unknown = facts
+        .tensor_types
+        .iter()
+        .flatten()
+        .find(|tensor_type| !engine.tensor_types.contains(tensor_type));
+    match unknown {
+        Some(tensor_type) => Outcome::Fails(Reason::UnknownTensorType(tensor_type.clone())),
+        None => Outcome::Passes,
+    }
+}
+
+/// Whether the engine can lay out a conversation for the model.
+fn chat_template(facts: &ModelFacts, _: &EngineAbilities) -> Outcome {
+    match facts.chat_template {
+        TemplateFact::Unknown => Outcome::NotKnown(MissingFact::ChatTemplate),
+        TemplateFact::Absent => Outcome::Fails(Reason::NoChatTemplate),
+        TemplateFact::Refused => Outcome::Fails(Reason::UnsupportedChatTemplate),
+        TemplateFact::Accepted { .. } => Outcome::Passes,
+    }
+}
+
+/// Whether LibrIA may download the model.
+fn access(facts: &ModelFacts, _: &EngineAbilities) -> Outcome {
+    if facts.gated {
+        Outcome::Fails(Reason::Gated)
+    } else {
+        Outcome::Passes
+    }
+}
+
+/// Whether the model's weights fit in the machine's memory, when known.
+fn memory(facts: &ModelFacts, _: &EngineAbilities) -> Outcome {
+    match memory_fit(facts) {
+        Some(MemoryFit::TooLarge) => Outcome::Fails(Reason::TooLarge),
+        _ => Outcome::Passes,
+    }
+}
+
+/// How the model's weights fit in the machine's memory, when known.
+fn memory_fit(facts: &ModelFacts) -> Option<MemoryFit> {
+    facts
+        .available_memory
+        .map(|memory| estimate_memory_fit(facts.candidate.weights_bytes(), memory))
+}
+
+/// What the user should know before running the model, which passed
+/// every check.
+fn warnings(facts: &ModelFacts) -> Vec<Warning> {
+    let coarse = facts
+        .candidate
+        .quantization()
+        .is_some_and(Quantization::is_coarse);
+    let reasoning = matches!(
+        facts.chat_template,
+        TemplateFact::Accepted { reasoning: true }
+    );
+    let tight = memory_fit(facts) == Some(MemoryFit::Tight);
+    [
+        (coarse, Warning::CoarseQuantization),
+        (reasoning, Warning::ReasoningModel),
+        (tight, Warning::TightMemory),
+    ]
+    .into_iter()
+    .filter_map(|(applies, warning)| applies.then_some(warning))
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ModelFile, Sha256};
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    fn file(name: &str, size_bytes: u64) -> ModelFile {
+        ModelFile::new(
+            name,
+            size_bytes,
+            Sha256::from_hex(&"ab".repeat(32)).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// The candidate of a repository holding only `name`.
+    fn candidate(name: &str, size_bytes: u64) -> Candidate {
+        Candidate::in_repository(&[file(name, size_bytes)]).remove(0)
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    fn llama() -> EngineAbilities {
+        EngineAbilities {
+            format: ModelFormat::Gguf,
+            engine: "llama.cpp".to_owned(),
+            chat_architectures: strings(&["qwen2", "llama", "qwen35"]),
+            not_chat_architectures: strings(&["bert", "clip"]),
+            tensor_types: strings(&["F16", "Q4_K", "Q6_K"]),
+            quantization_methods: Vec::new(),
+        }
+    }
+
+    fn candle() -> EngineAbilities {
+        EngineAbilities {
+            format: ModelFormat::Safetensors,
+            engine: "candle".to_owned(),
+            chat_architectures: strings(&["qwen2"]),
+            not_chat_architectures: Vec::new(),
+            tensor_types: strings(&["BF16", "F16", "F32"]),
+            quantization_methods: Vec::new(),
+        }
+    }
+
+    /// A usable 4 GiB Qwen2.5 GGUF file, on a machine with 16 GiB.
+    fn qwen() -> ModelFacts {
+        ModelFacts {
+            candidate: candidate("qwen2.5-7b-instruct-q4_k_m.gguf", 4 * GIB),
+            architecture: Some("qwen2".to_owned()),
+            chat_template: TemplateFact::Accepted { reasoning: false },
+            tensor_types: None,
+            quantization_method: None,
+            gated: false,
+            available_memory: Some(16 * GIB),
+        }
+    }
+
+    /// A usable Qwen2.5 safetensors model.
+    fn qwen_safetensors() -> ModelFacts {
+        let files = [
+            file("config.json", 600),
+            file("model.safetensors", GIB),
+            file("tokenizer.json", 7_000_000),
+            file("tokenizer_config.json", 7_000),
+        ];
+        ModelFacts {
+            candidate: Candidate::in_repository(&files).remove(0),
+            tensor_types: Some(strings(&["BF16"])),
+            ..qwen()
+        }
+    }
+
+    #[test]
+    fn a_model_whose_every_fact_passes_is_usable() {
+        assert_eq!(judge(&qwen(), &llama()), Verdict::Usable);
+        assert_eq!(judge(&qwen_safetensors(), &candle()), Verdict::Usable);
+    }
+
+    #[test]
+    fn a_companion_file_or_a_part_of_a_split_model_is_unusable() {
+        let projector = ModelFacts {
+            candidate: candidate("mmproj-F16.gguf", GIB),
+            ..qwen()
+        };
+        let part = ModelFacts {
+            candidate: candidate("qwen-Q4_K_M-00001-of-00002.gguf", GIB),
+            ..qwen()
+        };
+
+        assert_eq!(
+            judge(&projector, &llama()),
+            Verdict::Unusable(Reason::CompanionFile)
+        );
+        assert_eq!(
+            judge(&part, &llama()),
+            Verdict::Unusable(Reason::SplitModel)
+        );
+    }
+
+    #[test]
+    fn safetensors_weights_lacking_a_file_the_engine_reads_are_unusable() {
+        let files = [file("config.json", 600), file("model.safetensors", GIB)];
+        let incomplete = ModelFacts {
+            candidate: Candidate::in_repository(&files).remove(0),
+            ..qwen_safetensors()
+        };
+        assert_eq!(incomplete.candidate.form(), CandidateForm::Incomplete);
+
+        assert_eq!(
+            judge(&incomplete, &candle()),
+            Verdict::Unusable(Reason::MissingFiles)
+        );
+    }
+
+    #[test]
+    fn an_architecture_the_engine_knows_as_no_chat_model_s_is_unusable() {
+        let embedding = ModelFacts {
+            architecture: Some("bert".to_owned()),
+            ..qwen()
+        };
+
+        assert_eq!(
+            judge(&embedding, &llama()),
+            Verdict::Unusable(Reason::NotChatModel("bert".to_owned()))
+        );
+    }
+
+    #[test]
+    fn an_architecture_the_engine_does_not_know_is_unusable() {
+        let lfm3 = ModelFacts {
+            architecture: Some("lfm3".to_owned()),
+            ..qwen()
+        };
+
+        assert_eq!(
+            judge(&lfm3, &llama()),
+            Verdict::Unusable(Reason::UnknownArchitecture("lfm3".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_model_of_another_format_than_the_engine_s_is_of_an_architecture_it_does_not_know() {
+        assert_eq!(
+            judge(&qwen(), &candle()),
+            Verdict::Unusable(Reason::UnknownArchitecture("qwen2".to_owned()))
+        );
+    }
+
+    #[test]
+    fn safetensors_weights_compressed_by_a_method_the_engine_does_not_read_are_unusable() {
+        let fp8 = ModelFacts {
+            quantization_method: Some("fp8".to_owned()),
+            ..qwen_safetensors()
+        };
+        let reads_fp8 = EngineAbilities {
+            quantization_methods: strings(&["fp8"]),
+            ..candle()
+        };
+
+        assert_eq!(
+            judge(&fp8, &candle()),
+            Verdict::Unusable(Reason::UnsupportedQuantization("fp8".to_owned()))
+        );
+        assert_eq!(judge(&fp8, &reads_fp8), Verdict::Usable);
+    }
+
+    #[test]
+    fn weights_holding_a_type_the_engine_does_not_know_are_unusable() {
+        let f8 = ModelFacts {
+            tensor_types: Some(strings(&["BF16", "F8_E5M2", "I64"])),
+            ..qwen_safetensors()
+        };
+
+        assert_eq!(
+            judge(&f8, &candle()),
+            Verdict::Unusable(Reason::UnknownTensorType("F8_E5M2".to_owned()))
+        );
+    }
+
+    #[test]
+    fn tensor_types_not_known_are_not_checked() {
+        let unread = ModelFacts {
+            tensor_types: None,
+            ..qwen()
+        };
+
+        assert_eq!(judge(&unread, &llama()), Verdict::Usable);
+    }
+
+    #[test]
+    fn a_model_without_a_chat_template_or_with_one_the_engine_refuses_is_unusable() {
+        let base = ModelFacts {
+            chat_template: TemplateFact::Absent,
+            ..qwen()
+        };
+        let refused = ModelFacts {
+            chat_template: TemplateFact::Refused,
+            ..qwen()
+        };
+
+        assert_eq!(
+            judge(&base, &llama()),
+            Verdict::Unusable(Reason::NoChatTemplate)
+        );
+        assert_eq!(
+            judge(&refused, &llama()),
+            Verdict::Unusable(Reason::UnsupportedChatTemplate)
+        );
+    }
+
+    #[test]
+    fn a_gated_repository_s_model_is_unusable() {
+        let gated = ModelFacts {
+            gated: true,
+            ..qwen()
+        };
+
+        assert_eq!(judge(&gated, &llama()), Verdict::Unusable(Reason::Gated));
+    }
+
+    #[test]
+    fn a_model_larger_than_the_memory_is_unusable() {
+        let large = ModelFacts {
+            available_memory: Some(3 * GIB),
+            ..qwen()
+        };
+        let unknown_memory = ModelFacts {
+            available_memory: None,
+            ..qwen()
+        };
+
+        assert_eq!(judge(&large, &llama()), Verdict::Unusable(Reason::TooLarge));
+        assert_eq!(judge(&unknown_memory, &llama()), Verdict::Usable);
+    }
+
+    #[test]
+    fn the_first_reason_checked_wins() {
+        let everything_wrong = ModelFacts {
+            candidate: candidate("mmproj-F16.gguf", 100 * GIB),
+            architecture: Some("lfm3".to_owned()),
+            chat_template: TemplateFact::Refused,
+            gated: true,
+            ..qwen()
+        };
+        let gated_and_large = ModelFacts {
+            gated: true,
+            available_memory: Some(GIB),
+            ..qwen()
+        };
+
+        assert_eq!(
+            judge(&everything_wrong, &llama()),
+            Verdict::Unusable(Reason::CompanionFile)
+        );
+        assert_eq!(
+            judge(&gated_and_large, &llama()),
+            Verdict::Unusable(Reason::Gated)
+        );
+    }
+
+    #[test]
+    fn a_model_whose_architecture_or_template_is_not_known_is_not_judged() {
+        let unknown = ModelFacts {
+            architecture: None,
+            chat_template: TemplateFact::Unknown,
+            ..qwen()
+        };
+
+        assert_eq!(
+            judge(&unknown, &llama()),
+            Verdict::NotJudged(vec![MissingFact::Architecture, MissingFact::ChatTemplate])
+        );
+    }
+
+    #[test]
+    fn a_fact_not_known_does_not_hide_a_reason_proven_after_it() {
+        let gated = ModelFacts {
+            architecture: None,
+            gated: true,
+            ..qwen()
+        };
+
+        assert_eq!(judge(&gated, &llama()), Verdict::Unusable(Reason::Gated));
+    }
+
+    #[test]
+    fn a_coarse_reasoning_model_with_little_memory_to_spare_comes_with_three_warnings() {
+        let warned = ModelFacts {
+            candidate: candidate("Qwen3.8-27B-UD-IQ1_S.gguf", 10 * GIB),
+            architecture: Some("qwen35".to_owned()),
+            chat_template: TemplateFact::Accepted { reasoning: true },
+            available_memory: Some(11 * GIB),
+            ..qwen()
+        };
+
+        assert_eq!(
+            judge(&warned, &llama()),
+            Verdict::UsableWithWarnings(vec![
+                Warning::CoarseQuantization,
+                Warning::ReasoningModel,
+                Warning::TightMemory,
+            ])
+        );
+    }
+}

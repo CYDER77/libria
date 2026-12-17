@@ -30,6 +30,7 @@
 mod architecture;
 mod backend;
 mod chat;
+mod description;
 mod engine;
 mod errors;
 mod generation;
@@ -38,9 +39,12 @@ mod limits;
 mod model_file;
 mod settings;
 #[cfg(test)]
+mod test_dependencies;
+#[cfg(test)]
 mod test_files;
 mod utf8;
 
 pub use architecture::{NOT_CHAT_ARCHITECTURES, SUPPORTED_ARCHITECTURES};
+pub use description::LlamaDescription;
 pub use engine::LlamaEngine;
 pub use settings::LlamaSettings;

@@ -46,6 +46,7 @@
 
 mod architecture;
 mod chat_template;
+mod description;
 mod device;
 mod engine;
 mod errors;
@@ -59,5 +60,6 @@ mod stop_tokens;
 mod text_stream;
 
 pub use architecture::SUPPORTED_ARCHITECTURES;
+pub use description::CandleDescription;
 pub use engine::CandleEngine;
 pub use settings::CandleSettings;

@@ -22,6 +22,11 @@ libria-domain.workspace = true
 # is not used here and slows the build, so only `openmp` is kept: it lets
 # llama.cpp spread the work over all CPU cores.
 llama-cpp-2 = { version = "0.1.161", default-features = false, features = ["openmp"] }
+# The raw bindings llama-cpp-2 is built on, the same crate and version: its
+# safe API applies a chat template only through a loaded model, while
+# llama.cpp's own function takes none, so a template is judged before any
+# model is downloaded (description.rs). No feature: llama-cpp-2 chooses them.
+llama-cpp-sys-2 = { version = "0.1.161", default-features = false }
 
 [dev-dependencies]
 # The contract suite of `InferenceEngine`.

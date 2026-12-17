@@ -55,6 +55,18 @@ impl Quantization {
     pub fn is_float(&self) -> bool {
         matches!(self.0.as_str(), "F16" | "BF16" | "F32")
     }
+
+    /// Whether the weights keep two bits or fewer each: so little that the
+    /// model may lose much of its sense. A 1-bit Qwen3.8-27B answered
+    /// nothing where its 2-bit form answered well, so this only warns.
+    pub fn is_coarse(&self) -> bool {
+        // A float type has no prefix, so it has no bits to read here.
+        let bits = QUANT_PREFIXES
+            .iter()
+            .find_map(|prefix| self.0.strip_prefix(prefix))
+            .and_then(|rest| rest.chars().next());
+        matches!(bits, Some('1' | '2'))
+    }
 }
 
 /// The label of `piece`, one piece of a file name between separators,
@@ -158,6 +170,36 @@ mod tests {
         assert!(float("model-F32.gguf"));
         assert!(!float("model-MXFP4.gguf"));
         assert!(!float("model-Q8_0.gguf"));
+    }
+
+    #[test]
+    fn two_bits_per_weight_or_fewer_is_coarse() {
+        let coarse = |name: &str| Quantization::from_file_name(name).unwrap().is_coarse();
+
+        for name in [
+            "model-IQ1_S.gguf",
+            "model-IQ1_M.gguf",
+            "model-TQ1_0.gguf",
+            "model-Q1_0.gguf",
+            "model-IQ2_XXS.gguf",
+            "model-IQ2_M.gguf",
+            "model-Q2_K.gguf",
+            "Qwen3.8-27B-UD-Q2_K_XL.gguf",
+            "model-TQ2_0.gguf",
+        ] {
+            assert!(coarse(name), "{name}");
+        }
+        for name in [
+            "model-IQ3_XXS.gguf",
+            "model-Q3_K_M.gguf",
+            "model-Q4_K_M.gguf",
+            "model-Q8_0.gguf",
+            "model-MXFP4.gguf",
+            "model-F16.gguf",
+            "model-BF16.gguf",
+        ] {
+            assert!(!coarse(name), "{name}");
+        }
     }
 
     #[test]

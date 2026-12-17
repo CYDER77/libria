@@ -6,6 +6,7 @@ mod clock;
 mod download_list;
 mod downloader;
 mod engine;
+mod engine_description;
 mod ids;
 mod library;
 mod listener;
@@ -19,6 +20,7 @@ pub use downloader::{DownloadCall, FakeModelDownloader};
 #[cfg(test)]
 pub(crate) use engine::FakeEngineBench;
 pub use engine::{FakeEngine, GenerateCall};
+pub use engine_description::FakeEngineDescription;
 pub use ids::FakeIdGenerator;
 pub use library::FakeModelLibrary;
 pub use listener::FakeReplyListener;

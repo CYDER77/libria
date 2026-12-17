@@ -3,9 +3,15 @@
 The LibrIA inference adapter for safetensors models. It implements the
 `InferenceEngine` port of `libria-application` with
 [candle](https://github.com/huggingface/candle) 0.11, as decided in
-[ADR 0001](../../docs/adr/0001-safetensors-engine.md). No candle,
+[ADR 0001](../../docs/adr/0001-safetensors-engine.md). It also
+implements the `EngineDescription` port with `CandleDescription`: what the
+engine can run, for the compatibility verdict (the architectures of
+`SUPPORTED_ARCHITECTURES`, the safetensors data types it converts to F16,
+which a test loads one by one, and a chat template judged by compiling it
+and laying out a sample conversation, as a load does). No candle,
 tokenizers or minijinja type appears in its public API: callers only see
-`CandleEngine`, `CandleSettings` and the port's own types.
+`CandleEngine`, `CandleSettings`, `CandleDescription` and the ports' own
+types.
 
 ## What it does
 

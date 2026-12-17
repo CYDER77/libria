@@ -1,0 +1,47 @@
+# The repositories `just census` judges besides the hub's most downloaded
+# ones: models met in practice, followed from one census to the next. One
+# [[repository]] table each: its `id` ("owner/name") and, if wanted, `why`
+# it is watched. Each is judged in every format it holds.
+#
+# Started with the models downloaded into models-dev/ by 2026-12-03, whose
+# failures ROADMAP.md's diagnosis explains point by point.
+
+[[repository]]
+id = "unsloth/Qwen3.8-27B-GGUF"
+why = "Diagnosis points 4 and 5: a reasoning model; its 1-bit file answers nothing, its 2-bit one answers well."
+
+[[repository]]
+id = "ornith-ai/Ornith-1.5-9B-GGUF"
+why = "Diagnosis: not a failure, a reasoning model of the same family that should load."
+
+[[repository]]
+id = "unsloth/Inkling-2-Mini-GGUF"
+why = "Diagnosis point 2: an architecture the bundled llama.cpp does not know, a template its built-in engine does not know."
+
+[[repository]]
+id = "unsloth/MiniMax-H3-GGUF"
+why = "Diagnosis point 3: a video and audio model for stable-diffusion.cpp, in GGUF files without metadata."
+
+[[repository]]
+id = "unsloth/Qwen3.8-Flash-Next-GGUF"
+why = "Diagnosis points 1 and 6: every quantization split, 67 GB at the smallest; its vision projector looked like the model."
+
+[[repository]]
+id = "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"
+why = "Diagnosis point 1: every quantization split, only the vision projector offered."
+
+[[repository]]
+id = "SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF"
+why = "Diagnosis point 1: every quantization split, only the vision projector offered."
+
+[[repository]]
+id = "DavidAU/Qwen3.8-Flash-Next-Turbo-Brilliance-50x-Reasoning-Instruct-GSQ-RCO-GGUF"
+why = "Diagnosis point 1: every quantization split, only the vision projector offered."
+
+[[repository]]
+id = "agentionai/Qwen3.8-Flash-Next-Gyro-GGUF"
+why = "Diagnosis point 6: tensor types no llama.cpp knows, and files without the per-layer embedding table."
+
+[[repository]]
+id = "Qwen/Qwen2.5-0.5B-Instruct"
+why = "The safetensors test model (LIBRIA_TEST_SAFETENSORS_MODEL): should be usable."

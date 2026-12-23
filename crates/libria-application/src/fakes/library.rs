@@ -1,15 +1,19 @@
 use std::path::{Path, PathBuf};
 
-use libria_domain::{LocalModel, ModelFormat, Timestamp};
+use libria_domain::{EngineAbilities, HeaderFacts, LocalModel, ModelFormat, Timestamp};
 
 use crate::contract::model_library::LibraryDisk;
+use crate::fakes::gguf_chat_header;
 use crate::ports::{LibraryError, ModelLibrary};
 
 /// A library that keeps its list in memory, with a disk of its own, also
 /// in memory, so use cases can be tested without a real disk. Like a real
-/// library, it checks a file's first bytes, or a folder's files, before
-/// importing it, and deletes a model's files only when they are the
-/// library's.
+/// library, it checks a file, or a folder's files, before importing it, and
+/// deletes a model's files only when they are the library's.
+///
+/// It reads no GGUF header: what each says is given with the file
+/// ([`Self::with_gguf_model`]), and a file that starts like GGUF without
+/// one has a damaged header.
 ///
 /// Files written through [`LibraryDisk`] go to `/disk/<name>`. Its disk
 /// holds only files: a folder is there while a file is in it.
@@ -17,6 +21,8 @@ use crate::ports::{LibraryError, ModelLibrary};
 pub struct FakeModelLibrary {
     models: Vec<LocalModel>,
     files: Vec<(PathBuf, Vec<u8>)>,
+    /// What the header of each GGUF file says.
+    headers: Vec<(PathBuf, HeaderFacts)>,
     add_failure: Option<LibraryError>,
 }
 
@@ -28,12 +34,22 @@ impl FakeModelLibrary {
         self
     }
 
-    /// The same library, with a GGUF file of `size_bytes` bytes at `path`
-    /// on its disk, ready to import.
+    /// The same library, with the GGUF file of a chat model, of
+    /// `size_bytes` bytes, at `path` on its disk, ready to import (see
+    /// [`gguf_chat_header`]).
     pub fn with_gguf_file(self, path: impl Into<PathBuf>, size_bytes: usize) -> Self {
-        let mut content = b"GGUF".to_vec();
-        content.resize(size_bytes.max(content.len()), 0);
-        self.with_file(path, &content)
+        self.with_gguf_model(path, &gguf_chat_header(), size_bytes)
+    }
+
+    /// The same, with a GGUF file whose header says `header`.
+    pub fn with_gguf_model(
+        mut self,
+        path: impl Into<PathBuf>,
+        header: &HeaderFacts,
+        size_bytes: usize,
+    ) -> Self {
+        self.put_gguf(path.into(), header, size_bytes);
+        self
     }
 
     /// The same library, but every model added is refused with `error`,
@@ -58,7 +74,22 @@ impl FakeModelLibrary {
 
     fn put(&mut self, path: PathBuf, content: &[u8]) {
         self.files.retain(|(file, _)| *file != path);
+        self.headers.retain(|(file, _)| *file != path);
         self.files.push((path, content.to_vec()));
+    }
+
+    fn put_gguf(&mut self, path: PathBuf, header: &HeaderFacts, size_bytes: usize) {
+        let mut content = b"GGUF".to_vec();
+        content.resize(size_bytes.max(content.len()), 0);
+        self.put(path.clone(), &content);
+        self.headers.push((path, header.clone()));
+    }
+
+    fn header(&self, path: &Path) -> Option<&HeaderFacts> {
+        self.headers
+            .iter()
+            .find(|(file, _)| file == path)
+            .map(|(_, header)| header)
     }
 
     /// The files directly in the folder at `path`: their names and sizes.
@@ -75,12 +106,19 @@ impl FakeModelLibrary {
 
     /// The model at `path`, a GGUF file or a safetensors folder, checked
     /// as a real library checks it.
-    fn model_at(&self, path: &Path, added_at: Timestamp) -> Result<LocalModel, LibraryError> {
+    fn model_at(
+        &self,
+        path: &Path,
+        added_at: Timestamp,
+        gguf_engine: &EngineAbilities,
+    ) -> Result<LocalModel, LibraryError> {
         let (format, size_bytes) = match self.content(path) {
             Some(content) => {
-                let format =
-                    ModelFormat::from_signature(content).ok_or(LibraryError::UnsupportedFormat)?;
-                (format, content.len() as u64)
+                let header = self.header(path).ok_or(LibraryError::UnsupportedFormat)?;
+                if let Some(reason) = header.refusal(gguf_engine) {
+                    return Err(LibraryError::Unusable(reason));
+                }
+                (ModelFormat::Gguf, content.len() as u64)
             }
             None if self.folder_exists(path) => {
                 let files = self.folder_files(path);
@@ -126,11 +164,16 @@ impl ModelLibrary for FakeModelLibrary {
         Ok(())
     }
 
-    fn import(&mut self, path: &Path, added_at: Timestamp) -> Result<LocalModel, LibraryError> {
+    fn import(
+        &mut self,
+        path: &Path,
+        added_at: Timestamp,
+        gguf_engine: &EngineAbilities,
+    ) -> Result<LocalModel, LibraryError> {
         if let Some(index) = self.position(path) {
             return Ok(self.models[index].clone());
         }
-        let model = self.model_at(path, added_at)?;
+        let model = self.model_at(path, added_at, gguf_engine)?;
         self.models.push(model.clone());
         Ok(model)
     }
@@ -155,6 +198,12 @@ impl LibraryDisk for FakeModelLibrary {
     fn write_file(&mut self, name: &str, content: &[u8]) -> PathBuf {
         let path = Path::new("/disk").join(name);
         self.put(path.clone(), content);
+        path
+    }
+
+    fn write_gguf_file(&mut self, name: &str, header: &HeaderFacts, size: usize) -> PathBuf {
+        let path = Path::new("/disk").join(name);
+        self.put_gguf(path.clone(), header, size);
         path
     }
 

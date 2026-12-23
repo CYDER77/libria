@@ -20,7 +20,7 @@ pub use downloader::{DownloadCall, FakeModelDownloader};
 #[cfg(test)]
 pub(crate) use engine::FakeEngineBench;
 pub use engine::{FakeEngine, GenerateCall};
-pub use engine_description::FakeEngineDescription;
+pub use engine_description::{FakeEngineDescription, gguf_abilities, gguf_chat_header};
 pub use ids::FakeIdGenerator;
 pub use library::FakeModelLibrary;
 pub use listener::FakeReplyListener;

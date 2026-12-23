@@ -12,29 +12,29 @@ Most models downloaded by 2026-12-03 did not work: the
 gives each reason, and the [prompts](#prompts) section has a task
 prompt for each item, in the suggested order.
 
-- **Leave out companion files, and refuse them by their header.** The
-  file list offers vision projectors (`mmproj-….gguf`) as if they were
-  models, and the library takes them; loading one fails as a generic
-  `engine_failure` (diagnosis, point 1). Approach: as for the
-  multi-token prediction heads, tell them apart by their name in
-  `ModelFile` and leave them out of `list_model_files`; refuse them in
-  libria-llama's pre-check by their header (`general.type` `mmproj`,
-  architecture `clip`) with an error of their own. Also judge a file
-  that holds no layer at all, such as the `per_layer_token_embd`
-  companion of point 6, which the pre-check leaves to llama.cpp today.
-- **Say why a model was refused.** llama.cpp only reports that loading
-  failed (`NullResult`), so every refusal reaches the user as
-  `engine_failure`; the reason is only in the log (diagnosis, points 1
-  to 3 and 6). Approach: tell the cases apart in libria-llama without
-  reading the log. From the header already read (`gguf_header.rs`): no
-  `general.architecture` means not a language model, and a tensor type
-  the bundled ggml does not know means an unsupported quantization.
-  After a failed load, a load of the vocabulary only
-  (`LlamaModelParams::with_vocab_only`) fails the same way on an
-  unknown architecture (90 ms for Inkling 2) and passes on a known one
-  (0.4 s for Qwen3.8-27B): unsupported architecture, named from
-  `general.architecture`; if it passes, a damaged file or a lack of
-  memory. Each case gets an `ErrorCode` of its own.
+- **Leave companion files out of Discover.** The file list offers vision
+  projectors (`mmproj-….gguf`) as if they were models (diagnosis, point
+  1), 5.8 GB of them once. Importing or loading one is refused with its
+  reason since task 4b.4, from its header, but only after the download.
+  Approach: as for the multi-token prediction heads, tell them apart by
+  their name and leave them out of `list_model_files`
+  (`Candidate::in_repository` already knows the names). Also judge a file
+  that holds no layer at all, such as the `per_layer_token_embd` companion
+  of point 6: `libria-gguf` says nothing of a file without any `blk.`
+  tensor, which is then left to the server.
+- **Say why a model was refused: what the header does not tell.** Since
+  task 4b.4 the header, read before the server starts, tells a companion, a
+  part of a model, a model that does not chat, an unknown architecture and
+  a missing chat template, each with an error of its own, at import as at
+  load. What is left reaches the user as `engine_failure`, the server's
+  last log lines being in the log: a quantization ggml does not know, a
+  damaged file, a lack of memory (diagnosis, point 6). The load of the
+  vocabulary only, planned to tell an unknown architecture, is not needed:
+  the architectures the server knows are listed in
+  `engines/llama-server-capabilities.toml`. Approach for the
+  quantization: read the tensors' types in `libria-gguf` (task 4b.6) and
+  compare them with that list. For the memory: check it before the load,
+  as `libria-candle` does.
 - **Read a GGUF file's header from the hub before downloading it.**
   Discover lists only the repositories that write text, and marks one
   by the architecture the hub read in its files (`gguf.architecture`).
@@ -43,65 +43,29 @@ prompt for each item, in the suggested order.
   marked; an embedding model of a chat architecture passes for a chat
   model (`Qwen/Qwen3-Embedding-0.6B-GGUF`: `qwen3`, no task); and a
   file of a known architecture can still fail: a vision projector, a
-  tensor type the bundled ggml does not know, missing layers
-  (diagnosis, points 1, 2 and 6). Approach: an HTTP range
-  request on each file's first megabytes, read by a header reader
-  shared by libria-hub and libria-llama; one request per file.
+  tensor type ggml does not know, missing layers (diagnosis, points 1, 2
+  and 6). Approach: HTTP range requests on each file's first megabytes,
+  read by `libria-gguf`, whose entry point takes what has arrived and says
+  how many more bytes it needs; `HeaderFacts::refusal` then gives the
+  reason, as for an import.
 - **Tell the model's reasoning from its answer.** Reasoning models
   (Qwen3.8, Ornith, Inkling 2) write their thinking before the answer.
   Today it is shown, stored and sent back as part of the answer, uses
   up `max_tokens` and fills the context window (diagnosis, point 4).
-  Approach: a reply has an optional reasoning apart from its text,
-  stored in a column of its own; the adapter splits the stream on the
-  model's markers (`<think>`…`</think>` for Qwen); the chat screen
-  folds the reasoning away; later turns send back only the answer.
-- **Run the model's Jinja chat template when llama.cpp does not
-  recognise it.** llama.cpp's built-in template engine only knows 54
-  formats, found by their markers, so newer families are refused with
-  `UnsupportedChatTemplate` (Gemma 4, whose turns are marked `<|turn>`
-  and `<turn|>`, is the first one met; Inkling 2 the second, diagnosis
-  point 2). Approach: in `libria-llama`,
-  render `tokenizer.chat_template` with the pure-Rust `minijinja` crate
-  when the built-in engine refuses it, as `llama-cpp-2`'s documentation
-  suggests. To check: Python-style methods used by real templates
-  (`.get()`, `tojson`, `dictsort`), the variables they expect
-  (`messages`, `add_generation_prompt`, `bos_token`…), and tests on
-  several real templates. `libria-candle` already runs Jinja templates
-  with minijinja (`chat_template.rs`: `trim_blocks` and `lstrip_blocks`
-  as in transformers, Python's methods, `raise_exception`, `tojson`,
-  tested on Qwen2.5's template): share that code rather than write it
-  again. Also decide what to send when two user
-  messages follow each other, which many Jinja templates (Gemma,
-  Mistral) refuse with `raise_exception`: a conversation ends with the
-  user's message after a crash, an engine error or a stop before the
-  first word, so the next message makes two in a row. llama.cpp's
-  built-in engine accepts them. Even a template the built-in engine
-  recognises can be laid out wrongly: Qwen3.8's is read as ChatML,
-  without the reasoning instruction and the opening `<think>` its own
-  template writes, and the 1-bit Qwen3.8-27B then answers nothing
-  (diagnosis, point 5). So weigh running the Jinja template first, the
-  built-in engine as the fallback. Real templates also use
-  `{% generation %}` (a Hugging Face extension), `tojson` with
-  arguments, `namespace` and `{% set %}…{% endset %}`, and read
-  `enable_thinking`, `reasoning_effort` and `preserve_thinking`.
-- **Support newer architectures by updating `llama-cpp-2`.** The
-  llama.cpp bundled by `llama-cpp-2` 0.1.161 does not know `lfm3`
-  (LFM3 models fail with `unknown model architecture`) nor
-  `inkling2_loop` (Inkling 2, diagnosis point 2). llama.cpp knows
-  `lfm3` since v0.9.0, and the main branch of `llama-cpp-rs` bundles that
-  version since 2026-11-11 (commit d94c594), but no release includes it
-  yet. Inkling 2 came to llama.cpp later (2026-11-15, with fixes until
-  2026-11-19), so not even that branch has it.
-  Update once a release does, and re-run `just test-model`.
-  Depending on a git revision instead was set aside: it needs a git
-  source allowed in `deny.toml` and ships unreleased code.
+  Approach (task 4b.7): a reply has an optional reasoning apart from its
+  text, stored in a column of its own; llama-server already gives it apart
+  whatever marks the model uses, and `libria-llama-server` puts it back
+  between `<think>` and `</think>` only for want of a place in the port;
+  the chat screen folds the reasoning away; later turns send back only the
+  answer.
 - **Flag coarse quantizations.** The file list gives each file its size
   and its fit in memory, but nothing says how much the model loses:
-  the 1-bit Qwen3.8-27B `UD-IQ1_S` answers nothing where the 2-bit
-  `UD-Q2_K_XL` answers well (diagnosis, point 5). Approach: a rough
-  quality level per quantization, read from its label (bits per
-  weight), a mark on the coarse ones, and one file suggested: the
-  finest that fits in memory.
+  the 1-bit Qwen3.8-27B `UD-IQ1_S`, laid out with its own template,
+  answers a simple question but may reason at length without ever
+  answering (ADR 0002), where the 2-bit `UD-Q2_K_XL` answers well.
+  Approach: a rough quality level per quantization, read from its label
+  (bits per weight), a mark on the coarse ones, and one file suggested:
+  the finest that fits in memory.
 - **Download models split into several files.** Large models are
   published as parts named `…-00001-of-00003.gguf`, which llama.cpp
   loads from the first part once all are side by side. The catalogue's
@@ -116,40 +80,42 @@ prompt for each item, in the suggested order.
   The mechanism exists since safetensors models: a `ModelPackage` is a
   main file and the others downloaded with it, all or nothing, its size
   and its fit counted over all of them.
-- **GPU in the desktop app.** `libria-llama` has `cuda` and `vulkan`
-  features, but `libria-desktop` does not forward them, so the app runs
-  on the CPU. Forward them as features of the desktop crate (Vulkan is
-  the path for the maintainer's AMD integrated GPU).
 
 ## The GGUF engine: llama-server
 
 [ADR 0002](docs/adr/0002-gguf-engine-llama-server.md) chose llama.cpp's
-own server to run GGUF models. `libria-llama-server` does it since
-2026-12-23; the desktop app moves to it, and `libria-llama` goes, in task
-4b.4.
+own server to run GGUF models. Since task 4b.4 (2026-12-23) the desktop app
+runs them with it, through `libria-llama-server`, and `libria-llama` and
+`llama-cpp-2` are gone. It settled these items:
 
-- **Two user messages in a row** (settle it with task 4b.4). The server
-  runs the model's own Jinja template, and some (Gemma, Mistral) demand
-  that the user and the assistant take turns. Checked on build `b13368`
-  with such a template: it is accepted at load, then a conversation with
-  two user messages in a row is refused (HTTP 400, an `EngineFailure`).
-  LibrIA makes such conversations: one ends with the user's message after
-  a crash, an engine error or a stop before the first word. The refusal is
-  an engine error itself, so the conversation would stay stuck. The
-  built-in engine of `libria-llama` accepts them, so the move would be a
-  step back. To decide: join the two messages when asking the engine, or
-  not keep a message that got no reply.
+- *Run the model's Jinja chat template*: the server runs the template of
+  the model's file with its own Jinja engine. It reads those of Gemma 4,
+  Inkling 2 and Qwen3.8, and refuses at load one it cannot apply
+  (`UnsupportedChatTemplate`).
+- *Keep one llama.cpp context per conversation*: the server keeps what it
+  has read of a conversation, so the next reply reads only the new
+  messages (0.06 s to the first word instead of 3.6 s after 3,350 tokens,
+  Qwen2.5-0.5B on the CPU; 0.5 s instead of 21 s for Qwen3.8-27B on
+  Vulkan). It sets the conversations before aside, in 2 GiB at most.
+- *Support newer architectures by updating `llama-cpp-2`*: the build of
+  llama.cpp is pinned in `engines/llama-server.toml` and updated from
+  llama.cpp's own releases, without waiting for a crate
+  ([how](tools/engine/README.md#updating-llamacpp)). `b13368` knows LFM3
+  and Inkling 2.
+- *GPU in the desktop app*: the Vulkan engine is the usual one on Linux and
+  Windows. It holds the GPU backend as a library it loads when it can, and
+  runs on the processor otherwise, so nothing is chosen when LibrIA is
+  compiled. Safetensors models still run on the processor.
+
+What is left:
+
 - **Cancel while the model reads the conversation.** A reply can only be
   stopped between two pieces of text (`on_chunk`), so not before the first
   word: 21 s for a conversation of 3,350 tokens on Qwen3.8-27B (Vulkan).
-  `libria-llama` has the same limit. Closing the connection does stop the
-  server, so what lacks is a way to ask: the server's signs of life, every
-  10 seconds, are too rare to serve as the moment to check. Approach: a
-  cancel signal the engine looks at while it waits, as downloads have.
-- **Count again what LibrIA can run.** The census still judges with
-  `LlamaDescription`. Give it `LlamaServerDescription` and run it offline
-  on the same facts: the ADR expects up to 150 usable GGUF repositories of
-  the 200 most downloaded, from 120.
+  Closing the connection does stop the server, so what lacks is a way to
+  ask: the server's signs of life, every 10 seconds, are too rare to serve
+  as the moment to check. Approach: a cancel signal the engine looks at
+  while it waits, as downloads have.
 - **Run the engine on Windows.** The Job Object that ends the server with
   the app compiles but was never run, and an app that ends between the
   server's start and its entry in the job leaves it behind. To check on a
@@ -159,14 +125,20 @@ own server to run GGUF models. `libria-llama-server` does it since
   nor `just build-engine cuda` was run: no machine with CUDA was at hand.
 - **End the server with the app on macOS.** Nothing there kills a child
   with its parent, so the adapter refuses to start the server rather than
-  risk one left behind with gigabytes of memory. To look into: a small
-  process of LibrIA's between the two, which watches the app (a pipe that
-  closes, or `kqueue`) and stops the server.
+  risk one left behind with gigabytes of memory. Until then no GGUF model
+  runs on macOS. To look into: a small process of LibrIA's between the
+  two, which watches the app (a pipe that closes, or `kqueue`) and stops
+  the server.
 - **Close the port's short race.** The app picks a free port, releases it
   and gives it to the server; another program could take it in between.
   The load then fails, but the program could answer first. `--port 0` lets
   the server pick, and closes the race, but the port must then be read in
   its log, whose words may change with a build.
+- **Ship the engine with the app** (milestone 5). The app looks for the
+  server in the `engines/installed` folder of the sources it was built from
+  (`INSTALLED_ENGINES`, system.rs), a path compiled into it, and trusts the
+  checksum written beside it. An installer must carry the engine, and the
+  app its checksum.
 - **Ship the engine's licences.** An installer must carry the notices of
   what the engine contains, which `cargo deny` does not see.
   `engines/llama-server.toml` lists the software and its licences for each
@@ -190,41 +162,6 @@ them; the spike that backs it is on the `spike/safetensors` branch
   chat models, most are BF16) is said to need twice what it does.
   Approach: read `torch_dtype` from `config.json`, which the hub gives
   with `config=true`, and halve the weights of an F32 model.
-
-## Performance
-
-- **Keep one llama.cpp context per conversation.** Each reply opens a
-  fresh context and has the model re-read the whole conversation before
-  its first word, so the wait grows with the conversation. Measured on
-  2026-12-01: Qwen2.5-0.5B-Instruct Q4_K_M, release build, CPU only (AMD
-  Ryzen AI 9 HX 370), time from the request to the first chunk, median
-  of three:
-
-  | Conversation | 4 threads (llama.cpp's default, used then)  | 12 threads |
-  |--------------|---------------------------------------------|------------|
-  | 370 tokens   | 0.9 s                                       | 0.4 s      |
-  | 530 tokens   | 1.2 s                                       | 0.6 s      |
-  | 1,150 tokens | 2.8 s                                       | 1.5 s      |
-  | 2,080 tokens | 5.4 s                                       | 2.9 s      |
-  | 3,000 tokens | 8.2 s                                       | 4.4 s      |
-  | 3,940 tokens | 11.4 s                                      | 6.5 s      |
-
-  That is about 2.9 ms per token for the smallest model LibrIA targets;
-  a 7B model (not measured here) reads several times slower. Keeping a
-  conversation's context (its key-value cache) would make the next reply
-  read only the new message. The cost is memory: about 12 KiB per token
-  for this model (48 MiB for a full 4096-token window) and about 128 KiB
-  per token for a 7B model with grouped-query attention (512 MiB), for each
-  context kept. Since the queue lets conversations take turns, keeping
-  only the last conversation's context helps only when the same one
-  asks twice in a row; a small cache of contexts, or saving a context
-  to disk between turns, are the options to weigh. Measured with a
-  throwaway test that times `generate` with `max_tokens` set to 1; it
-  was not kept. The engine has run on one thread per physical core
-  since 2026-12-03. On a larger model the wait is far longer:
-  Qwen3.8-27B `UD-Q2_K_XL` (9.9 GB) reads 24 tokens a second with 12
-  threads, so a 3,000-token conversation waits about two minutes
-  before the first word of each reply.
 
 ## Conversations
 
@@ -269,8 +206,14 @@ point 4), one loads but answers nothing, and eight cannot be used at
 all; two more downloads were on their way to the same fate. Each file
 was checked by reading its GGUF header and by loading it with the
 bundled llama.cpp (`llama-cpp-2` 0.1.161), its log on standard error,
-through a throwaway example that was not kept. Every refusal reaches
+through a throwaway example that was not kept. Every refusal reached
 the user as the same `engine_failure`.
+
+What task 4b.4 changed (2026-12-23), with llama-server `b13368`: the files
+of point 1 are refused with their reason as they are imported or loaded;
+those of point 2 load and answer; those of point 3, whose header names no
+architecture, are refused as no chat model; the model of point 5 answers
+a simple question, its own template being used. Points 4 and 6 stand.
 
 1. **Vision projectors offered as models.** Six `mmproj-….gguf` files
    (5.8 GB: five of Qwen3.8-Flash-Next, one of Inkling 2) are the image
@@ -334,99 +277,70 @@ Task prompts for the model-support items, ready to paste, in the
 suggested order. They rely on CLAUDE.md for the method and the
 definition of done. Remove a prompt along with its item.
 
-### 1. Leave out companion files
+### 1. Leave companion files out of Discover
 
 ```text
-Task: stop offering and loading GGUF files that are not chat models
-but companions of one, starting with vision projectors (ROADMAP.md,
-item "Leave out companion files", diagnosis point 1).
+Task: stop offering GGUF files that are not chat models but companions
+of one, starting with vision projectors (ROADMAP.md, item "Leave
+companion files out of Discover", diagnosis point 1).
 
 Context: six `mmproj-….gguf` files (5.8 GB) came from the catalogue
-into the library; loading one fails as a generic `engine_failure`,
-llama.cpp logging "CLIP cannot be used as main model". Their header
-has `general.architecture` = "clip" and `general.type` = "mmproj".
-Publishers name them `mmproj…` (`mmproj-F16.gguf`,
+into the library. Importing or loading one is refused since task 4b.4
+(`HeaderFacts::refusal`, `Reason::CompanionFile`, code
+`companion_file`), but the file list still offers them. Publishers name
+them `mmproj…` (`mmproj-F16.gguf`,
 `mmproj-Qwen3.8-Flash-Next-BF16.gguf`), as llama.cpp's tools do.
-Multi-token prediction heads are already handled this way: follow
-`ModelFile::is_multi_token_prediction_head`, `list_model_files` and
-libria-llama's `model_file.rs`.
+Multi-token prediction heads are already left out: follow
+`ModelFile::is_multi_token_prediction_head` and `list_model_files`; the
+domain's `Candidate::in_repository` already knows companions by name.
 
 Wanted:
-1. Domain: `ModelFile` tells a vision projector by its name (a file
-   name starting with "mmproj", any case, in any folder), and
-   `list_model_files` leaves it out.
-2. libria-llama: `check_gguf_file` refuses a file whose `general.type`
-   is "mmproj" or whose architecture is "clip", before llama.cpp reads
-   it, with a new `InferenceError` variant, its own `ErrorCode`
-   (mirrored in api.ts) and English and French messages saying the
-   file is the image part of a model and cannot chat alone.
-3. A file whose header gives a `block_count` but holds no layer tensor
-   at all, only `per_layer_token_embd` (the 28.8 GB companion of the
-   "Gyro" quantizations, diagnosis point 6): `lacks_layers` answers
-   "not judged" today when no `blk.` tensor is present. Mind T5,
-   whose layers are named `enc.blk.…` and `dec.blk.…`.
+1. `list_model_files` leaves the companions out, by one rule shared
+   with `Candidate::in_repository`.
+2. libria-gguf: a file whose header gives a `block_count` but holds no
+   layer tensor at all, only `per_layer_token_embd` (the 28.8 GB
+   companion of the "Gyro" quantizations, diagnosis point 6), is told
+   from a model: `lacks_layers` answers "not sure" today when no `blk.`
+   tensor is present. Mind T5, whose layers are named `enc.blk.…` and
+   `dec.blk.…`, and the first part of a split model, which may hold no
+   tensor.
 
 Out of scope: using projectors for images, removing the files already
 in the library (the user does it), reading a file's header from the
 hub before downloading it (item "Read a GGUF file's header").
 
-Ask me before coding: the variant's name and the messages; whether
-point 3 is an incomplete model or "not a chat model"; whether import
-(`ModelLibrary::import`, which only checks the GGUF signature, in
-libria-store) should refuse these files too, which means sharing the
-header reader that lives in libria-llama.
+Ask me before coding: whether point 2 is an incomplete model or a
+companion.
 ```
 
 ### 2. Say why a model was refused
 
 ```text
-Task: when a model cannot be loaded, tell the user why instead of the
-generic `engine_failure` (ROADMAP.md, item "Say why a model was
-refused", diagnosis points 1 to 3 and 6).
+Task: when llama-server refuses a model the header check let through,
+tell the user why instead of the generic `engine_failure` (ROADMAP.md,
+item "Say why a model was refused", diagnosis point 6).
 
-Context: every refusal comes back from `LlamaModel::load_from_file` as
-the same `NullResult` (errors.rs); the reason is only in llama.cpp's
-log. Reasons met on real files:
-- unknown architecture, Inkling 2: "unknown model architecture:
-  'inkling2_loop'";
-- vision projector: "CLIP cannot be used as main model" (item 1 may
-  have handled it first);
-- not a language model: MiniMax-H3's video model, a GGUF with no
-  metadata at all;
-- tensor types the bundled ggml does not know: numbers 145 to 149 in
-  the "Gyro" files; the bundled ggml stops at 42 (`GGML_TYPE_COUNT`
-  is 43), upstream adds 43 (`F8_E4M3`);
-- damaged or truncated file; not enough memory.
+Context: the header tells most reasons before the server starts
+(libria-gguf, `HeaderFacts::refusal`). What is left ends the server with
+exit status 1, its reason only in its log, whose last lines
+`EngineFailure` carries:
+- tensor types ggml does not know: numbers 145 to 149 in the "Gyro"
+  files. `engines/llama-server-capabilities.toml` lists the names and
+  numbers the pinned build knows; libria-gguf skips the types today
+  (task 4b.6 reads them, `Reason::UnknownTensorType` exists);
+- a damaged or truncated file;
+- not enough memory.
 
-Measured on 2026-12-03: a load with
-`LlamaModelParams::with_vocab_only(true)` reads the header and the
-vocabulary but no weight. It fails the same way on an unknown
-architecture (90 ms for Inkling 2) or a projector (6 ms) and passes on
-a supported model (0.4 s for Qwen3.8-27B). With the header already
-read in `gguf_header.rs`, the adapter can tell the cases apart
-without parsing the log:
-- no `general.architecture`: not a language model;
-- a tensor type number the bundled ggml does not know: unsupported
-  quantization (the header reader skips the types today; see whether
-  llama-cpp-2 exposes the count: depending on llama-cpp-sys-2 directly
-  would be a new dependency);
-- the full load fails, then the vocabulary-only load fails too:
-  unsupported architecture, named from `general.architecture`;
-- the vocabulary-only load passes: damaged file or not enough memory,
-  one code as today unless you find a reliable way to tell them apart.
+Wanted: an error of its own for each case that can be told without
+matching the words of the log, which change with the build; `ErrorCode`s,
+English and French messages, tests first with headers built by
+`GgufBytes` (libria-gguf's `test-support`).
 
-Wanted: new `InferenceError` variants and `ErrorCode`s (the
-unsupported architecture carries its name), English and French
-messages, tests first with GGUF headers built by `GgufBytes`
-(test_files.rs). Keep the README's "Which models load" section in
-line.
-
-Ask me before coding: the variants' names and messages; whether the
-vocabulary-only load runs only after a failed full load (no cost when
-loading succeeds; my preference unless you see a reason) or before
-every load.
-Out of scope: checks before download (item 3), marking unusable models
-in the library before they are loaded (list it as a follow-up).
+Ask me before coding: how to estimate the memory a GGUF model needs
+(the domain's `estimate_memory_fit` and what `libria-candle` does before
+a load are the precedents); whether to refuse, or only warn.
+Out of scope: checks before download (item "Read a GGUF file's
+header").
 ```
 
 ### 3. Tell the model's reasoning from its answer
@@ -450,17 +364,18 @@ Qwen3.8's own template (`tokenizer.chat_template` in the file) wraps
 the reasoning as "<think>\n…\n</think>\n\n", reads earlier reasoning
 from a separate `reasoning_content` field, keeps it in later turns
 unless `preserve_thinking` is false, and can turn thinking off
-(`enable_thinking`). llama.cpp's built-in layout, used today, does
-none of that, and the model writes "<think>" itself. Inkling 2 marks
-its reasoning `<|content_thinking|>` instead.
+(`enable_thinking`). llama-server runs that template and gives the
+reasoning apart whatever marks the model uses (Inkling 2 has its own,
+`<|content_thinking|>`).
 
 Wanted, to agree with me before coding:
 - the domain: a reply has an optional reasoning apart from its text,
   stored in its own column (a new migration script);
-- the adapter tells reasoning from answer while streaming, from the
-  markers the model uses (Qwen's `<think>`/`</think>` first; how to
-  find them for other models: the template, the vocabulary, a list?),
-  and `ReplyListener` hears which part each chunk belongs to;
+- the adapters tell reasoning from answer while streaming, and
+  `ReplyListener` hears which part each chunk belongs to:
+  libria-llama-server gets them apart (`reasoning_content`) and only has
+  to stop writing the `<think>` tags (reasoning.rs); libria-candle runs
+  no reasoning model yet;
 - the chat screen streams the reasoning folded away above the answer
   (i18n);
 - later turns send back only the answer, which also keeps the context
@@ -469,45 +384,11 @@ Wanted, to agree with me before coding:
 Ask me before coding: the shape of a reply with reasoning in the
 domain; whether the reasoning counts against `max_tokens`; whether to
 send it back. Related items: "Tell a reply cut by a limit from a
-finished one", "Editable generation settings", and the Jinja item,
-which would let the user turn thinking off.
+finished one", "Editable generation settings" (which could let the user
+turn thinking off: the server passes `enable_thinking` to the template).
 ```
 
-### 4. Run the model's Jinja chat template
-
-```text
-Task: lay out the conversation with the model's own Jinja chat
-template (ROADMAP.md, item "Run the model's Jinja chat template when
-llama.cpp does not recognise it": read it first).
-
-Evidence since the item was written (diagnosis points 2 and 5):
-- a template the built-in engine recognises can still be laid out
-  wrongly: Qwen3.8's is read as ChatML, which leaves out the reasoning
-  instruction and the opening "<think>\n" of the real template. The
-  1-bit Qwen3.8-27B `UD-IQ1_S` then closes its reasoning at once and
-  answers nothing (3 tries out of 3); given the real template's layout
-  it answered (1 try out of 2). Decide whether the Jinja template comes
-  first and the built-in engine is the fallback, rather than the
-  reverse;
-- Inkling 2's template is unknown to the built-in engine, even
-  upstream. It uses `{% generation %}…{% endgeneration %}` (a Hugging
-  Face extension), `tojson(sort_keys=true, separators=(",", ":"))`,
-  `dictsort(case_sensitive=true)`, `namespace`,
-  `{% set x %}…{% endset %}` and `raise_exception`, and it never opens
-  the assistant's turn itself;
-- templates read more than `messages` and `add_generation_prompt`:
-  `enable_thinking`, `reasoning_effort`, `preserve_thinking`,
-  `bos_token`, `tools`.
-Gemma 4 stays the first case met. The real templates are in the GGUF
-files of models-dev/ (`tokenizer.chat_template`); test on several.
-`minijinja` is a new dependency: its licence, `cargo deny`, and its
-current docs for the features above come first.
-
-Ask me before coding: Jinja first or built-in first; what to do with
-two user messages in a row; which variables to pass, with what values.
-```
-
-### 5. Flag coarse quantizations
+### 4. Flag coarse quantizations
 
 ```text
 Task: in a repository's file list, help the user avoid quantizations
@@ -515,8 +396,8 @@ too coarse to answer well, and suggest the best file that fits in
 memory (ROADMAP.md, item "Flag coarse quantizations", diagnosis
 point 5).
 
-Context: Qwen3.8-27B `UD-IQ1_S` (1-bit, 6.2 GB) loads but answered
-nothing in 3 tries, where `UD-Q2_K_XL` (9.9 GB) answers well. The list
+Context: Qwen3.8-27B `UD-IQ1_S` (1-bit, 6.2 GB) answers a simple
+question but sometimes reasons at length without ever answering, where `UD-Q2_K_XL` (9.9 GB) answers well. The list
 (`list_model_files`, `FileChoice`) gives each file its size and its
 fit in memory (`MemoryFit`), and the domain reads the quantization
 from the file name (`Quantization`, quantization.rs), but nothing says
@@ -532,31 +413,7 @@ Ask me before coding: the levels and their names; whether Unsloth's
 nothing fits.
 ```
 
-### 6. Update llama-cpp-2 for newer architectures
-
-```text
-Task: update `llama-cpp-2` so that the bundled llama.cpp knows newer
-architectures (ROADMAP.md, item "Support newer architectures by
-updating llama-cpp-2").
-
-First check, and stop if it fails: a published release of
-`llama-cpp-2` (0.1.161 on 2026-12-03) bundles a llama.cpp that knows
-`lfm3` and `inkling2_loop` (see `llama.cpp/src/llama-arch.cpp` in the
-llama-cpp-sys-2 package). Inkling 2 reached llama.cpp on 2026-11-15,
-with fixes until 2026-11-19 (attention mask, #32429), so the release
-must bundle a llama.cpp from 2026-11-19 or later. If none does, tell me
-which llama.cpp revision the latest release bundles, and stop.
-
-Then: update, read the changelog for API changes, keep `just ci`
-green (libria-llama's architecture test fails until each architecture
-the new llama.cpp adds is sorted into `SUPPORTED_ARCHITECTURES` or
-`NOT_CHAT_ARCHITECTURES`), run `just test-model`, and retry the
-Inkling-2-Mini files of models-dev/: do they load, and is their chat
-template accepted (the built-in engine does not know it: see the Jinja
-item)? Update the README's "Which models load" section and this item.
-```
-
-### 7. Download models split into several files
+### 5. Download models split into several files
 
 ```text
 Task: download a model split into several files (ROADMAP.md, item

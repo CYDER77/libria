@@ -232,6 +232,27 @@ fn a_second_model_takes_the_place_of_the_first_and_of_its_server() {
     assert!(runs(model.pid()));
 }
 
+#[test]
+fn the_server_of_the_first_model_has_ended_when_that_of_the_second_starts() {
+    // Two large models rarely fit in memory together.
+    let install = FakeInstall::new();
+    let mut engine = install.engine(LlamaServerSettings::default());
+    engine.load_model(&install.model().descriptor()).unwrap();
+    // The same file, now slow to load, so its journal goes on.
+    let second = install.model_with(&json!({ "loading": [{ "wait_ms": 1_000 }] }));
+    let first_pid = second.pid();
+    let asked = Instant::now();
+
+    thread::scope(|scope| {
+        scope.spawn(|| engine.load_model(&second.descriptor()).unwrap());
+        while second.starts().len() < 2 {
+            assert!(asked.elapsed() < Duration::from_secs(10), "never started");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!runs(first_pid));
+    });
+}
+
 // ----- The reply --------------------------------------------------------
 
 #[test]

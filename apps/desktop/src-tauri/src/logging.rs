@@ -1,8 +1,9 @@
 //! Where the app's log goes: the standard error output, through `tracing`.
 //!
-//! llama.cpp's own messages arrive in the same log (libria-llama forwards
-//! them to `tracing`). That is where the real reason a model failed to load
-//! is written, since the error code shown to the user cannot carry it.
+//! llama-server's own messages arrive in the same log (libria-llama-server
+//! forwards them to `tracing`, under the name `llama_server`). That is where
+//! the real reason a model failed to load is written, since the error code
+//! shown to the user cannot carry it.
 
 use std::io::{self, IsTerminal};
 
@@ -12,7 +13,7 @@ use tracing_subscriber::filter::ParseError;
 use tracing_subscriber::fmt::MakeWriter;
 
 /// What the log keeps when RUST_LOG does not say: warnings and errors.
-/// llama.cpp's informational messages fill a screen at every model load,
+/// llama-server's informational messages fill a screen at every model load,
 /// so they are left out unless asked for (`RUST_LOG=info`).
 const DEFAULT_DIRECTIVES: &str = "warn";
 
@@ -109,11 +110,6 @@ pub(crate) mod capture {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
-    use libria_application::ports::InferenceEngine;
-    use libria_domain::{ModelDescriptor, ModelFormat};
-    use libria_llama::{LlamaEngine, LlamaSettings};
     use tracing::level_filters::LevelFilter;
 
     use super::capture::log_of;
@@ -152,37 +148,5 @@ mod tests {
 
         assert!(log.contains("disk almost full"), "log: {log:?}");
         assert!(!log.contains("model metadata"), "log: {log:?}");
-    }
-
-    /// A file in the system's temporary folder, deleted when dropped.
-    struct TempFile(PathBuf);
-
-    impl Drop for TempFile {
-        fn drop(&mut self) {
-            // A leftover file in the temporary folder is harmless.
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-
-    #[test]
-    fn the_reason_llama_cpp_gives_for_refusing_a_model_file_is_logged() {
-        // A GGUF signature followed by a version that does not exist.
-        let path = std::env::temp_dir().join(format!(
-            "libria-desktop-{}-damaged.gguf",
-            std::process::id()
-        ));
-        std::fs::write(&path, b"GGUF\0\0\0\0").unwrap();
-        let file = TempFile(path);
-        let model = ModelDescriptor::new("Damaged", &file.0, ModelFormat::Gguf).unwrap();
-
-        let log = log_of(|| {
-            let mut engine = LlamaEngine::new(LlamaSettings::default());
-            assert!(engine.load_model(&model).is_err());
-        });
-
-        // Only llama.cpp names the file in its errors (today: "bad GGUF
-        // version: 0" then "failed to load model from <path>").
-        assert!(log.contains("ERROR"), "log: {log:?}");
-        assert!(log.contains(&file.0.display().to_string()), "log: {log:?}");
     }
 }

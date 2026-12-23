@@ -107,7 +107,7 @@ mod description {
         let pin = include_str!("../../../engines/llama-server.toml");
         let build = abilities.engine.split(' ').nth(1).unwrap().to_owned();
         assert!(pin.contains(&format!("build = \"{build}\"")), "{build}");
-        // Known to this build, not to the one libria-llama compiles.
+        // Known to this build, not to older ones.
         assert!(abilities.chat_architectures.contains(&"lfm3".to_owned()));
         assert_eq!(abilities.tensor_types.first(), Some(&"F32".to_owned()));
         assert!(abilities.tensor_types.contains(&"PTQ1_0".to_owned()));

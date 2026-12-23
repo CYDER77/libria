@@ -25,7 +25,7 @@ mod tests {
 
     use super::*;
     use crate::contract::model_library::LibraryDisk;
-    use crate::fakes::FakeModelLibrary;
+    use crate::fakes::{FakeModelLibrary, gguf_abilities};
 
     fn at(millis: i64) -> Timestamp {
         Timestamp::from_unix_millis(millis)
@@ -37,10 +37,10 @@ mod tests {
             .with_gguf_file("/home/me/kept.gguf", 64)
             .with_gguf_file("/home/me/deleted.gguf", 64);
         library
-            .import(Path::new("/home/me/kept.gguf"), at(1))
+            .import(Path::new("/home/me/kept.gguf"), at(1), &gguf_abilities())
             .unwrap();
         library
-            .import(Path::new("/home/me/deleted.gguf"), at(2))
+            .import(Path::new("/home/me/deleted.gguf"), at(2), &gguf_abilities())
             .unwrap();
         library
     }

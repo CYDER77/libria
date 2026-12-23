@@ -16,6 +16,8 @@ export const ERROR_CODES = [
   'model_not_found',
   'unsupported_format',
   'incomplete_model',
+  'companion_file',
+  'not_chat_model',
   'missing_model_file',
   'unsupported_architecture',
   'not_enough_memory',

@@ -21,7 +21,8 @@ use std::time::Duration;
 use std::{env, thread};
 
 use libria_application::fakes::{
-    FakeClock, FakeDownloadList, FakeEngine, FakeIdGenerator, FakeModelDownloader, FakeModelLibrary,
+    FakeClock, FakeDownloadList, FakeEngine, FakeIdGenerator, FakeModelDownloader,
+    FakeModelLibrary, gguf_abilities,
 };
 use libria_application::ports::{InferenceEngine, InferenceError};
 use libria_desktop::{ChatWorker, MessageView, RoleView, WorkerEvents, WorkerPorts};
@@ -71,6 +72,7 @@ fn worker(engine: impl InferenceEngine + Send + 'static, database: &Path) -> Cha
     let downloader = FakeModelDownloader::default();
     let ports = WorkerPorts {
         engine: Box::new(engine),
+        gguf_engine: gguf_abilities(),
         repository: Box::new(SqliteConversationRepository::open(database).unwrap()),
         library: Box::new(FakeModelLibrary::default()),
         clock: Box::new(FakeClock::default()),

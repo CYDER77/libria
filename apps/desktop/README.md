@@ -57,18 +57,18 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
   the library of model files, the list of downloads kept for the next
   start, the generation queue and the download queue of
   `libria-application`. The *engine* thread owns the inference
-  engines, in `libria-application`'s engine registry (llama.cpp for
-  GGUF models, candle for safetensors models; `engines` in
-  `system.rs`), and only loads models and writes replies. The *transfer*
+  engines, in `libria-application`'s engine registry (llama.cpp's server
+  for GGUF models, candle for safetensors models; `engines` in
+  `system.rs`), and only loads models and writes replies. The server is a
+  process of its own ([ADR 0002](../../docs/adr/0002-gguf-engine-llama-server.md)),
+  which ends with the model it runs, or with the app. The *transfer*
   thread owns a downloader and only fetches files, one at a time; the
   coordinator keeps a second downloader on the same folder, to measure
   and delete what downloads left. The repository and the
   library are the SQLite store of `libria-store` (see [Where
   conversations and models are
   kept](#where-conversations-and-models-are-kept)), the clock and ids
-  are real (`system.rs`), and the engine runs on one thread per
-  physical core of the computer (`engine_settings`, read by `sysinfo`):
-  llama.cpp, left to itself, uses 4. Commands post requests to the coordinator
+  are real (`system.rs`). Commands post requests to the coordinator
   over a channel and wait for its answer on Tauri's thread pool for
   blocking work, so the window never freezes.
 - **The coordinator always answers.** Listing, opening, renaming,
@@ -301,11 +301,26 @@ present) starts over with no conversation.
 ### Log
 
 `src-tauri/src/logging.rs` sends the log to the standard error output
-through `tracing`. llama.cpp's own messages arrive there too, since
-`libria-llama` forwards them; that is where the real reason a model
-failed to load is found ("bad GGUF version", "unknown model
-architecture"…). Only warnings and errors are kept by default;
-`RUST_LOG` asks for more, for example `RUST_LOG=info just dev`.
+through `tracing`. llama-server's own messages arrive there too, under the
+name `llama_server`, since `libria-llama-server` forwards them; that is
+where the real reason a model failed to load is found. Only warnings and
+errors are kept by default; `RUST_LOG` asks for more, for example
+`RUST_LOG=info just dev`.
+
+### The GGUF engine
+
+`server_program` (`system.rs`) says which llama-server runs GGUF models:
+the one `just fetch-engine` installed in the repository's
+`engines/installed`, whose path is compiled into the app. `just dev` and
+`just build` install it when it is missing or older than its pin. The
+usual variant is Vulkan (Metal on macOS), which runs on the processor when
+there is no GPU; `LIBRIA_ENGINE=cpu` picks another one, once installed
+(`just fetch-engine cpu`). Without a server the app opens all the same, the
+log says what to run, and only loading a GGUF model fails.
+
+This is a workaround until the installers carry the server (milestone 5): a
+built app runs GGUF models only where the repository it was built from still
+is.
 
 ### The frontend
 
@@ -384,7 +399,7 @@ src/
   Only models that write text are listed: speech, image, video and
   embedding repositories are left out. Each shows its formats and
   architecture, marked "not supported yet" when no engine of this
-  version runs it (an architecture newer than the bundled llama.cpp, or
+  version runs it (an architecture newer than the pinned llama.cpp, or
   one candle does not run), or "not a chat model" when llama.cpp knows
   it but LibrIA cannot chat with it (embeddings, voices, drafts for
   another model…). Nothing is marked when the hub does not name the

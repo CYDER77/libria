@@ -17,6 +17,8 @@ doc = false
 [dependencies]
 libria-application.workspace = true
 libria-domain.workspace = true
+# Reads the header of a model's file, checked before the server starts.
+libria-gguf.workspace = true
 # The key each server is given must not be guessable, and the standard
 # library has no source of secrets.
 getrandom = "0.4.4"
@@ -48,6 +50,8 @@ win32job = "2.1.0"
 [dev-dependencies]
 # The contract suites of `InferenceEngine` and `EngineDescription`.
 libria-application = { workspace = true, features = ["test-support"] }
+# Models of a header only, for the fake server.
+libria-gguf = { workspace = true, features = ["test-support"] }
 # Captures the server's log as the app would show it.
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 

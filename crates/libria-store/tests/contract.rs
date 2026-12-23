@@ -15,7 +15,10 @@ use libria_application::ports::{
     ConversationRepository, ConversationSummary, DownloadList, DownloadListError, LibraryError,
     ModelLibrary, RepositoryError, SavedDownload,
 };
-use libria_domain::{Conversation, ConversationId, LocalModel, Timestamp};
+use libria_domain::{
+    Conversation, ConversationId, EngineAbilities, HeaderFacts, LocalModel, Timestamp,
+};
+use libria_gguf::test_support::GgufBytes;
 use libria_store::{SqliteConversationRepository, SqliteDownloadList, SqliteModelLibrary};
 use tempfile::TempDir;
 
@@ -89,8 +92,13 @@ impl ModelLibrary for TemporaryLibrary {
         self.library.remove(path)
     }
 
-    fn import(&mut self, path: &Path, added_at: Timestamp) -> Result<LocalModel, LibraryError> {
-        self.library.import(path, added_at)
+    fn import(
+        &mut self,
+        path: &Path,
+        added_at: Timestamp,
+        gguf_engine: &EngineAbilities,
+    ) -> Result<LocalModel, LibraryError> {
+        self.library.import(path, added_at, gguf_engine)
     }
 
     fn reconcile(&mut self) -> Result<(), LibraryError> {
@@ -104,6 +112,13 @@ impl LibraryDisk for TemporaryLibrary {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, content).unwrap();
         path
+    }
+
+    fn write_gguf_file(&mut self, name: &str, header: &HeaderFacts, size: usize) -> PathBuf {
+        let mut content = GgufBytes::saying(header).build();
+        assert!(content.len() <= size, "the header takes {}", content.len());
+        content.resize(size, 0);
+        self.write_file(name, &content)
     }
 
     fn delete_file(&mut self, path: &Path) {

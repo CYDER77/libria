@@ -14,10 +14,11 @@
 use std::path::{Path, PathBuf};
 
 use libria_domain::{
-    GitBlobSha1, LocalModel, ModelFile, ModelFormat, ModelPackage, RemotePackage, RepositoryId,
-    Sha256, Timestamp,
+    CandidateForm, EngineAbilities, GitBlobSha1, HeaderFacts, LocalModel, ModelFile, ModelFormat,
+    ModelPackage, Reason, RemotePackage, RepositoryId, Sha256, Timestamp,
 };
 
+use crate::fakes::{gguf_abilities, gguf_chat_header};
 use crate::ports::{LibraryError, ModelLibrary};
 
 /// What a library under contract lets the rules do with the disk it looks
@@ -28,6 +29,11 @@ pub trait LibraryDisk {
     /// folders, made as needed, and gives its path. Writing a name again
     /// replaces the file.
     fn write_file(&mut self, name: &str, content: &[u8]) -> PathBuf;
+
+    /// Writes a GGUF file of `size` bytes under `name`, as
+    /// [`Self::write_file`] does, whose header says `header`, and gives its
+    /// path. The rules ask for enough bytes for the header.
+    fn write_gguf_file(&mut self, name: &str, header: &HeaderFacts, size: usize) -> PathBuf;
 
     /// Deletes the file at `path` without telling the library.
     fn delete_file(&mut self, path: &Path);
@@ -68,6 +74,8 @@ macro_rules! model_library_contract {
             a_file_imported_twice_is_in_the_library_once,
             importing_a_file_that_does_not_exist_is_not_found_and_adds_nothing,
             importing_a_file_that_is_not_gguf_is_unsupported_and_adds_nothing,
+            importing_a_gguf_file_with_a_damaged_header_is_unsupported_and_adds_nothing,
+            importing_a_gguf_file_that_cannot_chat_is_refused_with_the_reason,
             an_imported_safetensors_folder_enters_the_library_with_the_size_of_its_files,
             importing_a_folder_that_holds_no_safetensors_model_is_unsupported,
             removing_a_downloaded_model_deletes_its_file,
@@ -97,13 +105,11 @@ fn at(millis: i64) -> Timestamp {
     Timestamp::from_unix_millis(millis)
 }
 
-/// The start of a GGUF file: its signature, then its version (3).
-const GGUF_START: &[u8] = b"GGUF\x03\x00\x00\x00";
-
-/// The content of a small GGUF file: its start, then `size - 8` bytes.
+/// The content of a small file that starts like GGUF: its signature and
+/// its version (3), then `size - 8` bytes that are no header.
 fn gguf_content(size: usize) -> Vec<u8> {
-    let mut content = GGUF_START.to_vec();
-    content.resize(size.max(GGUF_START.len()), 0x2a);
+    let mut content = b"GGUF\x03\x00\x00\x00".to_vec();
+    content.resize(size.max(content.len()), 0x2a);
     content
 }
 
@@ -197,10 +203,10 @@ fn download(library: &mut (impl ModelLibrary + LibraryDisk), name: &str) -> Loca
     model
 }
 
-/// Writes a GGUF file of 64 bytes under `name`, and imports it.
+/// Writes a chat model's GGUF file under `name`, and imports it.
 fn import(library: &mut (impl ModelLibrary + LibraryDisk), name: &str) -> LocalModel {
-    let path = library.write_file(name, &gguf_content(64));
-    library.import(&path, at(2_000)).unwrap()
+    let path = library.write_gguf_file(name, &gguf_chat_header(), 1_000);
+    library.import(&path, at(2_000), &gguf_abilities()).unwrap()
 }
 
 fn paths(library: &impl ModelLibrary) -> Vec<PathBuf> {
@@ -299,25 +305,29 @@ pub fn adding_a_model_at_the_path_of_another_replaces_it_in_place(
 pub fn an_imported_file_enters_the_library_where_it_is_with_its_size(
     mut library: impl ModelLibrary + LibraryDisk,
 ) {
-    let path = library.write_file("Downloads/llama.gguf", &gguf_content(100));
+    let path = library.write_gguf_file("Downloads/llama.gguf", &gguf_chat_header(), 1_000);
 
-    let model = library.import(&path, at(5_000)).unwrap();
+    let model = library.import(&path, at(5_000), &gguf_abilities()).unwrap();
 
     assert_eq!(
         model,
-        LocalModel::imported(path.clone(), 100, ModelFormat::Gguf, at(5_000)).unwrap()
+        LocalModel::imported(path.clone(), 1_000, ModelFormat::Gguf, at(5_000)).unwrap()
     );
     assert_eq!(library.list(), Ok(vec![model]));
     assert!(library.file_exists(&path));
 }
 
-/// A file already in the library is not added twice: importing it again
-/// gives its entry as it is, added at the first time.
+/// A file already in the library is not added twice, nor judged again:
+/// importing it again gives its entry as it is, added at the first time.
 pub fn a_file_imported_twice_is_in_the_library_once(mut library: impl ModelLibrary + LibraryDisk) {
-    let path = library.write_file("llama.gguf", &gguf_content(100));
-    let first = library.import(&path, at(5_000)).unwrap();
+    let path = library.write_gguf_file("llama.gguf", &gguf_chat_header(), 1_000);
+    let first = library.import(&path, at(5_000), &gguf_abilities()).unwrap();
 
-    let second = library.import(&path, at(6_000)).unwrap();
+    let knowing_nothing = EngineAbilities {
+        chat_architectures: Vec::new(),
+        ..gguf_abilities()
+    };
+    let second = library.import(&path, at(6_000), &knowing_nothing).unwrap();
 
     assert_eq!(second, first);
     assert_eq!(library.list(), Ok(vec![first]));
@@ -332,7 +342,7 @@ pub fn importing_a_file_that_does_not_exist_is_not_found_and_adds_nothing(
     library.delete_file(&path);
 
     assert_eq!(
-        library.import(&path, at(5_000)),
+        library.import(&path, at(5_000), &gguf_abilities()),
         Err(LibraryError::FileNotFound)
     );
     assert_eq!(library.list(), Ok(vec![]));
@@ -349,9 +359,79 @@ pub fn importing_a_file_that_is_not_gguf_is_unsupported_and_adds_nothing(
         let path = library.write_file(&format!("not-a-model-{number}.gguf"), content);
 
         assert_eq!(
-            library.import(&path, at(5_000)),
+            library.import(&path, at(5_000), &gguf_abilities()),
             Err(LibraryError::UnsupportedFormat),
             "{content:?}"
+        );
+        assert!(library.file_exists(&path));
+    }
+    assert_eq!(library.list(), Ok(vec![]));
+}
+
+/// Importing a file that starts like GGUF but whose header is cut or
+/// damaged fails with [`LibraryError::UnsupportedFormat`], and adds nothing.
+pub fn importing_a_gguf_file_with_a_damaged_header_is_unsupported_and_adds_nothing(
+    mut library: impl ModelLibrary + LibraryDisk,
+) {
+    let contents = [b"GGUF".to_vec(), gguf_content(8), gguf_content(1_000)];
+    for (number, content) in contents.into_iter().enumerate() {
+        let path = library.write_file(&format!("damaged-{number}.gguf"), &content);
+
+        assert_eq!(
+            library.import(&path, at(5_000), &gguf_abilities()),
+            Err(LibraryError::UnsupportedFormat),
+            "{} bytes",
+            content.len()
+        );
+    }
+    assert_eq!(library.list(), Ok(vec![]));
+}
+
+/// Importing a GGUF file whose header proves that it cannot chat fails with
+/// [`LibraryError::Unusable`] and the reason, adds nothing, and leaves the
+/// file alone.
+pub fn importing_a_gguf_file_that_cannot_chat_is_refused_with_the_reason(
+    mut library: impl ModelLibrary + LibraryDisk,
+) {
+    let chat = gguf_chat_header;
+    let of = |architecture: &str| HeaderFacts {
+        architecture: Some(architecture.to_owned()),
+        ..chat()
+    };
+    let projector = HeaderFacts {
+        form: CandidateForm::Companion,
+        ..of("clip")
+    };
+    let part = HeaderFacts {
+        form: CandidateForm::Incomplete,
+        ..chat()
+    };
+    let base = HeaderFacts {
+        chat_template: None,
+        ..chat()
+    };
+    let cases = [
+        ("projector", projector, Reason::CompanionFile),
+        ("part", part, Reason::MissingFiles),
+        (
+            "embedding",
+            of("bert"),
+            Reason::NotChatModel("bert".to_owned()),
+        ),
+        (
+            "new",
+            of("lfm9"),
+            Reason::UnknownArchitecture("lfm9".to_owned()),
+        ),
+        ("base", base, Reason::NoChatTemplate),
+    ];
+    for (name, header, reason) in cases {
+        let path = library.write_gguf_file(&format!("{name}.gguf"), &header, 1_000);
+
+        assert_eq!(
+            library.import(&path, at(5_000), &gguf_abilities()),
+            Err(LibraryError::Unusable(reason)),
+            "{name}"
         );
         assert!(library.file_exists(&path));
     }
@@ -366,7 +446,9 @@ pub fn an_imported_safetensors_folder_enters_the_library_with_the_size_of_its_fi
 ) {
     let folder = write_safetensors_folder(&mut library, "Models/Qwen2.5-0.5B-Instruct");
 
-    let model = library.import(&folder, at(5_000)).unwrap();
+    let model = library
+        .import(&folder, at(5_000), &gguf_abilities())
+        .unwrap();
 
     assert_eq!(
         model,
@@ -393,7 +475,7 @@ pub fn importing_a_folder_that_holds_no_safetensors_model_is_unsupported(
 
     for folder in [readme.parent().unwrap(), weights.parent().unwrap()] {
         assert_eq!(
-            library.import(folder, at(5_000)),
+            library.import(folder, at(5_000), &gguf_abilities()),
             Err(LibraryError::UnsupportedFormat),
             "{}",
             folder.display()
@@ -467,7 +549,9 @@ pub fn removing_an_imported_folder_keeps_the_user_s_files(
     mut library: impl ModelLibrary + LibraryDisk,
 ) {
     let folder = write_safetensors_folder(&mut library, "Models/Qwen2.5-0.5B-Instruct");
-    let model = library.import(&folder, at(5_000)).unwrap();
+    let model = library
+        .import(&folder, at(5_000), &gguf_abilities())
+        .unwrap();
 
     library.remove(model.path()).unwrap();
 
@@ -560,7 +644,9 @@ pub fn reconciling_marks_a_safetensors_model_whose_folder_is_gone_as_missing(
     mut library: impl ModelLibrary + LibraryDisk,
 ) {
     let folder = write_safetensors_folder(&mut library, "Drive/Qwen2.5-0.5B-Instruct");
-    let model = library.import(&folder, at(5_000)).unwrap();
+    let model = library
+        .import(&folder, at(5_000), &gguf_abilities())
+        .unwrap();
     library.delete_folder(&folder);
 
     library.reconcile().unwrap();

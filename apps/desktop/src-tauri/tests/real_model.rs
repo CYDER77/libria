@@ -13,9 +13,12 @@ use std::sync::mpsc;
 use libria_application::fakes::{
     FakeClock, FakeConversationRepository, FakeDownloadList, FakeIdGenerator, FakeModelDownloader,
 };
-use libria_desktop::{ChatWorker, MessageView, RoleView, WorkerEvents, WorkerPorts};
+use libria_application::ports::EngineDescription;
+use libria_desktop::{
+    ChatWorker, MessageView, RoleView, WorkerEvents, WorkerPorts, engines, server_program,
+};
 use libria_domain::ConversationId;
-use libria_llama::{LlamaEngine, LlamaSettings};
+use libria_llama_server::LlamaServerDescription;
 use libria_store::SqliteModelLibrary;
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -29,10 +32,11 @@ fn loaded_worker() -> (ChatWorker, ConversationId, TempDir) {
         .expect("LIBRIA_TEST_MODEL must hold the path of a GGUF chat model");
     let folder = TempDir::new().unwrap();
     let library = SqliteModelLibrary::open(&folder.path().join("libria.db")).unwrap();
-    let engine = LlamaEngine::new(LlamaSettings::default());
+    let program = server_program();
     let downloader = FakeModelDownloader::default();
     let ports = WorkerPorts {
-        engine: Box::new(engine),
+        engine: Box::new(engines(program.clone())),
+        gguf_engine: LlamaServerDescription::new(program).abilities(),
         repository: Box::new(FakeConversationRepository::default()),
         library: Box::new(library),
         clock: Box::new(FakeClock::default()),

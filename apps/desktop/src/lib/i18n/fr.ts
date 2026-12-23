@@ -210,6 +210,10 @@ export const fr: Messages = {
     unsupported_format: 'Ce n’est ni un fichier GGUF ni le dossier d’un modèle safetensors.',
     incomplete_model:
       'Ce fichier ne contient qu’une partie d’un modèle et ne peut pas discuter seul. Choisissez le fichier principal du modèle.',
+    companion_file:
+      'Ce fichier accompagne un modèle (un projecteur de vision, par exemple) et ne peut pas discuter seul. Choisissez le fichier principal du modèle.',
+    not_chat_model:
+      'Ce modèle ne discute pas : il est d’un autre genre, comme un modèle d’embeddings ou de synthèse vocale. Choisissez un modèle « chat » (instruct).',
     missing_model_file:
       'Il manque un fichier dans le dossier de ce modèle. Son nom est dans les journaux : téléchargez à nouveau le modèle.',
     unsupported_architecture:

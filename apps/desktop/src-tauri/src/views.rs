@@ -752,6 +752,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::catalogue::tests::known_architectures;
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -901,14 +902,6 @@ mod tests {
                 "next": "20",
             })
         );
-    }
-
-    fn known_architectures() -> KnownArchitectures {
-        KnownArchitectures {
-            gguf: &["qwen2"],
-            gguf_not_chat: &["bert"],
-            safetensors: &["qwen2"],
-        }
     }
 
     #[test]

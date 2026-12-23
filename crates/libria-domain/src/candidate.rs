@@ -14,7 +14,8 @@ pub enum CandidateForm {
     /// all its parts together.
     Split,
     /// Safetensors weights without some file the engine reads: the
-    /// tokenizer, the configuration, or a part of the weights.
+    /// tokenizer, the configuration, or a part of the weights. Or, as its
+    /// header tells, a GGUF file that lacks some layers of its model.
     Incomplete,
 }
 

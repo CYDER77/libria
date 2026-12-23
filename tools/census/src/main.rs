@@ -20,7 +20,7 @@ use std::process::ExitCode;
 
 use libria_application::ports::EngineDescription;
 use libria_candle::CandleDescription;
-use libria_llama::LlamaDescription;
+use libria_llama_server::{LlamaServerDescription, ServerProgram};
 use tracing_subscriber::EnvFilter;
 
 use crate::cache::Cache;
@@ -60,7 +60,7 @@ fn run() -> Result<(), CensusError> {
     let memory_bytes = options.memory_bytes.unwrap_or_else(machine_memory);
     let memory = FixedMemory(memory_bytes);
     let hub = Hub::new(Cache::new(&options.cache, options.mode))?;
-    let llama = LlamaDescription::new();
+    let llama = LlamaServerDescription::new(installed_server()?);
     let candle = CandleDescription::new();
     let judges = Judges {
         gguf: &llama,
@@ -79,6 +79,15 @@ fn run() -> Result<(), CensusError> {
         unread,
     };
     write_out(&census, &options.output)
+}
+
+/// The llama.cpp server `just fetch-engine` installed, which the app runs
+/// too. An error when there is none: it judges the chat templates, and none
+/// would pass.
+fn installed_server() -> Result<ServerProgram, CensusError> {
+    let engines = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engines/installed");
+    ServerProgram::installed(&engines, ServerProgram::DEFAULT_VARIANT)
+        .map_err(|error| CensusError::file(&engines, &error))
 }
 
 /// The text of the file at `path`.

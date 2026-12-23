@@ -4,8 +4,10 @@ use std::path::Path;
 
 use libria_application::ports::{LibraryError, ModelLibrary};
 use libria_domain::{
-    LocalModel, ModelFormat, ModelOrigin, ModelPackage, RemotePackage, RepositoryId, Timestamp,
+    EngineAbilities, HeaderFacts, LocalModel, ModelFormat, ModelOrigin, ModelPackage,
+    RemotePackage, RepositoryId, Timestamp,
 };
+use libria_gguf::{HeaderReading, read_header};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::database;
@@ -16,8 +18,8 @@ use crate::files::{self, MODEL_FILES};
 /// conversations, so the list outlives the app: GGUF files and
 /// safetensors folders, with the files of each downloaded one. The files
 /// themselves stay where they are; this adapter reads an imported file's
-/// first bytes, or an imported folder's file names, and deletes the files
-/// it downloaded when their model is removed.
+/// header, or an imported folder's file names, and deletes the files it
+/// downloaded when their model is removed.
 ///
 /// It holds a connection of its own to the file. Like the conversation
 /// repository, it may move to another thread but is used by one thread at
@@ -130,6 +132,7 @@ impl SqliteModelLibrary {
         &mut self,
         path: &Path,
         added_at: Timestamp,
+        gguf_engine: &EngineAbilities,
     ) -> Result<LocalModel, LibraryError> {
         if let Some(model) = self.find(path)? {
             return Ok(model);
@@ -138,7 +141,7 @@ impl SqliteModelLibrary {
         let (format, size_bytes) = if metadata.is_dir() {
             (ModelFormat::Safetensors, check_model_folder(path)?)
         } else {
-            (ModelFormat::Gguf, check_model_file(path)?)
+            (ModelFormat::Gguf, check_model_file(path, gguf_engine)?)
         };
         let model = LocalModel::imported(path, size_bytes, format, added_at)
             .map_err(|_| LibraryError::FileNotFound)?;
@@ -184,8 +187,13 @@ impl ModelLibrary for SqliteModelLibrary {
         }
     }
 
-    fn import(&mut self, path: &Path, added_at: Timestamp) -> Result<LocalModel, LibraryError> {
-        self.add_imported(path, added_at)
+    fn import(
+        &mut self,
+        path: &Path,
+        added_at: Timestamp,
+        gguf_engine: &EngineAbilities,
+    ) -> Result<LocalModel, LibraryError> {
+        self.add_imported(path, added_at, gguf_engine)
     }
 
     fn reconcile(&mut self) -> Result<(), LibraryError> {
@@ -206,25 +214,47 @@ fn find(connection: &Connection, path: &Path) -> Result<Option<LocalModel>, Stor
         .transpose()
 }
 
-/// Checks that `path` is a file that can be read and starts like a model
-/// file, and gives its size. The format is told by the file's first
-/// bytes, never by its name.
-fn check_model_file(path: &Path) -> Result<u64, LibraryError> {
-    let file = File::open(path).map_err(|_| LibraryError::FileNotFound)?;
+/// Checks that `path` is a file that can be read and holds a GGUF model
+/// `gguf_engine` can chat with, as far as its header tells, and gives its
+/// size. The format is told by the file's content, never by its name.
+fn check_model_file(path: &Path, gguf_engine: &EngineAbilities) -> Result<u64, LibraryError> {
+    let mut file = File::open(path).map_err(|_| LibraryError::FileNotFound)?;
     let metadata = file.metadata().map_err(|_| LibraryError::FileNotFound)?;
     // A folder opens on some systems, but is no model file.
     if !metadata.is_file() {
         return Err(LibraryError::FileNotFound);
     }
-    let mut start = Vec::with_capacity(ModelFormat::SIGNATURE_LEN);
-    // `take` stops at the signature's length; a shorter file simply gives
-    // fewer bytes, which no format starts with.
-    file.take(ModelFormat::SIGNATURE_LEN as u64)
-        .read_to_end(&mut start)
-        .map_err(|_| LibraryError::FileNotFound)?;
-    match ModelFormat::from_signature(&start) {
-        Some(_) => Ok(metadata.len()),
-        None => Err(LibraryError::UnsupportedFormat),
+    match gguf_header(&mut file)?.refusal(gguf_engine) {
+        Some(reason) => Err(LibraryError::Unusable(reason)),
+        None => Ok(metadata.len()),
+    }
+}
+
+/// How much of a file is read first to find its header, in bytes: all of a
+/// small model's.
+const FIRST_PIECE: u64 = 1024 * 1024;
+
+/// What the header of the GGUF file `file` says, read from its start a
+/// piece at a time: how long a header is, only reading it tells.
+fn gguf_header(file: &mut File) -> Result<HeaderFacts, LibraryError> {
+    let mut start = Vec::new();
+    let mut wanted = FIRST_PIECE;
+    loop {
+        let read = file
+            .take(wanted)
+            .read_to_end(&mut start)
+            .map_err(|_| LibraryError::FileNotFound)?;
+        match read_header(&start) {
+            Ok(HeaderReading::Facts(facts)) => return Ok(facts),
+            // As much again as there is, to get there in a few steps.
+            Ok(HeaderReading::MoreNeeded(more)) if read > 0 => {
+                wanted = more.max(start.len() as u64);
+            }
+            // The file ended before its header did, or it is no GGUF file.
+            Ok(HeaderReading::MoreNeeded(_)) | Err(_) => {
+                return Err(LibraryError::UnsupportedFormat);
+            }
+        }
     }
 }
 

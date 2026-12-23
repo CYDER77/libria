@@ -10,11 +10,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use libria_application::fakes::{gguf_abilities, gguf_chat_header};
 use libria_application::ports::{ConversationRepository, LibraryError, ModelLibrary};
 use libria_domain::{
     Conversation, ConversationId, GitBlobSha1, LocalModel, ModelFile, ModelFormat, ModelPackage,
     RemotePackage, RepositoryId, Sha256, Timestamp,
 };
+use libria_gguf::test_support::GgufBytes;
 use libria_store::{SqliteConversationRepository, SqliteModelLibrary};
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -83,10 +85,19 @@ fn downloaded_folder(path: impl Into<PathBuf>) -> LocalModel {
     LocalModel::downloaded(path, source, None, at(1_500)).unwrap()
 }
 
-/// Writes a small GGUF file at `path`, its folders made as needed.
+/// Writes a small chat model's GGUF file at `path`, its folders made as
+/// needed.
 fn write_gguf(path: &Path) {
+    write_gguf_with_vocabulary(path, 3);
+}
+
+/// The same, with a vocabulary of `words` words of 100 bytes.
+fn write_gguf_with_vocabulary(path: &Path, words: usize) {
+    let word = "a".repeat(100);
+    let header = GgufBytes::saying(&gguf_chat_header())
+        .texts("tokenizer.ggml.tokens", &vec![word.as_str(); words]);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, b"GGUF\x03\x00\x00\x00 and the rest").unwrap();
+    fs::write(path, header.build()).unwrap();
 }
 
 #[test]
@@ -96,7 +107,9 @@ fn reopening_the_file_gives_back_the_same_library() {
     write_gguf(&model_file);
     let mut library = open(&path);
     library.add(&downloaded("/models/qwen.gguf")).unwrap();
-    library.import(&model_file, at(2_000)).unwrap();
+    library
+        .import(&model_file, at(2_000), &gguf_abilities())
+        .unwrap();
     library.add(&downloaded_folder("/models/Qwen")).unwrap();
     library.reconcile().unwrap();
     let listed = library.list().unwrap();
@@ -130,10 +143,29 @@ fn importing_a_folder_that_holds_no_model_is_unsupported() {
     let mut library = open(&path);
 
     assert_eq!(
-        library.import(folder.path(), at(0)),
+        library.import(folder.path(), at(0), &gguf_abilities()),
         Err(LibraryError::UnsupportedFormat)
     );
     assert_eq!(library.list(), Ok(vec![]));
+}
+
+#[test]
+fn a_file_whose_header_takes_megabytes_is_read_to_its_end() {
+    // As real ones do, for their vocabulary; the layers come after it.
+    let (folder, path) = database_file();
+    let whole = folder.path().join("whole.gguf");
+    write_gguf_with_vocabulary(&whole, 50_000);
+    let cut = folder.path().join("cut.gguf");
+    let content = fs::read(&whole).unwrap();
+    fs::write(&cut, &content[..content.len() - 1]).unwrap();
+    let mut library = open(&path);
+
+    let imported = library.import(&whole, at(0), &gguf_abilities()).unwrap();
+    let refused = library.import(&cut, at(0), &gguf_abilities());
+
+    assert_eq!(imported.size_bytes(), content.len() as u64);
+    assert!(content.len() > 5_000_000);
+    assert_eq!(refused, Err(LibraryError::UnsupportedFormat));
 }
 
 #[test]
@@ -226,6 +258,10 @@ fn a_database_failure_in_any_call_is_a_storage_failure() {
     assert!(is_storage_failure(
         library.remove(Path::new("/models/qwen.gguf"))
     ));
-    assert!(is_storage_failure(library.import(&model_file, at(0))));
+    assert!(is_storage_failure(library.import(
+        &model_file,
+        at(0),
+        &gguf_abilities()
+    )));
     assert!(is_storage_failure(library.reconcile()));
 }

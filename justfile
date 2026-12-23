@@ -9,7 +9,7 @@ fmt:
     cargo fmt --all --check
 
 # Features checked by `lint` and `test`. Not `--all-features`: the GPU
-# features of libria-llama (cuda, vulkan) need toolkits most machines lack.
+# features of libria-candle (cuda, metal) need toolkits most machines lack.
 features := "libria-application/test-support"
 
 # Run clippy on all crates and targets, treating every warning as an error.
@@ -21,17 +21,13 @@ lint:
 test:
     cargo test --workspace --features {{features}}
 
-# The model's path is read from LIBRIA_TEST_MODEL (crates/libria-llama/README.md
-# suggests one). Extra arguments go to the libria-llama run only:
-# `just test-model --features vulkan`. The desktop run uses the CPU build.
-# llama-server is the one `just fetch-engine` installed, Vulkan unless
-# LIBRIA_TEST_ENGINE names another variant; two at a time, as each takes
-# every core.
+# The model's path is read from LIBRIA_TEST_MODEL
+# (crates/libria-llama-server/README.md suggests one). llama-server is the
+# usual variant unless LIBRIA_ENGINE names another; two at a time, as each
+# takes every core.
 # Run the tests that need a real GGUF chat model.
-test-model *cargo_args:
-    @test -n "${LIBRIA_TEST_MODEL:-}" || { echo "Set LIBRIA_TEST_MODEL to the path of a GGUF chat model (see crates/libria-llama/README.md)." >&2; exit 1; }
-    @ls engines/installed/*/"${LIBRIA_TEST_ENGINE:-vulkan}.sha256" >/dev/null 2>&1 || { echo "Install llama-server first: just fetch-engine ${LIBRIA_TEST_ENGINE:-}" >&2; exit 1; }
-    cargo test -p libria-llama --test contract {{cargo_args}} -- --ignored
+test-model: engine
+    @test -n "${LIBRIA_TEST_MODEL:-}" || { echo "Set LIBRIA_TEST_MODEL to the path of a GGUF chat model (see crates/libria-llama-server/README.md)." >&2; exit 1; }
     cargo test -p libria-llama-server --test real_server -- --ignored --test-threads=2
     cargo test -p libria-desktop --test real_model -- --ignored
 
@@ -47,7 +43,7 @@ test-safetensors *cargo_args:
 # Both models' paths, as the two recipes above read them. In a development
 # build, like `just dev`: the workspace optimises candle even there.
 # Run the desktop test that chats with a GGUF model, then a safetensors one.
-test-both-formats:
+test-both-formats: engine
     @test -n "${LIBRIA_TEST_MODEL:-}" -a -n "${LIBRIA_TEST_SAFETENSORS_MODEL:-}" || { echo "Set LIBRIA_TEST_MODEL to a GGUF chat model and LIBRIA_TEST_SAFETENSORS_MODEL to a safetensors model's folder." >&2; exit 1; }
     cargo test -p libria-desktop --test both_formats -- --ignored
 
@@ -62,7 +58,7 @@ test-hub:
 # memory (tools/census/README.md). Not part of `ci`: the first run needs the
 # network, for a few minutes. Writes docs/compat/census-<date>.md and .csv.
 # Count how many of the hub's most downloaded models LibrIA can run.
-census *args:
+census *args: engine
     cargo run -p libria-census -- {{args}}
 
 # The build of llama.cpp is pinned in engines/llama-server.toml. Without a
@@ -71,6 +67,16 @@ census *args:
 # Download, verify and install the llama-server that runs GGUF models.
 fetch-engine *variant:
     cargo run -p libria-engine -- fetch {{variant}}
+
+# The variant of llama-server the app runs: LIBRIA_ENGINE, or the usual one
+# of this system (`ServerProgram::DEFAULT_VARIANT`).
+engine_variant := env("LIBRIA_ENGINE", if os() == "macos" { "metal" } else { "vulkan" })
+
+# Done by every recipe that runs the app or the engine, never by `ci`, which
+# needs none. A new pin is newer than what was installed before it.
+# Install llama-server when it is missing or older than its pin.
+engine:
+    @test engines/installed/{{os()}}-{{arch()}}/{{engine_variant}}.sha256 -nt engines/llama-server.toml || just fetch-engine {{engine_variant}}
 
 # For a machine no official archive fits. Needs git, cmake, a C++ compiler
 # and the variant's own toolkit (CUDA, or the Vulkan SDK); takes minutes.
@@ -102,14 +108,15 @@ web: web-deps
     cd {{web_dir}} && npm run check && npm test && npm run build
 
 # Start the desktop app; the frontend reloads on save, Rust rebuilds on save.
-dev: web-deps
+dev: web-deps engine
     cd {{web_dir}} && npm run tauri dev
 
 # The executable lands in target/release/libria. No installer is made yet
-# (bundle.active is false in tauri.conf.json). Unlike `dev`, this build
-# applies the window's Content Security Policy.
+# (bundle.active is false in tauri.conf.json): the executable runs the
+# llama-server installed in this folder. Unlike `dev`, this build applies the
+# window's Content Security Policy.
 # Build the desktop app for release: optimised, with the frontend embedded.
-build: web-deps
+build: web-deps engine
     cd {{web_dir}} && npm run tauri build
 
 # Everything a change must pass before it is committed.

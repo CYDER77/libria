@@ -13,7 +13,7 @@ libria-domain.workspace = true
 # repositories the app lists, with the app's own filters.
 libria-hub.workspace = true
 # What each engine runs, and its check of a chat template.
-libria-llama.workspace = true
+libria-llama-server.workspace = true
 libria-candle.workspace = true
 # The hub's answers that the catalogue port does not give (chat template,
 # configuration, tensor types), asked once and kept on disk. Blocking: the

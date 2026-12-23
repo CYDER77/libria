@@ -71,6 +71,13 @@ impl Message {
         })
     }
 
+    /// The same message with `text` after its own, a blank line between.
+    pub fn followed_by(mut self, text: &str) -> Self {
+        self.text.push_str("\n\n");
+        self.text.push_str(text);
+        self
+    }
+
     /// Who wrote the message.
     pub fn role(&self) -> Role {
         self.role
@@ -97,6 +104,16 @@ mod tests {
 
         assert_eq!(message.role(), Role::User);
         assert_eq!(message.text(), "Hello");
+    }
+
+    #[test]
+    fn a_message_followed_by_another_text_says_both_a_blank_line_apart() {
+        let message = Message::new(Role::User, "Hello").unwrap();
+
+        assert_eq!(
+            message.followed_by("Are you there?"),
+            Message::new(Role::User, "Hello\n\nAre you there?").unwrap()
+        );
     }
 
     #[test]

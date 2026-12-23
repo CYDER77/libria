@@ -3,9 +3,9 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use libria_application::ports::EngineDescription;
-use libria_domain::{ChatTemplate, EngineAbilities, ModelFormat};
+use libria_domain::{ChatTemplate, EngineAbilities};
 
-use crate::capabilities::capabilities;
+use crate::capabilities::abilities;
 use crate::tied_child::TiedChild;
 use crate::{ServerProgram, command};
 
@@ -45,19 +45,7 @@ impl LlamaServerDescription {
 
 impl EngineDescription for LlamaServerDescription {
     fn abilities(&self) -> EngineAbilities {
-        let capabilities = capabilities();
-        // In the order of their numbers, as llama.cpp lists them.
-        let mut tensor_types: Vec<_> = capabilities.tensor_types.iter().collect();
-        tensor_types.sort_by_key(|(_, number)| **number);
-        EngineAbilities {
-            format: ModelFormat::Gguf,
-            engine: format!("llama.cpp {} (llama-server)", capabilities.build),
-            chat_architectures: capabilities.chat_architectures.clone(),
-            not_chat_architectures: capabilities.not_chat_architectures.clone(),
-            tensor_types: tensor_types.into_iter().map(|(n, _)| n.clone()).collect(),
-            // GGUF files hold their compressed types themselves.
-            quantization_methods: Vec::new(),
-        }
+        abilities()
     }
 
     /// Whether the server's template engine reads the template and lays out

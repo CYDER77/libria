@@ -52,4 +52,4 @@ A task of its own, never automatic (ADR 0002).
    `not_chat_architectures` for encoders, embeddings, speech, OCR, decision
    models, drafts and text diffusion. A test fails until the list is empty.
 5. `just fetch-engine`, `just ci`, then `just test-model`, also with
-   `LIBRIA_TEST_ENGINE=cpu`.
+   `LIBRIA_ENGINE=cpu`.

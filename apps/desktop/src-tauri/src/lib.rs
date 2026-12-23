@@ -18,7 +18,7 @@ mod worker;
 pub use catalogue::{Catalogue, KnownArchitectures};
 pub use error_code::ErrorCode;
 pub use startup::StartupError;
-pub use system::{engines, startup_environment};
+pub use system::{engines, server_program, startup_environment};
 pub use views::{
     ArchitectureView, ChecksumView, ConversationSummaryView, ConversationView, DOWNLOADS_EVENT,
     DownloadRequestView, DownloadStateView, DownloadView, FailureView, FileChoiceView, FormatView,
@@ -31,8 +31,11 @@ pub use worker::{ChatWorker, Shutdown, WorkerEvents, WorkerPorts};
 use std::sync::Arc;
 use std::time::Duration;
 
+use libria_application::ports::EngineDescription;
 use libria_application::queue::StateChange;
+use libria_candle::CandleDescription;
 use libria_hub::{HubCatalog, HubClient, HubDownloader, HubOptions};
+use libria_llama_server::LlamaServerDescription;
 use tauri::{App, AppHandle, Emitter, Manager, RunEvent};
 
 use crate::startup::StartupReport;
@@ -128,6 +131,8 @@ fn start_worker(app: &App) -> Result<ChatWorker, StartupError> {
         &mut downloader(),
         &mut storage.downloads,
     );
+    let server = server_program();
+    let gguf_engine = LlamaServerDescription::new(server.clone()).abilities();
     let pages = HubCatalog::new(client.clone());
     app.manage(Arc::new(Catalogue::new(
         HubCatalog::new(client.clone()),
@@ -135,13 +140,13 @@ fn start_worker(app: &App) -> Result<ChatWorker, StartupError> {
         downloader(),
         move |repository| pages.page_url(repository),
         KnownArchitectures {
-            gguf: libria_llama::SUPPORTED_ARCHITECTURES,
-            gguf_not_chat: libria_llama::NOT_CHAT_ARCHITECTURES,
-            safetensors: libria_candle::SUPPORTED_ARCHITECTURES,
+            gguf: gguf_engine.clone(),
+            safetensors: CandleDescription::new().abilities(),
         },
     )));
     let ports = WorkerPorts {
-        engine: Box::new(engines()),
+        engine: Box::new(engines(server)),
+        gguf_engine,
         repository: Box::new(storage.conversations),
         library: Box::new(storage.library),
         clock: Box::new(SystemClock),

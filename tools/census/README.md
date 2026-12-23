@@ -39,7 +39,7 @@ code needs no network and judges the same facts: `--offline` makes sure of
 it. A failed request is tried again, after the wait the hub asks for when
 it rate-limits.
 
-The engines' abilities come from their own crates (`LlamaDescription`,
+The engines' abilities come from their own crates (`LlamaServerDescription`,
 `CandleDescription`): the architectures, tensor types and compressions
 they know, and the check each makes of a chat template when a model loads.
 

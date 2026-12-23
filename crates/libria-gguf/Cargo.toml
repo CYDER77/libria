@@ -1,0 +1,21 @@
+[package]
+name = "libria-gguf"
+description = "Reads what the header of a GGUF model file says, from its first bytes. Pure parsing, no I/O."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Exposes the builder of GGUF headers (module `test_support`), so that the
+# crates that read model files can test with small made-up ones.
+test-support = []
+
+[dependencies]
+# The facts read are the domain's: the rule that judges a model by them is
+# there.
+libria-domain.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

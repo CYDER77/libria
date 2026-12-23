@@ -12,8 +12,8 @@ use crate::{
 pub struct EngineAbilities {
     /// The format of the models it runs.
     pub format: ModelFormat,
-    /// Its name and version, for reports: "llama.cpp (llama-cpp-2
-    /// 0.1.161)".
+    /// Its name and version, for reports: "llama.cpp b13368
+    /// (llama-server)".
     pub engine: String,
     /// The architectures of the chat models it runs, as the models name
     /// them (`general.architecture` in GGUF, `model_type` in safetensors).
@@ -26,6 +26,21 @@ pub struct EngineAbilities {
     /// The methods of compressed safetensors weights it reads, as a
     /// model's `quantization_config` names them (`quant_method`).
     pub quantization_methods: Vec<String>,
+}
+
+impl EngineAbilities {
+    /// Why the engine cannot chat with a model of `architecture`, in its
+    /// format, or `None` when it can.
+    pub(crate) fn refusal_of(&self, architecture: &str) -> Option<Reason> {
+        let named = |list: &[String]| list.iter().any(|name| name == architecture);
+        if named(&self.chat_architectures) {
+            None
+        } else if named(&self.not_chat_architectures) {
+            Some(Reason::NotChatModel(architecture.to_owned()))
+        } else {
+            Some(Reason::UnknownArchitecture(architecture.to_owned()))
+        }
+    }
 }
 
 /// What is known of a model's chat template, once the engine that would
@@ -136,15 +151,12 @@ fn architecture(facts: &ModelFacts, engine: &EngineAbilities) -> Outcome {
         return Outcome::NotKnown(MissingFact::Architecture);
     };
     // An engine of another format knows none of the model's architectures.
-    let same_format = facts.candidate.format() == engine.format;
-    let named = |list: &[String]| same_format && list.contains(architecture);
-    if named(&engine.chat_architectures) {
-        Outcome::Passes
-    } else if named(&engine.not_chat_architectures) {
-        Outcome::Fails(Reason::NotChatModel(architecture.clone()))
+    let refusal = if facts.candidate.format() == engine.format {
+        engine.refusal_of(architecture)
     } else {
-        Outcome::Fails(Reason::UnknownArchitecture(architecture.clone()))
-    }
+        Some(Reason::UnknownArchitecture(architecture.clone()))
+    };
+    refusal.map_or(Outcome::Passes, Outcome::Fails)
 }
 
 /// Whether the engine reads the safetensors weights' compression.

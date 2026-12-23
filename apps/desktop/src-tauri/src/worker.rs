@@ -29,7 +29,7 @@ use libria_application::ports::{
 use libria_application::queue::{GenerationQueue, StateChange};
 use libria_application::use_cases::{self, ReplyJob, WrittenReply};
 use libria_domain::{
-    ConversationId, DownloadProgress, GenerationParams, LocalModel, RemotePackage,
+    ConversationId, DownloadProgress, EngineAbilities, GenerationParams, LocalModel, RemotePackage,
 };
 
 use crate::error_code::code_of;
@@ -197,6 +197,9 @@ impl ReplyListener for Waiter {
 pub struct WorkerPorts {
     /// Loads models and writes replies.
     pub engine: Box<dyn InferenceEngine + Send>,
+    /// What the engine of GGUF models can run: a file to import that holds
+    /// something else is refused.
+    pub gguf_engine: EngineAbilities,
     /// Keeps the conversations.
     pub repository: Box<dyn ConversationRepository + Send>,
     /// Keeps the list of model files.
@@ -246,6 +249,7 @@ impl ChatWorker {
     pub fn spawn(ports: WorkerPorts, events: WorkerEvents) -> io::Result<Self> {
         let WorkerPorts {
             engine,
+            gguf_engine,
             repository,
             library,
             clock,
@@ -268,6 +272,7 @@ impl ChatWorker {
         let coordinator = Coordinator {
             repository,
             library,
+            gguf_engine,
             clock,
             ids,
             queue: GenerationQueue::new(),
@@ -443,6 +448,8 @@ impl ChatWorker {
 struct Coordinator {
     repository: Box<dyn ConversationRepository + Send>,
     library: Box<dyn ModelLibrary + Send>,
+    /// What a GGUF file to import is checked against.
+    gguf_engine: EngineAbilities,
     clock: Box<dyn Clock + Send>,
     ids: Box<dyn IdGenerator + Send>,
     queue: GenerationQueue<Waiter>,
@@ -588,8 +595,13 @@ impl Coordinator {
     }
 
     fn import_model(&mut self, path: &Path) -> Result<LocalModelView, ErrorCode> {
-        let model = use_cases::import_local_file(self.library.as_mut(), self.clock.as_ref(), path)
-            .map_err(code_of)?;
+        let model = use_cases::import_local_file(
+            self.library.as_mut(),
+            &self.gguf_engine,
+            self.clock.as_ref(),
+            path,
+        )
+        .map_err(code_of)?;
         Ok(LocalModelView::from(&model))
     }
 
@@ -841,7 +853,7 @@ mod tests {
     use libria_application::downloads::DownloadKey;
     use libria_application::fakes::{
         FakeClock, FakeConversationRepository, FakeDownloadList, FakeEngine, FakeIdGenerator,
-        FakeModelDownloader, FakeModelLibrary,
+        FakeModelDownloader, FakeModelLibrary, gguf_abilities, gguf_chat_header,
     };
     use libria_application::ports::{
         DownloadError, DownloadList, DownloadOutcome, InferenceError, ModelLibrary,
@@ -849,8 +861,8 @@ mod tests {
     };
     use libria_application::queue::GenerationState;
     use libria_domain::{
-        DownloadProgress, GenerationParams, Message, ModelDescriptor, ModelFile, ModelFormat,
-        ModelPackage, RemoteFile, RepositoryId, Sha256, Timestamp,
+        DownloadProgress, GenerationParams, HeaderFacts, Message, ModelDescriptor, ModelFile,
+        ModelFormat, ModelPackage, RemoteFile, RepositoryId, Sha256, Timestamp,
     };
     use libria_store::{SqliteConversationRepository, SqliteModelLibrary};
     use tempfile::TempDir;
@@ -934,6 +946,7 @@ mod tests {
     ) -> WorkerPorts {
         WorkerPorts {
             engine: Box::new(engine),
+            gguf_engine: gguf_abilities(),
             repository: Box::new(repository),
             library: Box::new(library),
             clock: Box::new(FakeClock::default()),
@@ -1498,6 +1511,28 @@ mod tests {
             worker.load_model(not_a_model()),
             Err(ErrorCode::ModelNotInLibrary)
         );
+    }
+
+    #[test]
+    fn importing_a_model_that_does_not_chat_says_so_and_does_not_keep_it() {
+        let path = PathBuf::from("/home/me/Downloads/embeddings.gguf");
+        let header = HeaderFacts {
+            architecture: Some("bert".to_owned()),
+            ..gguf_chat_header()
+        };
+        let library = library().with_gguf_model(&path, &header, 64);
+        let ports = ports(
+            FakeEngine::default(),
+            FakeConversationRepository::default(),
+            library,
+        );
+        let worker = ChatWorker::spawn(ports, WorkerEvents::default()).unwrap();
+
+        assert_eq!(
+            worker.import_model(path.clone()),
+            Err(ErrorCode::NotChatModel)
+        );
+        assert_eq!(worker.load_model(path), Err(ErrorCode::ModelNotInLibrary));
     }
 
     #[test]

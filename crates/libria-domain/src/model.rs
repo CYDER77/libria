@@ -21,24 +21,7 @@ pub enum ModelFormat {
     Safetensors,
 }
 
-/// The four bytes every GGUF file starts with.
-const GGUF_SIGNATURE: &[u8] = b"GGUF";
-
 impl ModelFormat {
-    /// How many bytes from the start of a file [`Self::from_signature`]
-    /// needs to tell its format.
-    pub const SIGNATURE_LEN: usize = GGUF_SIGNATURE.len();
-
-    /// The format of a single-file model that starts with `first_bytes`, or
-    /// `None` when no supported format starts that way. The format is told
-    /// by these bytes, never by the file's extension, which anyone can
-    /// change. It is never [`Self::Safetensors`], whose models are folders.
-    pub fn from_signature(first_bytes: &[u8]) -> Option<Self> {
-        first_bytes
-            .starts_with(GGUF_SIGNATURE)
-            .then_some(Self::Gguf)
-    }
-
     /// The format of a model that is a folder holding files named `names`,
     /// or `None` when it does not look like a model: it is
     /// [`Self::Safetensors`] when it holds `config.json` and its weights,
@@ -154,29 +137,6 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_starts_with_the_gguf_signature_is_gguf() {
-        assert_eq!(
-            ModelFormat::from_signature(b"GGUF\x03\x00\x00\x00"),
-            Some(ModelFormat::Gguf)
-        );
-        assert_eq!(
-            ModelFormat::from_signature(b"GGUF"),
-            Some(ModelFormat::Gguf)
-        );
-    }
-
-    #[test]
-    fn a_file_that_starts_otherwise_or_too_short_has_no_known_format() {
-        for first_bytes in [&b"PK\x03\x04"[..], b"gguf", b"GGU", b""] {
-            assert_eq!(
-                ModelFormat::from_signature(first_bytes),
-                None,
-                "{first_bytes:?}"
-            );
-        }
-    }
-
-    #[test]
     fn a_folder_with_a_configuration_and_safetensors_weights_is_safetensors() {
         let single = ["config.json", "model.safetensors", "tokenizer.json"];
         let split = [
@@ -211,15 +171,5 @@ mod tests {
                 "{names:?}"
             );
         }
-    }
-
-    #[test]
-    fn the_first_signature_len_bytes_of_a_file_are_enough_to_tell_its_format() {
-        let start_of_file = b"GGUF\x03\x00\x00\x00\x2a\x00";
-
-        assert_eq!(
-            ModelFormat::from_signature(&start_of_file[..ModelFormat::SIGNATURE_LEN]),
-            Some(ModelFormat::Gguf)
-        );
     }
 }

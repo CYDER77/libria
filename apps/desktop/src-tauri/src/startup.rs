@@ -197,7 +197,7 @@ mod tests {
     use std::fs;
 
     use libria_application::fakes::{
-        FakeClock, FakeDownloadList, FakeModelDownloader, FakeModelLibrary,
+        FakeClock, FakeDownloadList, FakeModelDownloader, FakeModelLibrary, gguf_abilities,
     };
     use libria_application::ports::{
         ConversationRepository, DownloadList, ModelLibrary, SavedDownload,
@@ -323,6 +323,7 @@ mod tests {
             .import(
                 Path::new("/home/me/kept.gguf"),
                 Timestamp::from_unix_millis(0),
+                &gguf_abilities(),
             )
             .unwrap();
         let gone = LocalModel::imported(

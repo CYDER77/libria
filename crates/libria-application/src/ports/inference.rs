@@ -62,6 +62,15 @@ pub enum InferenceError {
     /// model it goes with. It cannot write a reply on its own.
     #[error("the model file holds only part of a model")]
     IncompleteModel,
+    /// The file goes with a model, such as a vision projector, which only
+    /// lets the model it goes with see images. It cannot chat on its own.
+    #[error("the file goes with a model and is none itself")]
+    CompanionFile,
+    /// The file holds a model of another kind than chat models: one that
+    /// turns texts into numbers, speaks, draws, drafts for another model...
+    /// Holds its architecture as the file names it.
+    #[error("the architecture {0:?} is not that of a chat model")]
+    NotChatModel(String),
     /// The model is a folder that lacks a file it needs. Holds the file's
     /// name within the folder, such as `tokenizer.json` or one part of
     /// the weights, so that the user can be told which one.

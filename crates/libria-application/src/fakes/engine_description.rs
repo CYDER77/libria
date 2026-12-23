@@ -1,6 +1,30 @@
-use libria_domain::{ChatTemplate, EngineAbilities};
+use libria_domain::{CandidateForm, ChatTemplate, EngineAbilities, HeaderFacts, ModelFormat};
 
 use crate::ports::EngineDescription;
+
+/// What a small engine of GGUF models can run: Qwen2 models, those of
+/// [`gguf_chat_header`]. It knows "bert" and "clip" as no chat models.
+pub fn gguf_abilities() -> EngineAbilities {
+    let strings = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
+    EngineAbilities {
+        format: ModelFormat::Gguf,
+        engine: "fake engine".to_owned(),
+        chat_architectures: strings(&["qwen2"]),
+        not_chat_architectures: strings(&["bert", "clip"]),
+        tensor_types: strings(&["Q4_K"]),
+        quantization_methods: Vec::new(),
+    }
+}
+
+/// The header of a GGUF chat model that the engine of [`gguf_abilities`]
+/// runs.
+pub fn gguf_chat_header() -> HeaderFacts {
+    HeaderFacts {
+        form: CandidateForm::Model,
+        architecture: Some("qwen2".to_owned()),
+        chat_template: Some(ChatTemplate::new("{{ messages }}")),
+    }
+}
 
 /// A description of an engine with the abilities a test gives it. It
 /// accepts a chat template that lays out the conversation, one that reads
@@ -40,26 +64,13 @@ impl EngineDescription for FakeEngineDescription {
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::ModelFormat;
-
     use super::*;
-
-    fn abilities() -> EngineAbilities {
-        EngineAbilities {
-            format: ModelFormat::Gguf,
-            engine: "fake engine".to_owned(),
-            chat_architectures: vec!["qwen2".to_owned()],
-            not_chat_architectures: vec!["bert".to_owned()],
-            tensor_types: vec!["Q4_K".to_owned()],
-            quantization_methods: Vec::new(),
-        }
-    }
 
     mod contract {
         use super::*;
 
         crate::engine_description_contract!(
-            || FakeEngineDescription::new(abilities()),
+            || FakeEngineDescription::new(gguf_abilities()),
             ModelFormat::Gguf
         );
     }
@@ -67,11 +78,11 @@ mod tests {
     #[test]
     fn a_template_the_test_names_is_refused() {
         let source = "{% for message in messages %}{{ message.content }}{% endfor %}";
-        let description = FakeEngineDescription::new(abilities()).refusing(source);
+        let description = FakeEngineDescription::new(gguf_abilities()).refusing(source);
 
         assert!(!description.accepts_chat_template(&ChatTemplate::new(source)));
         assert!(
-            FakeEngineDescription::new(abilities())
+            FakeEngineDescription::new(gguf_abilities())
                 .accepts_chat_template(&ChatTemplate::new(source))
         );
     }

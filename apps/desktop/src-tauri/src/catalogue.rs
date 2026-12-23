@@ -10,7 +10,7 @@ use libria_application::ports::{
     ModelCatalog, ModelDownloader, PageCursor, PageRequest, SystemMemory,
 };
 use libria_application::use_cases;
-use libria_domain::{ModelFormat, RepositoryId};
+use libria_domain::{EngineAbilities, ModelFormat, RepositoryId};
 
 use crate::error_code::code_of;
 use crate::{ErrorCode, FormatView, RepositoryFilesView, SearchPageView, SupportView};
@@ -25,30 +25,30 @@ const PAGE_SIZE: NonZeroUsize = match NonZeroUsize::new(20) {
 /// Gives the address of a repository's page on the catalogue's site.
 type PageAddress = Box<dyn Fn(&RepositoryId) -> String + Send + Sync>;
 
-/// The architectures the engines of this version of LibrIA know, which
-/// tell, before a download, whether LibrIA can chat with a model of the
-/// catalogue. Each engine's crate gives its own lists.
-#[derive(Debug, Clone, Copy)]
+/// What the engines of this version of LibrIA can run, which tells, before
+/// a download, whether LibrIA can chat with a model of the catalogue. Each
+/// engine's crate describes its own.
+#[derive(Debug, Clone)]
 pub struct KnownArchitectures {
-    /// Those of the GGUF chat models llama.cpp runs.
-    pub gguf: &'static [&'static str],
-    /// Those llama.cpp knows that are no chat models.
-    pub gguf_not_chat: &'static [&'static str],
-    /// Those of the safetensors models candle runs.
-    pub safetensors: &'static [&'static str],
+    /// What llama.cpp runs.
+    pub gguf: EngineAbilities,
+    /// What candle runs.
+    pub safetensors: EngineAbilities,
 }
 
 impl KnownArchitectures {
     /// What LibrIA can do with a model of `architecture` in `format`: an
-    /// architecture neither list names is one this version does not run.
+    /// architecture its engine does not name is one this version does not
+    /// run.
     pub fn support(&self, format: ModelFormat, architecture: &str) -> SupportView {
-        let (runs, not_chat) = match format {
-            ModelFormat::Gguf => (self.gguf, self.gguf_not_chat),
-            ModelFormat::Safetensors => (self.safetensors, &[][..]),
+        let engine = match format {
+            ModelFormat::Gguf => &self.gguf,
+            ModelFormat::Safetensors => &self.safetensors,
         };
-        if runs.contains(&architecture) {
+        let names = |list: &[String]| list.iter().any(|name| name == architecture);
+        if names(&engine.chat_architectures) {
             SupportView::Supported
-        } else if not_chat.contains(&architecture) {
+        } else if names(&engine.not_chat_architectures) {
             SupportView::NotChat
         } else {
             SupportView::Unsupported
@@ -129,13 +129,28 @@ impl Catalogue {
 }
 
 #[cfg(test)]
-mod tests {
-    use libria_application::fakes::{FakeModelCatalog, FakeModelDownloader, FakeSystemMemory};
+pub(crate) mod tests {
+    use libria_application::fakes::{
+        FakeModelCatalog, FakeModelDownloader, FakeSystemMemory, gguf_abilities,
+    };
     use libria_application::ports::CatalogError;
     use libria_domain::{ModelFile, ModelFormat, RemoteFile, RemoteModel, Sha256};
 
     use super::*;
     use crate::views::{MemoryFitView, RemoteModelView, SupportView};
+
+    /// Engines that run Qwen 2, in both formats.
+    pub(crate) fn known_architectures() -> KnownArchitectures {
+        let gguf = gguf_abilities();
+        KnownArchitectures {
+            safetensors: EngineAbilities {
+                format: ModelFormat::Safetensors,
+                not_chat_architectures: Vec::new(),
+                ..gguf.clone()
+            },
+            gguf,
+        }
+    }
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -174,11 +189,7 @@ mod tests {
             FakeSystemMemory::with_available(10 * GIB),
             downloads,
             page_url,
-            KnownArchitectures {
-                gguf: &["qwen2", "llama"],
-                gguf_not_chat: &["bert"],
-                safetensors: &["qwen2"],
-            },
+            known_architectures(),
         )
     }
 

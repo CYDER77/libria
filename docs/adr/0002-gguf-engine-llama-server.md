@@ -495,3 +495,37 @@ points complete or correct the text above.
   The GitHub build attestations are not checked, only the SHA-256.
 - **Windows:** the Job Object is written with the `win32job` crate and
   compiles, but was never run. **macOS:** the server is not started.
+
+## What the switch showed (2026-12-23, task 4b.4)
+
+The desktop app runs GGUF models with `libria-llama-server` only;
+`libria-llama` is gone.
+
+- **The files of `models-dev/`, through the app** (its worker, its engines,
+  a 4,096-token context), answered as in the table above, in French, after
+  a short reasoning:
+
+  | File | Vulkan: load, writing | CPU: load, writing |
+  |---|---|---|
+  | Qwen3.8-27B `UD-IQ1_S` | 4.9 s, 9.9 tokens/s | 3.3 s, 5.9 tokens/s |
+  | Inkling-2-Mini `UD-IQ1_S` | 6.0 s, 19.5 tokens/s | 4.3 s, 13.5 tokens/s |
+  | Inkling-2-Mini `UD-IQ1_M` | 5.2 s, 18.9 tokens/s | 3.6 s, 14.6 tokens/s |
+
+  So did gpt-oss-20b and LFM3-Omni-2B; gpt-oss's eagle3 draft head was
+  refused as it was imported; `gemma4-coding-Q2_K` writes gibberish, as in
+  the spike. candle runs the safetensors folder.
+- **Inkling 2 loads on Vulkan with 4,096 tokens too:** what crashed the GPU
+  was the context `--fit` chose, not a context under 8,192.
+- **The first engine's place is a workaround:** the app finds the server in
+  the repository it was built from, until milestone 5.
+- **Two user messages in a row** are joined into one before the engine gets
+  them, whichever the engine, since Gemma's and Mistral's templates refuse
+  them.
+- **The census counts 150 usable GGUF repositories** of the 200 most
+  downloaded, from 120, on the same facts
+  ([report](../compat/census-2026-12-23.md)): what this decision expected.
+- **A clean build takes 69 s instead of 121** (`cargo build --workspace`),
+  and 106 s instead of 145 for the release app, on the development machine,
+  and needs neither `cmake` nor `clang`.
+- **The companion check is one rule** (`HeaderFacts::refusal`, in the
+  domain), on a header read by `libria-gguf`, at import as at load.

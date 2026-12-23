@@ -8,7 +8,7 @@ open one or more conversations, and everything runs on your machine.
 Face, in GGUF or in safetensors (Qwen2 and Qwen2.5 so far), keeps a
 library of the models on your computer, and holds several conversations
 with one of them, kept on your disk and listed in a sidebar, in English
-or French, on the CPU (see the [changelog](CHANGELOG.md)). Read the [known
+or French (see the [changelog](CHANGELOG.md)). Read the [known
 limitations](#known-limitations) before you start.
 
 ## Quick start
@@ -20,7 +20,7 @@ macOS and Windows are untested.
 ### 1. Prerequisites
 
 ```sh
-sudo pacman -S --needed rustup just nodejs npm base-devel cmake clang \
+sudo pacman -S --needed rustup just nodejs npm base-devel \
   webkit2gtk-4.1 curl wget file openssl appmenu-gtk-module \
   libappindicator-gtk3 librsvg xdotool
 rustup default stable
@@ -29,8 +29,8 @@ rustup default stable
 - `rustup` installs Rust; `rust-toolchain.toml` then picks the exact
   version and components the project needs.
 - `just` runs the project's recipes; Node.js and npm build the frontend.
-- `base-devel`, `cmake` and `clang` compile llama.cpp, which LibrIA
-  builds from source.
+- `base-devel` compiles the C code of a few dependencies, such as
+  SQLite.
 - `webkit2gtk-4.1` and the libraries after it are what Tauri needs to
   open a window (see the [desktop README](apps/desktop/README.md)).
 
@@ -42,9 +42,12 @@ cd libria
 just build
 ```
 
-The first build compiles llama.cpp and takes several minutes; later builds
-are faster. The app is written to `target/release/libria`. No installer
-is made yet: run it from there, or copy it wherever you like.
+The first build takes a few minutes; later builds are faster. It also
+downloads llama.cpp's server, `llama-server`, which runs the GGUF models:
+the official build pinned in `engines/llama-server.toml`, checked against
+its checksum and installed in `engines/installed`. The app is written to
+`target/release/libria`. No installer is made yet: run it from there, and
+keep the `libria` folder, where the app finds `llama-server`.
 
 ### 3. Run
 
@@ -54,7 +57,7 @@ is made yet: run it from there, or copy it wherever you like.
 
 The window opens on an invitation to choose a model. The app's log goes
 to the terminal it was started from: warnings and errors only, which is
-where the reason for an `engine failure` is written. For llama.cpp's
+where the reason for an `engine failure` is written. For llama-server's
 detailed messages, start it with `RUST_LOG=info ./target/release/libria`.
 
 ### 4. Choose a model
@@ -115,8 +118,9 @@ README](apps/desktop/README.md#where-conversations-and-models-are-kept) gives th
 other systems, and how to copy the file). Closing the window while the
 model writes keeps the reply so far, marked as stopped before the end.
 
-Larger models answer better but need more memory and are slower on the
-CPU. As a rule of thumb, a model needs about as much free RAM as its file
+GGUF models run on the GPU, through Vulkan, when there is one, and on the
+processor otherwise. Larger models answer better but need more memory and
+are slower. As a rule of thumb, a model needs about as much free RAM as its file
 size, plus a little for the conversation. Quantised files named `Q4_K_M`
 are a good balance between size and quality.
 
@@ -146,7 +150,8 @@ Version 0.4.0 is deliberately small. In particular:
   crashes while the model writes, your message is kept but not the
   reply, and nothing says so; the same happens when the window is closed
   while the model still reads a long conversation, before its first
-  word. There is no "ask again" button: send a message again.
+  word. There is no "ask again" button: send a message again, and the
+  model gets both.
 - **A reply cut short by a limit looks complete.** A reply stops at 2048
   tokens, or earlier when the context window is full; it is then shown
   as finished, not as "Stopped before the end".
@@ -155,29 +160,26 @@ Version 0.4.0 is deliberately small. In particular:
   they load. Safetensors weights are not quantized: a 7-billion-weight
   model needs about 15 GB of memory, and LibrIA refuses to load a model
   that does not fit in the memory to spare.
+- **GGUF models do not run on macOS yet**, and were never tried on
+  Windows. Nothing on macOS ends `llama-server` with the app, so LibrIA
+  does not start it there rather than leave it behind.
 - **A refused model leaves none loaded.** When a model is refused as it
   loads (a damaged file, a folder that lacks a file, too little memory…),
   the model in use before is unloaded too: choose it again with **Use**.
-- **Some recent model families are refused.** LibrIA runs the llama.cpp
-  bundled with `llama-cpp-2` 0.1.161, which does not know every model
-  architecture. A model of a newer family, such as LFM3, is marked "not
-  supported yet" in Discover; imported, it fails to load with "The
-  inference engine failed", and the log says
-  `unknown model architecture: 'lfm3'`. Discover reads the architecture
-  the Hugging Face hub gives for the repository: when the hub names
-  none, nothing is marked.
-- **Some chat templates of GGUF models are not recognised.** The
-  conversation is laid out with llama.cpp's built-in template engine. It does not run the
-  Jinja template stored in the model file: it recognises 54 known formats
-  (ChatML as used by Qwen, Llama 3, Mistral, Gemma 1 to 3, Phi, DeepSeek…)
-  by their markers. A model with a newer format, such as Gemma 4, is
-  refused when it loads with "The chat template of this model is not
-  supported".
-- **CPU only.** The inference adapters can use a GPU (the `cuda` and
-  `vulkan` features of `libria-llama`, `cuda` and `metal` of
-  `libria-candle`), but the desktop app does not enable them yet.
-- **Fixed settings.** Temperature, top_p and the reply length use their
-  defaults (0.8, 0.95 and 2048 tokens); they cannot be changed yet.
+- **Some recent model families are refused.** LibrIA runs one pinned
+  build of llama.cpp (`b13368`), which knows 153 architectures of chat
+  models. A model of a newer family is marked "not supported yet" in
+  Discover and refused when it is imported. Discover reads the
+  architecture the Hugging Face hub gives for the repository: when the hub
+  names none, nothing is marked.
+- **A model's reasoning is shown as part of its answer**, between
+  `<think>` and `</think>`, and counts in the length of the reply.
+- **Safetensors models run on the CPU only.** `libria-candle` can use a
+  GPU (its `cuda` and `metal` features), but the desktop app does not
+  enable them yet.
+- **Fixed settings.** A reply takes at most 2048 tokens; the temperature
+  and top_p are those a GGUF model's file recommends, or defaults (0.8 and
+  0.95). They cannot be changed yet.
 
 What is planned to lift these limits is listed in [ROADMAP.md](ROADMAP.md).
 
@@ -231,13 +233,13 @@ The code follows a hexagonal (ports and adapters) architecture:
   only. In-memory
   fakes of the ports, and contract test suites that every implementation
   of a port runs, sit behind the `test-support` feature.
-- `crates/libria-llama`: inference adapter that runs GGUF models with
-  llama.cpp, on the CPU or, with the `cuda` or `vulkan` feature, on the
-  GPU. See its [README](crates/libria-llama/README.md).
-- `crates/libria-llama-server`: the adapter meant to replace it, which
-  runs GGUF models with llama.cpp's own server, in a process apart
-  ([ADR 0002](docs/adr/0002-gguf-engine-llama-server.md)). The app does
-  not use it yet. See its [README](crates/libria-llama-server/README.md).
+- `crates/libria-gguf`: reads what a GGUF file says of its model in its
+  header, from its first bytes: pure parsing, no I/O, for a file on disk as
+  for one still on the hub. See its [README](crates/libria-gguf/README.md).
+- `crates/libria-llama-server`: inference adapter that runs GGUF models
+  with llama.cpp's own server, in a process apart, on the GPU or the CPU
+  ([ADR 0002](docs/adr/0002-gguf-engine-llama-server.md)). See its
+  [README](crates/libria-llama-server/README.md).
 - `crates/libria-candle`: inference adapter that runs safetensors models
   (Hugging Face's folders) with candle, on the CPU or, with the `cuda` or
   `metal` feature, on the GPU. Qwen2 and Qwen2.5 only so far. See its
@@ -267,18 +269,17 @@ The code follows a hexagonal (ports and adapters) architecture:
 
 In addition to the quick start prerequisites, `just ci` needs
 [cargo-deny](https://github.com/EmbarkStudios/cargo-deny)
-(`cargo install --locked cargo-deny`). GPU builds of the inference
-adapter need more packages: see the
-[libria-llama README](crates/libria-llama/README.md).
+(`cargo install --locked cargo-deny`). It never downloads `llama-server`
+and does not need it: only the recipes that run a model do.
 
 ```sh
 just              # list the recipes
 just dev          # start the desktop app, reloading on save
 just build        # build the release app into target/release/libria
 just ci           # format, clippy, tests, frontend checks and cargo-deny
-just fetch-engine # download and verify the pinned llama-server (once)
+just fetch-engine # download and verify the pinned llama-server again
+                  # (dev and build do it when needed; `cpu`: a variant)
 just test-model   # tests with a real model, read from LIBRIA_TEST_MODEL
-                  # (needs the engine fetched)
 just test-safetensors  # tests with a real safetensors model folder,
                        # read from LIBRIA_TEST_SAFETENSORS_MODEL
 just test-both-formats  # chats with a GGUF model, then a safetensors

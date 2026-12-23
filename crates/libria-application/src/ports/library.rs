@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use libria_domain::{LocalModel, Timestamp};
+use libria_domain::{EngineAbilities, LocalModel, Reason, Timestamp};
 
 /// The port through which the application keeps the list of models on
 /// the user's disk, GGUF files and safetensors folders: those it
@@ -36,10 +36,18 @@ pub trait ModelLibrary {
     ///
     /// It is checked first: [`LibraryError::FileNotFound`] when there is
     /// nothing at `path` or it cannot be read,
-    /// [`LibraryError::UnsupportedFormat`] when it is a file that does not
-    /// start like a GGUF file, or a folder that does not hold a safetensors
-    /// model (see `ModelFormat::from_folder_files`).
-    fn import(&mut self, path: &Path, added_at: Timestamp) -> Result<LocalModel, LibraryError>;
+    /// [`LibraryError::UnsupportedFormat`] when it is a file whose start is
+    /// no whole GGUF header, or a folder that does not hold a safetensors
+    /// model (see `ModelFormat::from_folder_files`), and
+    /// [`LibraryError::Unusable`] when the header of a GGUF file proves
+    /// that `gguf_engine`, what the engine of GGUF models can run, cannot
+    /// chat with it (see `HeaderFacts::refusal`).
+    fn import(
+        &mut self,
+        path: &Path,
+        added_at: Timestamp,
+        gguf_engine: &EngineAbilities,
+    ) -> Result<LocalModel, LibraryError>;
 
     /// Looks for every model on disk and records what it finds: a model
     /// whose file or folder is gone is marked missing, one that is back is
@@ -63,10 +71,14 @@ pub enum LibraryError {
     #[error("file or folder not found or not readable")]
     FileNotFound,
     /// What is to be imported is not in a format a model can be loaded
-    /// from: a file that does not start like a GGUF file, or a folder that
-    /// does not hold a safetensors model.
+    /// from: a file that is no GGUF file, or one whose header is damaged,
+    /// or a folder that does not hold a safetensors model.
     #[error("neither a GGUF file nor a safetensors model's folder")]
     UnsupportedFormat,
+    /// The GGUF file to be imported cannot chat, for this reason, which its
+    /// own header gives.
+    #[error("the file cannot be chatted with: {0:?}")]
+    Unusable(Reason),
     /// The library's list or its files could not be read or written. The
     /// text comes from the underlying library and is meant for logs, never
     /// shown as is.

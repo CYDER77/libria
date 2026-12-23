@@ -14,8 +14,12 @@ use std::path::PathBuf;
 use libria_application::fakes::{
     FakeClock, FakeConversationRepository, FakeDownloadList, FakeIdGenerator, FakeModelDownloader,
 };
-use libria_desktop::{ChatWorker, FormatView, RoleView, WorkerEvents, WorkerPorts, engines};
+use libria_application::ports::EngineDescription;
+use libria_desktop::{
+    ChatWorker, FormatView, RoleView, WorkerEvents, WorkerPorts, engines, server_program,
+};
 use libria_domain::ConversationId;
+use libria_llama_server::LlamaServerDescription;
 use libria_store::SqliteModelLibrary;
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -34,8 +38,10 @@ fn worker() -> (ChatWorker, TempDir) {
     let folder = TempDir::new().unwrap();
     let library = SqliteModelLibrary::open(&folder.path().join("libria.db")).unwrap();
     let downloader = FakeModelDownloader::default();
+    let program = server_program();
     let ports = WorkerPorts {
-        engine: Box::new(engines()),
+        engine: Box::new(engines(program.clone())),
+        gguf_engine: LlamaServerDescription::new(program).abilities(),
         repository: Box::new(FakeConversationRepository::default()),
         library: Box::new(library),
         clock: Box::new(FakeClock::default()),

@@ -11,14 +11,11 @@ use std::time::{Duration, Instant};
 
 use libria_application::ports::{InferenceEngine, InferenceError};
 use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat, Role};
+use libria_gguf::test_support::GgufBytes;
 use libria_llama_server::{LlamaServerEngine, LlamaServerSettings, ServerProgram};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-
-#[path = "../../src/test_files.rs"]
-mod test_files;
-use test_files::GgufBytes;
 
 /// The fake server, installed in a folder of its own, beside the models.
 pub struct FakeInstall {

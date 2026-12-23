@@ -29,10 +29,12 @@ pub enum Reason {
     /// The file is one part of a model split into several files, which
     /// LibrIA cannot download together yet.
     SplitModel,
-    /// The safetensors model lacks a file its engine reads.
+    /// Part of the model is missing: a file the engine of safetensors
+    /// models reads, or some layers of a GGUF file.
     MissingFiles,
     /// The engine knows the architecture, named here, as no chat model's:
-    /// an embedding model, an image encoder, a voice...
+    /// an embedding model, an image encoder, a voice... Or the file names
+    /// none, as those of image and video generators.
     NotChatModel(String),
     /// The engine does not know the architecture named here.
     UnknownArchitecture(String),

@@ -4,8 +4,8 @@
 //!
 //! Ignored by default: they need the engine `just fetch-engine` installs,
 //! and a GGUF chat model whose path is in LIBRIA_TEST_MODEL. Run them with
-//! `just test-model`. LIBRIA_TEST_ENGINE names another variant installed,
-//! such as `cpu`.
+//! `just test-model`. LIBRIA_ENGINE names another variant installed, such
+//! as `cpu`.
 
 #![cfg(any(target_os = "linux", windows))]
 // Clippy treats only `#[test]` functions as test code, not the helpers
@@ -29,20 +29,13 @@ use tempfile::TempDir;
 /// The engine `just fetch-engine` installed. When there is none, a program
 /// that is refused: the rules that need no engine still hold.
 fn program() -> ServerProgram {
-    let variant = std::env::var("LIBRIA_TEST_ENGINE").unwrap_or_else(|_| "vulkan".to_owned());
-    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../engines/installed")
-        .join(platform);
-    let checksum = folder.join(format!("{variant}.sha256"));
-    let executable = format!("llama-server{}", std::env::consts::EXE_SUFFIX);
-    ServerProgram {
-        executable: folder.join(variant).join(executable),
-        checksum: fs::read_to_string(checksum)
-            .unwrap_or_default()
-            .trim()
-            .to_owned(),
-    }
+    let variant = std::env::var("LIBRIA_ENGINE");
+    let variant = variant.as_deref().unwrap_or(ServerProgram::DEFAULT_VARIANT);
+    let engines = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../engines/installed");
+    ServerProgram::installed(&engines, variant).unwrap_or_else(|_| ServerProgram {
+        executable: engines.join("llama-server"),
+        checksum: String::new(),
+    })
 }
 
 fn model_path() -> PathBuf {
@@ -130,7 +123,7 @@ fn templates_are_judged_by_what_they_do_not_by_the_formats_they_look_like() {
     let description = LlamaServerDescription::new(program());
     let accepts = |source: &str| description.accepts_chat_template(&ChatTemplate::new(source));
 
-    // The marks of Gemma 4, which libria-llama's fixed list lacks.
+    // The marks of Gemma 4, which llama.cpp's fixed list of layouts lacks.
     assert!(accepts(
         "{% for message in messages %}<|turn>{{ message.role }}\n\
          {{ message.content }}<turn|>{% endfor %}"

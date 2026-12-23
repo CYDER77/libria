@@ -9,6 +9,9 @@ publish.workspace = true
 [dependencies]
 libria-application.workspace = true
 libria-domain.workspace = true
+# Reads the header of a GGUF file to import: whether it is one, and whether
+# its model can chat.
+libria-gguf.workspace = true
 # SQLite from Rust, with blocking calls like the port's. `bundled` compiles
 # SQLite into the app, so no system library is needed on Windows or macOS
 # and every user gets the same SQLite version. `fallible_uint` stores and
@@ -22,6 +25,8 @@ uuid.workspace = true
 [dev-dependencies]
 # The contract suite of `ConversationRepository`.
 libria-application = { workspace = true, features = ["test-support"] }
+# Small GGUF files to import.
+libria-gguf = { workspace = true, features = ["test-support"] }
 # A fresh folder per test for the database file, removed afterwards.
 tempfile = "3.27.0"
 

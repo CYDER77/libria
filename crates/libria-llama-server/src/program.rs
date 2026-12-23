@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::env;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use sha2::{Digest, Sha256};
 const LIST: &str = "SHA256SUMS";
 
 /// The llama-server to run: where it is and how to know it is the right
-/// one. The app gives both; this crate looks for no program itself.
+/// one. The app gives both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerProgram {
     /// The executable, in a folder that holds its libraries, nothing else,
@@ -37,6 +38,35 @@ pub(crate) enum ProgramError {
 }
 
 impl ServerProgram {
+    /// The variant of the engine to use when none is chosen, the first
+    /// `engines/llama-server.toml` gives for this system: it runs on the GPU
+    /// where there is one, and on the processor where there is none.
+    pub const DEFAULT_VARIANT: &str = if cfg!(target_os = "macos") {
+        "metal"
+    } else {
+        "vulkan"
+    };
+
+    /// The engine `just fetch-engine` installed in `engines`, the
+    /// repository's `engines/installed` folder, for this machine and in this
+    /// variant. An error when there is none.
+    ///
+    /// Its checksum is the one found beside it, not a pinned one: it tells
+    /// a damaged engine, not one replaced on purpose. For developers' builds
+    /// and tools; the app that is shipped will name its own checksum.
+    pub fn installed(engines: &Path, variant: &str) -> io::Result<Self> {
+        let platform = format!("{}-{}", env::consts::OS, env::consts::ARCH);
+        let folder = engines.join(platform).join(variant);
+        let beside = folder.with_extension("sha256");
+        let checksum = fs::read_to_string(&beside).map_err(|error| {
+            io::Error::new(error.kind(), format!("{}: {error}", beside.display()))
+        })?;
+        Ok(Self {
+            executable: folder.join(format!("llama-server{}", env::consts::EXE_SUFFIX)),
+            checksum: checksum.trim().to_owned(),
+        })
+    }
+
     /// Checks that every file of the engine is the expected one.
     pub(crate) fn verify(&self) -> Result<(), ProgramError> {
         let folder = self.executable.parent().unwrap_or(Path::new("."));
@@ -139,6 +169,52 @@ mod tests {
         let (_folder, program) = engine();
 
         assert_eq!(program.verify(), Ok(()));
+    }
+
+    #[test]
+    fn an_engine_installed_is_found_with_its_checksum() {
+        let (folder, program) = engine();
+        let engines = TempDir::new().unwrap();
+        let platform = format!("{}-{}", env::consts::OS, env::consts::ARCH);
+        let platform = engines.path().join(platform);
+        fs::create_dir(&platform).unwrap();
+        fs::rename(folder.path(), platform.join("cpu")).unwrap();
+        fs::write(
+            platform.join("cpu.sha256"),
+            format!("{}\n", program.checksum),
+        )
+        .unwrap();
+
+        let installed = ServerProgram::installed(engines.path(), "cpu").unwrap();
+        let other = ServerProgram::installed(engines.path(), "cuda").unwrap_err();
+
+        assert_eq!(installed.checksum, program.checksum);
+        let name = format!("llama-server{}", env::consts::EXE_SUFFIX);
+        assert_eq!(installed.executable, platform.join("cpu").join(name));
+        assert!(other.to_string().contains("cuda.sha256"), "{other}");
+    }
+
+    #[test]
+    fn the_default_variant_is_the_first_pinned_for_this_system() {
+        #[derive(serde::Deserialize)]
+        struct Pins {
+            engines: Vec<Pin>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Pin {
+            platform: String,
+            variant: String,
+        }
+        let pins: Pins =
+            toml::from_str(include_str!("../../../engines/llama-server.toml")).unwrap();
+
+        let first = pins
+            .engines
+            .iter()
+            .find(|pin| pin.platform.starts_with(env::consts::OS))
+            .unwrap();
+
+        assert_eq!(ServerProgram::DEFAULT_VARIANT, first.variant);
     }
 
     #[test]

@@ -1,0 +1,120 @@
+//! Headers of GGUF files for tests, so they need no model file.
+
+// This module is test code that ships in the library, behind the
+// `test-support` feature, so that other crates can use it.
+
+use libria_domain::{CandidateForm, HeaderFacts};
+
+/// The type numbers GGUF writes before each metadata value.
+pub mod value_type {
+    /// An unsigned byte.
+    pub const UINT8: u32 = 0;
+    /// A signed 16-bit integer.
+    pub const INT16: u32 = 3;
+    /// An unsigned 32-bit integer.
+    pub const UINT32: u32 = 4;
+    /// A signed 32-bit integer.
+    pub const INT32: u32 = 5;
+    /// A 32-bit float.
+    pub const FLOAT32: u32 = 6;
+    /// A boolean, one byte.
+    pub const BOOL: u32 = 7;
+    /// A text.
+    pub const STRING: u32 = 8;
+    /// A list of values of one type.
+    pub const ARRAY: u32 = 9;
+    /// An unsigned 64-bit integer.
+    pub const UINT64: u32 = 10;
+}
+
+/// The header of a GGUF file: metadata and tensor descriptions, with no
+/// tensor data after them.
+#[derive(Debug, Clone, Default)]
+pub struct GgufBytes {
+    metadata: Vec<u8>,
+    metadata_count: u64,
+    tensors: Vec<u8>,
+    tensor_count: u64,
+}
+
+impl GgufBytes {
+    /// A header that says what `facts` hold.
+    pub fn saying(facts: &HeaderFacts) -> Self {
+        let mut header = Self::default();
+        if let Some(architecture) = &facts.architecture {
+            header = header.text("general.architecture", architecture);
+        }
+        if let Some(template) = &facts.chat_template {
+            header = header.text("tokenizer.chat_template", template.source());
+        }
+        match facts.form {
+            CandidateForm::Companion => header.text("general.type", "mmproj"),
+            // The second part of a split model.
+            CandidateForm::Incomplete => header.u32("split.no", 1).u32("split.count", 2),
+            CandidateForm::Model | CandidateForm::Split => header.tensor("token_embd.weight"),
+        }
+    }
+
+    /// Adds a text value.
+    pub fn text(self, key: &str, value: &str) -> Self {
+        let mut bytes = Vec::new();
+        push_string(&mut bytes, value);
+        self.value(key, value_type::STRING, &bytes)
+    }
+
+    /// Adds an unsigned 32-bit integer, the type GGUF files use for most
+    /// counts.
+    pub fn u32(self, key: &str, value: u32) -> Self {
+        self.value(key, value_type::UINT32, &value.to_le_bytes())
+    }
+
+    /// Adds a list of texts, such as a vocabulary.
+    pub fn texts(self, key: &str, values: &[&str]) -> Self {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&value_type::STRING.to_le_bytes());
+        bytes.extend_from_slice(&(values.len() as u64).to_le_bytes());
+        for value in values {
+            push_string(&mut bytes, value);
+        }
+        self.value(key, value_type::ARRAY, &bytes)
+    }
+
+    /// Adds a value of any type, given as the bytes that follow its type.
+    pub fn value(mut self, key: &str, value_type: u32, bytes: &[u8]) -> Self {
+        push_string(&mut self.metadata, key);
+        self.metadata.extend_from_slice(&value_type.to_le_bytes());
+        self.metadata.extend_from_slice(bytes);
+        self.metadata_count += 1;
+        self
+    }
+
+    /// Describes a tensor of four 32-bit floats named `name`.
+    pub fn tensor(mut self, name: &str) -> Self {
+        const FLOAT32: u32 = 0;
+        push_string(&mut self.tensors, name);
+        self.tensors.extend_from_slice(&1u32.to_le_bytes());
+        self.tensors.extend_from_slice(&4u64.to_le_bytes());
+        self.tensors.extend_from_slice(&FLOAT32.to_le_bytes());
+        let offset = 16 * self.tensor_count;
+        self.tensors.extend_from_slice(&offset.to_le_bytes());
+        self.tensor_count += 1;
+        self
+    }
+
+    /// The bytes of the header, in version 3 of the format.
+    pub fn build(&self) -> Vec<u8> {
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&self.tensor_count.to_le_bytes());
+        bytes.extend_from_slice(&self.metadata_count.to_le_bytes());
+        bytes.extend_from_slice(&self.metadata);
+        bytes.extend_from_slice(&self.tensors);
+        bytes
+    }
+}
+
+/// Writes a text as GGUF does: its length in bytes, then its bytes.
+fn push_string(bytes: &mut Vec<u8>, text: &str) {
+    bytes.extend_from_slice(&(text.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(text.as_bytes());
+}

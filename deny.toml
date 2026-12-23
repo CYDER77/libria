@@ -28,11 +28,12 @@ allow = [
     # the notice.
     "Unicode-3.0",
     # BSD-3-Clause: permissive; keep the notice and do not use the authors'
-    # names to promote the product. Used by bindgen, which generates the
-    # llama.cpp bindings at build time and does not ship in the app.
+    # names to promote the product. They ship in the app: encoding_rs and
+    # subtle, under the HTTP client and its TLS, and brotli's memory crates,
+    # under Tauri.
     "BSD-3-Clause",
-    # ISC: permissive, equivalent to MIT. Used by libloading, through
-    # bindgen's clang-sys, at build time only.
+    # ISC: permissive, equivalent to MIT. Used by rustls's certificate
+    # crates and its cryptography (aws-lc), under the HTTP client.
     "ISC",
     # Zlib: permissive, close to MIT; only asks not to misrepresent the
     # origin and to mark altered versions. Used by foldhash, a hashing

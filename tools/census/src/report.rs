@@ -291,8 +291,7 @@ fn method() -> Vec<String> {
         "  hub gives no GGUF file's tensor types, so they are not checked until",
         "  LibrIA reads the files' headers (task 4b.6).",
         "- Chat templates are tried as each engine tries them when a model loads:",
-        "  llama.cpp's built-in engine (`llama_chat_apply_template`), minijinja for",
-        "  candle.",
+        "  llama-server's own engine for GGUF models, minijinja for candle.",
         "- Memory: the weights against the memory above, with a fifth more for the",
         "  working memory, as the app estimates it (`estimate_memory_fit`).",
     ]
@@ -545,7 +544,7 @@ mod tests {
         vec![
             EngineAbilities {
                 format: ModelFormat::Gguf,
-                engine: "llama.cpp (llama-cpp-2 0.1.161)".to_owned(),
+                engine: "llama.cpp b13368 (llama-server)".to_owned(),
                 chat_architectures: vec!["qwen2".to_owned(), "llama".to_owned()],
                 not_chat_architectures: vec!["bert".to_owned()],
                 tensor_types: vec!["Q4_K".to_owned()],
@@ -668,7 +667,7 @@ mod tests {
 
         assert!(report.starts_with("# Compatibility census, 2026-12-17\n"));
         assert!(report.contains("bfdb892"));
-        assert!(report.contains("llama.cpp (llama-cpp-2 0.1.161)"));
+        assert!(report.contains("llama.cpp b13368 (llama-server)"));
         assert!(report.contains("candle 0.11.1"));
         assert!(report.contains("62.0 GiB"));
     }

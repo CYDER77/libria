@@ -9,30 +9,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `libria-llama-server`: an inference adapter that runs GGUF models with
-  llama.cpp's own server, in a process apart
-  ([ADR 0002](docs/adr/0002-gguf-engine-llama-server.md)). The server
-  listens on this machine only, on a random port, with a key per start; it
-  ends with the app, even a killed one, on Linux (on Windows, written but
-  never run; refused elsewhere). A model that crashes llama.cpp no longer
-  takes the app with it. The desktop app does not use it yet.
+- GGUF models run with llama.cpp's own server, `llama-server`, in a process
+  apart ([ADR 0002](docs/adr/0002-gguf-engine-llama-server.md)), through the
+  new adapter `libria-llama-server`:
+  - on the GPU, through Vulkan, when there is one, and on the processor
+    otherwise;
+  - each model's own chat template lays out the conversation, so Gemma 4,
+    Inkling 2 and the others the built-in engine did not know can chat;
+  - 153 architectures of chat models, from 128, among them LFM3 and
+    Inkling 2;
+  - the next reply of a conversation reads only the new messages;
+  - the temperature and the top-p are those the model's file recommends;
+  - a model that crashes llama.cpp no longer takes the app with it.
+
+  The server listens on this machine only, on a random port, with a key per
+  start. It ends with the app, even a killed one, on Linux (on Windows,
+  written but never run). It stops before another model loads.
 - `engines/llama-server.toml` pins the build of llama.cpp (v1.2.0,
   `b13368`) with the checksums and the licences of what it contains;
   `just fetch-engine` installs it, `just build-engine` builds it from
   source, and `just engine-capabilities` reads in its sources what it can
-  run.
+  run. `just dev` and `just build` install it when it is missing or older
+  than its pin; `LIBRIA_ENGINE` picks another variant, such as `cpu`.
+- `libria-gguf`: reads what a GGUF file's header says of its model, from
+  the first bytes of the file, and says how many more it needs. No input or
+  output of its own, so it will read files still on the hub too.
+- Importing a GGUF file LibrIA cannot chat with is refused, with the
+  reason: a vision projector or another companion of a model, part of a
+  model, a model of another kind (embeddings, voices…), an architecture
+  llama.cpp does not know, no chat template, a damaged header. The two
+  new reasons, `companion_file` and `not_chat_model`, are given when a
+  model is loaded too.
 - In `libria-application`: `InferenceError::EngineCrashed` and
   `InferenceError::EngineTimedOut`, for an engine in a process apart. The
   desktop app reports both as an `engine_failure`.
-- In `libria-llama`: `SUPPORTED_ARCHITECTURES`, the architectures of the
-  chat models the bundled llama.cpp runs, and `NOT_CHAT_ARCHITECTURES`,
-  those it knows that are no chat models (embeddings, voices, image
-  projectors, OCR, drafts for another model, text diffusion). A test
-  keeps the two in step with llama.cpp's own table, read from the
-  sources of `llama-cpp-sys-2`.
 - In the desktop app: Discover marks a GGUF repository LibrIA cannot
   chat with, as it did safetensors ones: "not supported yet" for an
-  architecture the bundled llama.cpp does not know, "not a chat model"
+  architecture the pinned llama.cpp does not know, "not a chat model"
   for one it knows that does not chat. Its files and the licence dialog
   say so before a download. Each result names the architecture of each
   format it offers.
@@ -41,8 +54,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - In `libria-domain`: the temperature and the top-p of `GenerationParams`
   are optional, and left out by default, so that an engine can apply what
-  the model recommends. `libria-llama` and `libria-candle` cannot tell, and
-  keep 0.8 and 0.95.
+  the model recommends. `libria-candle` cannot tell, and keeps 0.8 and
+  0.95.
+- Messages left without a reply (a crash, an engine error, a stop before
+  the first word) reach the model as one with the next, a blank line
+  between them: many chat templates refuse two messages in a row from the
+  user. The conversation shown and kept does not change.
+- In `libria-application`: `ModelLibrary::import` and `import_local_file`
+  take what the engine of GGUF models can run (`EngineAbilities`).
 - Discover lists only the models that write text: a GGUF repository
   filed under another task (speech, images, video, embeddings…) is left
   out; one filed under no task, as many chat models are, is kept.
@@ -58,6 +77,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In the desktop app: the `search_models` command gives each repository's
   `architectures` (format, name, and `supported`, `unsupported` or
   `not_chat`) in place of `architecture` and `architectureSupported`.
+
+### Removed
+
+- `libria-llama` and the `llama-cpp-2` crate it was built on: LibrIA no
+  longer compiles llama.cpp, so a build needs neither `cmake` nor `clang`.
+  GGUF models no longer run on macOS, where nothing yet ends
+  `llama-server` with the app.
 
 ## [0.4.0] - 2026-12-04
 

@@ -74,7 +74,7 @@ Then:
   context window is refused with `InferenceError::ContextTooLong`.
 - Translates every library error into an `InferenceError`.
 
-Each reply re-reads the whole conversation, as `libria-llama` does.
+Each reply re-reads the whole conversation.
 
 ### Quantization at load
 
@@ -169,7 +169,7 @@ suggested:
 
 - [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct)
   (988 MB of BF16 weights, Apache-2.0 licence), the same model as
-  `libria-llama`'s suggested GGUF file, so the two engines compare like
+  `libria-llama-server`'s suggested GGUF file, so the two engines compare like
   for like. It replies well in French, so the tests also check a real
   stream with accents.
 

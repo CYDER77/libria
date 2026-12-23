@@ -20,10 +20,11 @@ libria-domain.workspace = true
 # Face hub; at start-up, deletes the downloads abandoned in the models
 # folder.
 libria-hub.workspace = true
-# Runs the safetensors models, with candle (ADR 0001), and names the
-# architectures it runs, which the catalogue shows.
+# Run the safetensors models, with candle (ADR 0001), and the GGUF models,
+# with llama.cpp's server (ADR 0002), and name the architectures they run,
+# which the catalogue shows.
 libria-candle.workspace = true
-libria-llama.workspace = true
+libria-llama-server.workspace = true
 libria-store.workspace = true
 # Derives the serialization of what the commands send to the frontend.
 serde = { version = "1.0.229", features = ["derive"] }
@@ -46,7 +47,8 @@ tauri-plugin-dialog = "2.8.4"
 # app's window.
 tauri-plugin-opener = "2.7.3"
 # Writes the app's own log events (an engine failure's details), in the
-# same log as llama.cpp's messages, which libria-llama sends to `tracing`.
+# same log as llama-server's messages, which libria-llama-server sends to
+# `tracing`.
 tracing = "0.1.44"
 # Decides where the log goes (the standard error output) and what is kept.
 # Without it, every `tracing` event, llama.cpp's included, is dropped.
@@ -62,6 +64,8 @@ tauri-build = { version = "~2.7.6", features = [] }
 
 [dev-dependencies]
 libria-application = { workspace = true, features = ["test-support"] }
+# The model file of a GGUF model to load.
+libria-gguf = { workspace = true, features = ["test-support"] }
 # Checks the JSON the frontend receives.
 serde_json = "1.0.154"
 # A fresh folder per test, for the conversation database.

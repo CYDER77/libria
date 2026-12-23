@@ -37,9 +37,14 @@ needed). No rusqlite type appears in its public API: callers only see
   model as given, in place of one at the same path, which keeps its
   place.
 - `import` adds a model the user already has, where it is, without
-  copying it: a GGUF file, or a safetensors model's folder. A file is
-  opened and its first bytes read: a file that does not start with
-  `GGUF` is `UnsupportedFormat`, whatever its extension. A folder must
+  copying it: a GGUF file, or a safetensors model's folder. A file's
+  header is read, a few megabytes, with
+  [libria-gguf](../libria-gguf/README.md): a file that is not GGUF, or
+  whose header is damaged or cut short, is `UnsupportedFormat`, whatever
+  its extension; one whose header proves that the engine cannot chat with
+  it (a vision projector, part of a model, an embedding model, an
+  architecture the engine does not know, no chat template) is `Unusable`,
+  with the reason. The caller says what the engine can run. A folder must
   hold `config.json` and at least one `*.safetensors` file directly in
   it (links followed, as in a Hugging Face cache), or it is
   `UnsupportedFormat` too; its size is that of the files directly in

@@ -38,7 +38,6 @@ mod client;
 mod command;
 mod description;
 mod engine;
-mod gguf_header;
 mod log;
 mod model_file;
 mod program;
@@ -47,8 +46,6 @@ mod request;
 mod server;
 mod settings;
 mod sse;
-#[cfg(test)]
-mod test_files;
 mod tied_child;
 
 pub use description::LlamaServerDescription;

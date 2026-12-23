@@ -4,13 +4,14 @@
 //! environment the app gives itself before any thread starts.
 
 use std::num::NonZeroU32;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use libria_application::engines::EngineRegistry;
 use libria_application::ports::{Clock, IdGenerator, SystemMemory};
 use libria_candle::{CandleEngine, CandleSettings};
 use libria_domain::{ConversationId, ModelFormat, Timestamp};
-use libria_llama::{LlamaEngine, LlamaSettings};
+use libria_llama_server::{LlamaServerEngine, LlamaServerSettings, ServerProgram};
 use sysinfo::{MemoryRefreshKind, System};
 use uuid::Uuid;
 
@@ -54,14 +55,18 @@ impl SystemMemory for MachineMemory {
 }
 
 /// The engines that run the models on this computer, one per format:
-/// llama.cpp for GGUF models, candle for safetensors models (ADR 0001),
-/// which checks the memory to spare before it loads one. Public so that
-/// the real-model tests run the app's own engines.
-pub fn engines() -> EngineRegistry {
+/// llama.cpp's server, `server`, for GGUF models (ADR 0002), and candle for
+/// safetensors models (ADR 0001), which checks the memory to spare before
+/// it loads one. Public so that the real-model tests run the app's own
+/// engines.
+pub fn engines(server: ServerProgram) -> EngineRegistry {
     let mut engines = EngineRegistry::default();
     engines.register(
         ModelFormat::Gguf,
-        Box::new(LlamaEngine::new(engine_settings())),
+        Box::new(LlamaServerEngine::new(
+            server,
+            LlamaServerSettings::default(),
+        )),
     );
     engines.register(
         ModelFormat::Safetensors,
@@ -71,6 +76,41 @@ pub fn engines() -> EngineRegistry {
         )),
     );
     engines
+}
+
+/// Where `just fetch-engine` installs llama.cpp's server: the folder of the
+/// sources this program was built from. Until the installers carry the
+/// server (milestone 5), the app runs GGUF models only on the machine that
+/// built it.
+const INSTALLED_ENGINES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../engines/installed");
+
+/// The variable that names another variant of the server than the usual
+/// one, such as `cpu`, among those installed.
+const ENGINE_VARIANT: &str = "LIBRIA_ENGINE";
+
+/// The llama.cpp server that runs GGUF models on this computer. Public so
+/// that the real-model tests run the app's own.
+pub fn server_program() -> ServerProgram {
+    let variant = std::env::var(ENGINE_VARIANT).ok();
+    installed_server(Path::new(INSTALLED_ENGINES), variant.as_deref())
+}
+
+/// The server installed in `engines` in this variant, the usual one when
+/// `None`. When there is none the app opens all the same, for the
+/// conversations and the safetensors models: only loading a GGUF model
+/// fails.
+fn installed_server(engines: &Path, variant: Option<&str>) -> ServerProgram {
+    let variant = variant.unwrap_or(ServerProgram::DEFAULT_VARIANT);
+    ServerProgram::installed(engines, variant).unwrap_or_else(|error| {
+        tracing::warn!(
+            "no GGUF model can be loaded, llama-server is not installed: \
+             run `just fetch-engine` ({error})"
+        );
+        ServerProgram {
+            executable: engines.join(variant),
+            checksum: String::new(),
+        }
+    })
 }
 
 /// The variable that sets how many threads candle computes on. Without
@@ -94,23 +134,21 @@ pub fn startup_environment(already_set: impl Fn(&str) -> bool) -> Vec<(&'static 
     variables
 }
 
-/// The inference engine's settings for this computer: its defaults, but
-/// one thread per physical core, which llama.cpp does not count itself.
-fn engine_settings() -> LlamaSettings {
-    LlamaSettings {
-        threads: threads_for(System::physical_core_count()),
-        ..LlamaSettings::default()
-    }
-}
+/// Threads used when the system does not count its cores.
+const DEFAULT_THREADS: NonZeroU32 = match NonZeroU32::new(4) {
+    Some(threads) => threads,
+    // Never taken, as 4 is not zero; spelled out because the code rules
+    // forbid `unwrap`, even in a constant.
+    None => NonZeroU32::MIN,
+};
 
 /// One thread per physical core: more, on the logical cores that share
-/// them, only slow the writing down. Without a count from the system,
-/// llama.cpp's default.
+/// them, only slow the writing down. llama.cpp's server counts them itself.
 fn threads_for(physical_cores: Option<usize>) -> NonZeroU32 {
     physical_cores
         .and_then(|cores| u32::try_from(cores).ok())
         .and_then(NonZeroU32::new)
-        .unwrap_or(LlamaSettings::DEFAULT_THREADS)
+        .unwrap_or(DEFAULT_THREADS)
 }
 
 /// The milliseconds between the Unix epoch and `time`, negative before it.
@@ -128,10 +166,14 @@ fn unix_millis(time: SystemTime) -> i64 {
 mod tests {
     use std::time::Duration;
 
+    use libria_application::fakes::gguf_chat_header;
     use libria_application::ports::{InferenceEngine, InferenceError};
     use libria_domain::{ModelDescriptor, ModelFormat};
+    use libria_gguf::test_support::GgufBytes;
+    use tempfile::TempDir;
 
     use super::*;
+    use crate::logging::capture::log_of;
 
     #[test]
     fn a_time_after_the_epoch_counts_the_milliseconds_since() {
@@ -163,19 +205,55 @@ mod tests {
     }
 
     #[test]
-    fn the_engine_runs_on_one_thread_per_physical_core() {
+    fn candle_runs_on_one_thread_per_physical_core() {
         assert_eq!(threads_for(Some(12)).get(), 12);
     }
 
     #[test]
-    fn without_a_core_count_the_engine_keeps_llama_cpp_s_default() {
-        assert_eq!(threads_for(None), LlamaSettings::DEFAULT_THREADS);
-        assert_eq!(threads_for(Some(0)), LlamaSettings::DEFAULT_THREADS);
+    fn without_a_core_count_candle_runs_on_four_threads() {
+        assert_eq!(threads_for(None).get(), 4);
+        assert_eq!(threads_for(Some(0)).get(), 4);
+    }
+
+    #[test]
+    fn the_server_is_the_one_installed_in_the_usual_variant_or_the_one_asked_for() {
+        let engines = TempDir::new().unwrap();
+        let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+        let platform = engines.path().join(platform);
+        std::fs::create_dir(&platform).unwrap();
+        for variant in [ServerProgram::DEFAULT_VARIANT, "cpu"] {
+            let checksum = platform.join(format!("{variant}.sha256"));
+            std::fs::write(checksum, variant).unwrap();
+        }
+
+        let usual = installed_server(engines.path(), None);
+        let asked_for = installed_server(engines.path(), Some("cpu"));
+
+        assert_eq!(usual.checksum, ServerProgram::DEFAULT_VARIANT);
+        assert_eq!(asked_for.checksum, "cpu");
+    }
+
+    #[test]
+    fn without_a_server_the_log_says_how_to_get_one_and_no_gguf_model_loads() {
+        let engines = TempDir::new().unwrap();
+        let model = engines.path().join("model.gguf");
+        std::fs::write(&model, GgufBytes::saying(&gguf_chat_header()).build()).unwrap();
+        let model = ModelDescriptor::new("Model", model, ModelFormat::Gguf).unwrap();
+
+        let mut server = None;
+        let log = log_of(|| server = Some(installed_server(engines.path(), None)));
+        let loaded = super::engines(server.unwrap()).load_model(&model);
+
+        assert!(log.contains("just fetch-engine"), "log: {log:?}");
+        assert!(
+            matches!(loaded, Err(InferenceError::EngineFailure(_))),
+            "{loaded:?}"
+        );
     }
 
     #[test]
     fn the_app_runs_gguf_models_with_llama_cpp_and_safetensors_models_with_candle() {
-        let mut engines = engines();
+        let mut engines = engines(server_program());
         let gguf =
             ModelDescriptor::new("Missing", "/no/such/model.gguf", ModelFormat::Gguf).unwrap();
         let safetensors =
@@ -212,16 +290,6 @@ mod tests {
 
         assert!(variables.iter().all(|(name, _)| *name != RAYON_NUM_THREADS));
         assert_eq!(variables.len(), libria_hub::PRIVATE_ENVIRONMENT.len());
-    }
-
-    #[test]
-    fn only_the_threads_of_the_engine_depend_on_the_machine() {
-        let settings = LlamaSettings {
-            threads: LlamaSettings::DEFAULT_THREADS,
-            ..engine_settings()
-        };
-
-        assert_eq!(settings, LlamaSettings::default());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::ops::ControlFlow;
 
 use libria_domain::{
-    Conversation, ConversationId, DomainError, GenerationParams, Message, ModelDescriptor,
+    Conversation, ConversationId, DomainError, GenerationParams, Message, ModelDescriptor, Role,
     Timestamp,
 };
 
@@ -144,12 +144,24 @@ pub fn finish_reply<L: ReplyListener>(
 
 /// Everything the model must read to write its reply: the system prompt,
 /// if any, then every message so far.
+///
+/// Messages the user sent in a row, those before having got no reply (a
+/// crash, an engine error, a stop before the first word), become one: the
+/// chat templates of many models refuse a conversation where the user and
+/// the model do not take turns. The conversation kept is not changed.
 fn prompt(conversation: &Conversation) -> Vec<Message> {
     let mut prompt = Vec::new();
     if let Some(system_prompt) = conversation.system_prompt() {
         prompt.push(system_prompt.clone());
     }
-    prompt.extend_from_slice(conversation.messages());
+    for message in conversation.messages() {
+        let previous =
+            prompt.pop_if(|previous| previous.role() == Role::User && message.role() == Role::User);
+        prompt.push(match previous {
+            Some(previous) => previous.followed_by(message.text()),
+            None => message.clone(),
+        });
+    }
     prompt
 }
 
@@ -228,7 +240,7 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::rc::Rc;
 
-    use libria_domain::{ModelFormat, Role, Temperature};
+    use libria_domain::{ModelFormat, Temperature};
     use uuid::Uuid;
 
     use super::*;
@@ -402,6 +414,34 @@ mod tests {
 
         assert_eq!(while_written, GenerationState::Generating);
         assert_eq!(setup.queue.state(some_id()), GenerationState::Idle);
+    }
+
+    #[test]
+    fn messages_left_without_a_reply_reach_the_engine_as_one_with_the_next() {
+        // Many models' own templates refuse two messages in a row from the
+        // user, and a conversation has some after a crash.
+        let crash = InferenceError::EngineCrashed("signal: 11".to_owned());
+        let mut setup = Setup::new(FakeEngine::default().then_failing(crash));
+        setup.send("Hello");
+        setup.send("Are you there?");
+
+        setup.engine = FakeEngine::replying(&["Hi"]);
+        setup.send("Please answer.");
+        setup.send("Thanks");
+
+        let calls = setup.engine.generate_calls();
+        let joined = user("Hello\n\nAre you there?\n\nPlease answer.");
+        assert_eq!(calls[0].messages, std::slice::from_ref(&joined));
+        assert_eq!(calls[1].messages, [joined, assistant("Hi"), user("Thanks")]);
+        // What the user wrote is kept as they wrote it.
+        assert_eq!(
+            setup.stored().messages()[..3],
+            [
+                user("Hello"),
+                user("Are you there?"),
+                user("Please answer.")
+            ]
+        );
     }
 
     #[test]

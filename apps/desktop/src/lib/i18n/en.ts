@@ -217,6 +217,10 @@ export const en = {
     unsupported_format: 'This is neither a GGUF file nor the folder of a safetensors model.',
     incomplete_model:
       'This file holds only part of a model and cannot chat on its own. Choose the model’s main file.',
+    companion_file:
+      'This file goes with a model (a vision projector, for example) and cannot chat on its own. Choose the model’s main file.',
+    not_chat_model:
+      'This model does not chat: it is of another kind, such as an embedding or a speech model. Choose a chat (instruct) model.',
     missing_model_file:
       'A file is missing from this model’s folder. Its name is in the logs: download the model again.',
     unsupported_architecture:

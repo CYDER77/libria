@@ -30,6 +30,17 @@ pub struct HeaderFacts {
     pub chat_template: Option<ChatTemplate>,
 }
 
+/// What the first bytes of a GGUF file turned out to be, for a file of the
+/// catalogue: one that is no GGUF file, whatever its name, makes no more
+/// sense than a damaged one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileHeader {
+    /// A whole header, which says this.
+    Read(HeaderFacts),
+    /// No header that makes sense.
+    Damaged,
+}
+
 /// What stands for the architecture of a file that names none.
 const UNNAMED: &str = "(none named)";
 
@@ -65,6 +76,17 @@ impl HeaderFacts {
                 let no_template = self.chat_template.is_none();
                 no_template.then_some(Reason::NoChatTemplate)
             })
+    }
+
+    /// Why `engine` cannot read this file of `file_bytes` bytes, a later part
+    /// of a split model, or `None` when its header proves nothing against it.
+    /// Its header describes only the weights it holds: the first part's
+    /// speaks for the model ([`Self::refusal`]).
+    pub fn part_refusal(&self, engine: &EngineAbilities, file_bytes: u64) -> Option<Reason> {
+        if file_bytes < self.least_file_bytes {
+            return Some(Reason::DamagedFile);
+        }
+        self.unknown_tensor_type(engine)
     }
 
     /// The first type of numbers in the weights that `engine` does not know.
@@ -315,5 +337,27 @@ mod tests {
             ..qwen()
         };
         assert!(absurd.memory_shortage(5_000, 10_000).is_some());
+    }
+
+    #[test]
+    fn a_later_part_of_a_split_model_answers_for_its_weights_only() {
+        // It names no architecture and holds no template: the first does.
+        let part = HeaderFacts {
+            form: CandidateForm::Incomplete,
+            architecture: None,
+            chat_template: None,
+            ..qwen()
+        };
+        let exotic = HeaderFacts {
+            tensor_types: vec![1, 145],
+            ..part.clone()
+        };
+
+        assert_eq!(part.part_refusal(&llama(), 1_000), None);
+        assert_eq!(part.part_refusal(&llama(), 999), Some(Reason::DamagedFile));
+        assert_eq!(
+            exotic.part_refusal(&llama(), 1_000),
+            Some(Reason::UnknownTensorType("145".to_owned()))
+        );
     }
 }

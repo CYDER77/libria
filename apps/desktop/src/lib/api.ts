@@ -16,6 +16,7 @@ export const ERROR_CODES = [
   'model_not_found',
   'unsupported_format',
   'incomplete_model',
+  'split_model',
   'damaged_file',
   'companion_file',
   'not_chat_model',
@@ -140,33 +141,64 @@ export interface RemoteModelView {
   downloads: number
   /** Whether its publisher asks users to accept terms first. */
   gated: boolean
-  /** The formats it offers models in. */
-  formats: ModelFormat[]
-  /**
-   * The architecture of its model in each format it offers whose
-   * architecture the catalogue names, in the order of `formats`.
-   */
-  architectures: ArchitectureView[]
+  /** What it offers in each format it has models in, never empty. */
+  offers: Offer[]
   /** Its page on Hugging Face, where its licence can be read. */
   pageUrl: string
 }
 
-/** The architecture of a repository's model in one format. Mirrors `ArchitectureView`. */
-export interface ArchitectureView {
-  /** The format of the files it is the architecture of. */
+/** What a repository offers in one format. Mirrors `OfferView`. */
+export interface Offer {
   format: ModelFormat
-  /** Its name, as those files or their configuration give it ("qwen2"). */
-  name: string
-  /** What LibrIA can do with it. */
-  support: ArchitectureSupport
+  /** The architecture of its models in this format ("qwen2"), when the catalogue names it. */
+  architecture: string | null
+  /** Whether LibrIA can run the best of them, as far as the search tells. */
+  verdict: Verdict
 }
 
 /**
- * What this version of LibrIA can do with a model of some architecture:
- * chat with it, not yet (no engine runs it), or never (the engine knows it,
- * but it is no chat model: embeddings, speech, drafts…). Mirrors `SupportView`.
+ * Whether LibrIA can run a model: it can, with what the user should know
+ * first; it cannot, with why; or nothing tells yet. Mirrors `VerdictView`.
  */
-export type ArchitectureSupport = 'supported' | 'unsupported' | 'not_chat'
+export type Verdict =
+  | { kind: 'usable'; warnings: ModelWarning[] }
+  | { kind: 'unusable'; reason: Reason }
+  | { kind: 'not_judged' }
+
+/**
+ * What the user should know before running a model: its weights are so
+ * compressed that it may answer poorly, it reasons before it answers, or
+ * the memory free now is short for it. Mirrors `WarningView`.
+ */
+export type ModelWarning = 'coarse_quantization' | 'reasoning_model' | 'tight_memory'
+
+/** The codes of the reasons why a model cannot be run, among the error codes. */
+export type ReasonCode = Extract<
+  ErrorCode,
+  | 'companion_file'
+  | 'split_model'
+  | 'incomplete_model'
+  | 'missing_model_file'
+  | 'damaged_file'
+  | 'not_chat_model'
+  | 'unsupported_architecture'
+  | 'unsupported_quantization'
+  | 'missing_chat_template'
+  | 'unsupported_chat_template'
+  | 'access_denied'
+  | 'not_enough_memory'
+>
+
+/** Why LibrIA cannot run a model of the catalogue. Mirrors `ReasonView`. */
+export interface Reason {
+  code: ReasonCode
+  /** What the reason names, if anything: a file, an architecture, a form of weights. */
+  name: string | null
+  /** For too little memory: the least the model needs, in bytes. */
+  neededBytes: number | null
+  /** For too little memory: the bytes the computer has in all. */
+  availableBytes: number | null
+}
 
 /** One page of a search. Mirrors `SearchPageView`. */
 export interface SearchPage {
@@ -207,6 +239,8 @@ export interface FileChoice {
   quantization: string | null
   /** Whether its weights are kept at 16 or 32 bits each, as a safetensors model's are. */
   unquantized: boolean
+  /** Whether LibrIA can run it, as far as the catalogue tells. */
+  verdict: Verdict
   /** Null when the system did not say how much memory it has. */
   memoryFit: MemoryFit | null
   /** The memory it likely needs once loaded. */
@@ -223,10 +257,29 @@ export interface RepositoryFiles {
   availableMemory: number | null
   /** Smallest first. */
   files: FileChoice[]
+  /** What looks like a model and cannot be downloaded as one, smallest first. */
+  setAside: SetAsideFile[]
 }
 
-/** Where a download stands. Mirrors `DownloadStateView`. */
-export type DownloadState = 'queued' | 'downloading' | 'paused' | 'failed'
+/**
+ * A file of a repository that looks like a model and that LibrIA cannot
+ * download as one: a companion file, a split model, an incomplete one.
+ * Mirrors `SetAsideView`.
+ */
+export interface SetAsideFile {
+  /** The path of the file, or of the first of them, in the repository. */
+  name: string
+  format: ModelFormat
+  sizeBytes: number
+  reason: Reason
+}
+
+/**
+ * Where a download stands: `refused` when its first bytes showed a model
+ * LibrIA cannot run, so that it stopped for good. Mirrors
+ * `DownloadStateView`.
+ */
+export type DownloadState = 'queued' | 'downloading' | 'paused' | 'failed' | 'refused'
 
 /** Why a download failed. Mirrors `FailureView`. */
 export interface DownloadFailure {
@@ -256,6 +309,8 @@ export interface DownloadView {
   state: DownloadState
   /** Why it stopped, when it failed. */
   failure: DownloadFailure | null
+  /** Why its model cannot be run, when it was refused. */
+  refusal: Reason | null
 }
 
 /** A model to download, as the catalogue gave it. Mirrors `DownloadRequestView`. */
@@ -423,9 +478,17 @@ export function searchModels(
   return invoke('search_models', { text, format, after })
 }
 
-/** The files of `repository`, smallest first, with whether each fits in memory. */
+/** The files of `repository`, smallest first, with whether LibrIA can run each. */
 export function listModelFiles(repository: string): Promise<RepositoryFiles> {
   return invoke('list_model_files', { repository })
+}
+
+/**
+ * Whether LibrIA can run `file`, by its first bytes, read on Hugging Face:
+ * for the one the user is about to download, when its listing did not tell.
+ */
+export function checkModelFile(file: DownloadRequest): Promise<Verdict> {
+  return invoke('check_model_file', { file })
 }
 
 /** Every download not ended yet, in the order asked. */
@@ -562,6 +625,7 @@ export const tauriBackend: Backend = {
   removeModel,
   searchModels,
   listModelFiles,
+  checkModelFile,
   listDownloads,
   startDownload,
   pauseDownload,

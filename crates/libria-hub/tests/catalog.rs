@@ -2,7 +2,7 @@
 //! contract: what it asks the hub, what it leaves out, and how the hub's
 //! failures reach the application. Against a fake hub on this machine.
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod support;
 
@@ -10,8 +10,13 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use libria_application::contract::model_catalog::{CatalogContent, CatalogRepository};
+use libria_application::contract::model_downloader::ServedFile;
 use libria_application::ports::{CatalogError, ModelCatalog, PageCursor, PageRequest};
-use libria_domain::{GitBlobSha1, ModelFile, ModelFormat, RemoteModel, RepositoryId, Sha256};
+use libria_domain::{
+    CandidateForm, ChatTemplate, FileHeader, FormatFacts, GitBlobSha1, HeaderFacts, ModelFile,
+    ModelFormat, RemoteFile, RemoteModel, RepositoryFacts, RepositoryId, Sha256,
+};
+use libria_gguf::test_support::GgufBytes;
 use libria_hub::{HubCatalog, HubClient, HubOptions};
 use support::FakeHub;
 
@@ -29,10 +34,15 @@ fn content() -> CatalogContent {
                 repository: repository_id(),
                 licence: Some("apache-2.0".to_owned()),
                 downloads: 2_754,
-                gated: false,
                 formats: vec![ModelFormat::Gguf],
-                safetensors_architecture: None,
-                gguf_architecture: Some("qwen2".to_owned()),
+                file_names: vec!["qwen2.5-0.5b-instruct-q4_k_m.gguf".to_owned()],
+                facts: RepositoryFacts {
+                    gguf: FormatFacts {
+                        architecture: Some("qwen2".to_owned()),
+                        ..FormatFacts::default()
+                    },
+                    ..RepositoryFacts::default()
+                },
             },
             files: vec![
                 ModelFile::new(
@@ -146,6 +156,8 @@ fn a_search_asks_the_hub_for_each_field_it_reads() {
             "gated",
             "gguf",
             "pipeline_tag",
+            "safetensors",
+            "siblings",
             "tags"
         ]
     );
@@ -389,5 +401,185 @@ fn a_hub_refusing_too_many_requests_is_rate_limited() {
         Err(CatalogError::RateLimited {
             retry_after: Some(Duration::from_secs(7))
         })
+    );
+}
+
+/// The name of the file of [`served`].
+const MODEL: &str = "Q4_K_M/Ternary-Bonsai-2-9B-PQ2_0.gguf";
+
+/// What the header of a chat model says.
+fn header_facts() -> HeaderFacts {
+    HeaderFacts {
+        form: CandidateForm::Model,
+        architecture: Some("qwen2".to_owned()),
+        holds_layers: true,
+        tensor_types: vec![142],
+        least_file_bytes: 0,
+        bytes_per_token: 0,
+        chat_template: Some(ChatTemplate::new("{{ messages }}")),
+    }
+}
+
+/// `content` as a GGUF file of the hub.
+fn served(content: Vec<u8>) -> ServedFile {
+    ServedFile {
+        file: RemoteFile {
+            repository: RepositoryId::new("prism-ml/Ternary-Bonsai-2-9B-gguf").unwrap(),
+            file: ModelFile::new(
+                MODEL,
+                content.len() as u64,
+                Sha256::from_hex(SHA256).unwrap(),
+            )
+            .unwrap(),
+        },
+        content,
+        connection_drops_at: None,
+    }
+}
+
+/// A header, then `weights_bytes` bytes of weights. The header holds a
+/// vocabulary of `vocabulary_bytes` bytes.
+fn model(vocabulary_bytes: usize, weights_bytes: usize) -> Vec<u8> {
+    let mut content = GgufBytes::saying(&header_facts())
+        .text("tokenizer.ggml.vocabulary", &"x".repeat(vocabulary_bytes))
+        .build();
+    content.resize(content.len() + weights_bytes, 0);
+    content
+}
+
+/// The ranges of the file the hub was asked for, in order.
+fn ranges(hub: &FakeHub) -> Vec<String> {
+    hub.requests()
+        .into_iter()
+        .map(|request| {
+            assert_eq!(
+                request.path,
+                format!("/prism-ml/Ternary-Bonsai-2-9B-gguf/resolve/main/{MODEL}")
+            );
+            request.range.unwrap()
+        })
+        .collect()
+}
+
+/// The tensor types the header read says, for a file whose header is
+/// whole.
+fn tensor_types(header: Option<FileHeader>) -> Vec<u32> {
+    match header {
+        Some(FileHeader::Read(facts)) => facts.tensor_types,
+        other => panic!("expected a whole header, got {other:?}"),
+    }
+}
+
+const MIB: usize = 1024 * 1024;
+
+#[test]
+fn the_header_of_a_file_is_read_without_the_rest() {
+    let served = served(model(1_000, 3 * MIB));
+    let hub = FakeHub::start().serving(std::slice::from_ref(&served));
+
+    let header = catalog_of(&hub).read_header(&served.file).unwrap();
+
+    assert!(tensor_types(header).contains(&142));
+    assert_eq!(ranges(&hub), ["bytes=0-1048575"]);
+}
+
+#[test]
+fn a_longer_header_is_read_by_ranges_that_grow_never_the_same_bytes_twice() {
+    let served = served(model(5 * MIB / 2, 3 * MIB));
+    let hub = FakeHub::start().serving(std::slice::from_ref(&served));
+
+    let header = catalog_of(&hub).read_header(&served.file).unwrap();
+
+    assert!(tensor_types(header).contains(&142));
+    // The vocabulary's length is known from the first bytes, and is less
+    // than four times them.
+    let ranges = ranges(&hub);
+    assert_eq!(ranges.len(), 2, "{ranges:?}");
+    assert!(ranges[1].starts_with("bytes=1048576-"), "{ranges:?}");
+}
+
+#[test]
+fn a_header_past_the_most_read_is_left_unread() {
+    // The length of the vocabulary is enough to know: 40 MiB are not read.
+    let mut content = GgufBytes::default()
+        .text("general.architecture", "qwen2")
+        .text("tokenizer.ggml.vocabulary", "")
+        .build();
+    let length_at = content.len() - 8;
+    content[length_at..].copy_from_slice(&(40 * MIB as u64).to_le_bytes());
+    content.resize(2 * MIB, b'x');
+    let mut served = served(content);
+    served.file.file =
+        ModelFile::new(MODEL, 8_000_000_000, Sha256::from_hex(SHA256).unwrap()).unwrap();
+    let hub = FakeHub::start().serving(std::slice::from_ref(&served));
+
+    assert_eq!(catalog_of(&hub).read_header(&served.file), Ok(None));
+    assert_eq!(hub.requests().len(), 1);
+}
+
+#[test]
+fn a_file_that_is_no_gguf_file_or_ends_in_its_header_is_damaged() {
+    let mut cut = GgufBytes::saying(&header_facts()).build();
+    cut.truncate(cut.len() - 1);
+    for content in [vec![b'x'; 3 * MIB], cut] {
+        let served = served(content);
+        let hub = FakeHub::start().serving(std::slice::from_ref(&served));
+
+        assert_eq!(
+            catalog_of(&hub).read_header(&served.file),
+            Ok(Some(FileHeader::Damaged))
+        );
+        assert_eq!(hub.requests().len(), 1);
+    }
+}
+
+#[test]
+fn a_hub_ignoring_ranges_is_not_read_past_the_bytes_asked() {
+    let served = served(model(3 * MIB / 2, 20 * MIB));
+    let hub = FakeHub::start()
+        .serving(std::slice::from_ref(&served))
+        .ignoring_ranges();
+    let asked = std::time::Instant::now();
+
+    let header = catalog_of(&hub).read_header(&served.file).unwrap();
+
+    assert!(tensor_types(header).contains(&142));
+    // The fake hub takes more than a second to send the whole file.
+    assert!(asked.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn the_failures_of_the_hub_reach_whoever_asks_for_a_header_or_the_facts() {
+    let served = served(model(1_000, 1_000));
+    let unreachable = catalog(&support::options(&FakeHub::unreachable_endpoint()));
+    let busy = FakeHub::start()
+        .serving(std::slice::from_ref(&served))
+        .refusing_too_many_requests();
+    let gated = FakeHub::start()
+        .serving(std::slice::from_ref(&served))
+        .gating("prism-ml/Ternary-Bonsai-2-9B-gguf");
+    let limited = CatalogError::RateLimited {
+        retry_after: Some(Duration::from_secs(7)),
+    };
+
+    assert_eq!(
+        unreachable.read_header(&served.file),
+        Err(CatalogError::Offline)
+    );
+    assert_eq!(
+        unreachable.facts(&served.file.repository),
+        Err(CatalogError::Offline)
+    );
+    assert_eq!(
+        catalog_of(&busy).read_header(&served.file),
+        Err(limited.clone())
+    );
+    assert_eq!(
+        catalog_of(&busy).facts(&served.file.repository),
+        Err(limited)
+    );
+    assert_eq!(
+        catalog_of(&gated).read_header(&served.file),
+        Err(CatalogError::RepositoryNotFound)
     );
 }

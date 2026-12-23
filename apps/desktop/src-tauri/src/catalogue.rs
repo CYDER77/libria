@@ -7,13 +7,15 @@
 use std::num::NonZeroUsize;
 
 use libria_application::ports::{
-    ModelCatalog, ModelDownloader, PageCursor, PageRequest, SystemMemory,
+    EngineDescription, ModelCatalog, ModelDownloader, PageCursor, PageRequest, SystemMemory,
 };
-use libria_application::use_cases;
-use libria_domain::{EngineAbilities, ModelFormat, Reason, RepositoryId};
+use libria_application::use_cases::{self, EngineDescriptions, FileJudge};
+use libria_domain::RepositoryId;
 
 use crate::error_code::code_of;
-use crate::{ErrorCode, FormatView, RepositoryFilesView, SearchPageView, SupportView};
+use crate::{
+    DownloadRequestView, ErrorCode, FormatView, RepositoryFilesView, SearchPageView, VerdictView,
+};
 
 /// How many repositories a page of results holds: a screenful, give or
 /// take, so the first answer comes quickly.
@@ -28,27 +30,21 @@ type PageAddress = Box<dyn Fn(&RepositoryId) -> String + Send + Sync>;
 /// What the engines of this version of LibrIA can run, which tells, before
 /// a download, whether LibrIA can chat with a model of the catalogue. Each
 /// engine's crate describes its own.
-#[derive(Debug, Clone)]
-pub struct KnownArchitectures {
+///
+/// `Sync`, beside `Send`, lets several commands ask them at the same time.
+pub struct Engines {
     /// What llama.cpp runs.
-    pub gguf: EngineAbilities,
+    pub gguf: Box<dyn EngineDescription + Send + Sync>,
     /// What candle runs.
-    pub safetensors: EngineAbilities,
+    pub safetensors: Box<dyn EngineDescription + Send + Sync>,
 }
 
-impl KnownArchitectures {
-    /// What LibrIA can do with a model of `architecture` in `format`: an
-    /// architecture its engine does not name is one this version does not
-    /// run.
-    pub fn support(&self, format: ModelFormat, architecture: &str) -> SupportView {
-        let engine = match format {
-            ModelFormat::Gguf => &self.gguf,
-            ModelFormat::Safetensors => &self.safetensors,
-        };
-        match engine.refusal_of(architecture) {
-            None => SupportView::Supported,
-            Some(Reason::NotChatModel(_)) => SupportView::NotChat,
-            Some(_) => SupportView::Unsupported,
+impl Engines {
+    /// The engines, as the use cases take them.
+    fn descriptions(&self) -> EngineDescriptions<'_> {
+        EngineDescriptions {
+            gguf: self.gguf.as_ref(),
+            safetensors: self.safetensors.as_ref(),
         }
     }
 }
@@ -61,35 +57,36 @@ pub struct Catalogue {
     memory: Box<dyn SystemMemory + Send + Sync>,
     downloads: Box<dyn ModelDownloader + Send + Sync>,
     page_url: PageAddress,
-    architectures: KnownArchitectures,
+    engines: Engines,
 }
 
 impl Catalogue {
     /// A catalogue searching `catalog`, telling files apart by whether
     /// they fit in `memory`, finding what earlier downloads left of them
     /// with `downloads` (on the folder the worker downloads to), naming
-    /// each repository's page with `page_url`, and telling what LibrIA
-    /// can do with each architecture by those its engines know.
+    /// each repository's page with `page_url`, and telling whether LibrIA
+    /// can run a model by what its `engines` run.
     pub fn new(
         catalog: impl ModelCatalog + Send + Sync + 'static,
         memory: impl SystemMemory + Send + Sync + 'static,
         downloads: impl ModelDownloader + Send + Sync + 'static,
         page_url: impl Fn(&RepositoryId) -> String + Send + Sync + 'static,
-        architectures: KnownArchitectures,
+        engines: Engines,
     ) -> Self {
         Self {
             catalog: Box::new(catalog),
             memory: Box::new(memory),
             downloads: Box::new(downloads),
             page_url: Box::new(page_url),
-            architectures,
+            engines,
         }
     }
 
     /// One page of the repositories whose name contains `text` (every one,
     /// most downloaded first, when it is blank), offering a model in
     /// `format` (in any format when `None`), starting `after` the cursor a
-    /// previous page gave, or at the first one.
+    /// previous page gave, or at the first one. Each comes with whether
+    /// LibrIA can run it, from what the search tells: no request more.
     pub fn search(
         &self,
         text: &str,
@@ -103,19 +100,22 @@ impl Catalogue {
         let format = format.map(Into::into);
         let page = use_cases::search_models(self.catalog.as_ref(), text, format, &request)
             .map_err(code_of)?;
+        let engines = self.engines.descriptions();
         Ok(SearchPageView::new(
             page,
             &self.page_url,
-            &self.architectures,
+            |model, format| use_cases::judge_found(engines.of(format), model),
         ))
     }
 
     /// The files of `repository` ("owner/name"), smallest first, with
-    /// whether each fits in memory and what earlier downloads left of it.
+    /// whether LibrIA can run each, whether it fits in memory and what
+    /// earlier downloads left of it.
     pub fn list_files(&self, repository: &str) -> Result<RepositoryFilesView, ErrorCode> {
         let repository = RepositoryId::new(repository).map_err(ErrorCode::from)?;
         let files = use_cases::list_model_files(
             self.catalog.as_ref(),
+            &self.engines.descriptions(),
             self.memory.as_ref(),
             self.downloads.as_ref(),
             &repository,
@@ -123,43 +123,94 @@ impl Catalogue {
         .map_err(code_of)?;
         Ok(RepositoryFilesView::from(&files))
     }
+
+    /// Whether LibrIA can run `file`, which the listing could not judge, by
+    /// the first bytes of the file itself: a few megabytes read from the
+    /// catalogue. Still not judged when they do not tell either.
+    pub fn check_file(&self, file: &DownloadRequestView) -> Result<VerdictView, ErrorCode> {
+        let judge = FileJudge {
+            engine: self.engines.gguf.as_ref(),
+            memory: self.memory.as_ref(),
+        };
+        let verdict = use_cases::check_remote_file(self.catalog.as_ref(), &judge, &file.package()?)
+            .map_err(code_of)?;
+        Ok(verdict
+            .as_ref()
+            .map_or(VerdictView::NotJudged, VerdictView::from))
+    }
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use libria_application::fakes::{
-        FakeModelCatalog, FakeModelDownloader, FakeSystemMemory, gguf_abilities,
+        FakeEngineDescription, FakeModelCatalog, FakeModelDownloader, FakeSystemMemory,
+        gguf_abilities, gguf_chat_header,
     };
     use libria_application::ports::CatalogError;
-    use libria_domain::{ModelFile, ModelFormat, RemoteFile, RemoteModel, Sha256};
+    use libria_domain::{
+        CatalogTemplate, ChatTemplate, EngineAbilities, FileHeader, FormatFacts, HeaderFacts,
+        ModelFile, ModelFormat, RemoteFile, RemoteModel, RepositoryFacts, Sha256,
+    };
 
     use super::*;
-    use crate::views::{MemoryFitView, RemoteModelView, SupportView};
+    use crate::views::{MemoryFitView, PackageFileView, RemoteModelView, WarningView};
 
     /// Engines that run Qwen 2, in both formats.
-    pub(crate) fn known_architectures() -> KnownArchitectures {
+    fn engines() -> Engines {
         let gguf = gguf_abilities();
-        KnownArchitectures {
-            safetensors: EngineAbilities {
-                format: ModelFormat::Safetensors,
-                not_chat_architectures: Vec::new(),
-                ..gguf.clone()
-            },
-            gguf,
+        let safetensors = EngineAbilities {
+            format: ModelFormat::Safetensors,
+            not_chat_architectures: Vec::new(),
+            ..gguf.clone()
+        };
+        Engines {
+            gguf: Box::new(FakeEngineDescription::new(gguf)),
+            safetensors: Box::new(FakeEngineDescription::new(safetensors)),
         }
     }
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
-    fn model(id: &str) -> RemoteModel {
+    /// What the catalogue says of a chat model of `architecture`.
+    fn chat(architecture: &str) -> FormatFacts {
+        FormatFacts {
+            architecture: Some(architecture.to_owned()),
+            chat_template: CatalogTemplate::Present(ChatTemplate::new("{{ messages }}")),
+            ..FormatFacts::default()
+        }
+    }
+
+    /// A repository with a GGUF file of `architecture`.
+    fn gguf(id: &str, architecture: &str) -> RemoteModel {
         RemoteModel {
             repository: RepositoryId::new(id).unwrap(),
             licence: Some("apache-2.0".to_owned()),
             downloads: 1_000,
-            gated: false,
             formats: vec![ModelFormat::Gguf],
-            safetensors_architecture: None,
-            gguf_architecture: None,
+            file_names: vec!["model-Q4_K_M.gguf".to_owned()],
+            facts: RepositoryFacts {
+                gguf: chat(architecture),
+                ..RepositoryFacts::default()
+            },
+        }
+    }
+
+    /// A repository with a safetensors model of `architecture`.
+    fn safetensors(id: &str, architecture: &str) -> RemoteModel {
+        let names = [
+            "model.safetensors",
+            "config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+        ];
+        RemoteModel {
+            formats: vec![ModelFormat::Safetensors],
+            file_names: names.map(str::to_owned).to_vec(),
+            facts: RepositoryFacts {
+                safetensors: chat(architecture),
+                ..RepositoryFacts::default()
+            },
+            ..gguf(id, "")
         }
     }
 
@@ -183,17 +234,17 @@ pub(crate) mod tests {
     fn catalogue_of(catalog: FakeModelCatalog, downloads: FakeModelDownloader) -> Catalogue {
         Catalogue::new(
             catalog,
-            FakeSystemMemory::with_available(10 * GIB),
+            FakeSystemMemory::with_available(10 * GIB).out_of(16 * GIB),
             downloads,
             page_url,
-            known_architectures(),
+            engines(),
         )
     }
 
     /// A catalogue of 25 Qwen repositories, numbered from 0.
     fn catalogue_of_25() -> Catalogue {
         let models = (0..25)
-            .map(|number| model(&format!("Qwen/Model-{number}")))
+            .map(|number| gguf(&format!("Qwen/Model-{number}"), "qwen2"))
             .collect();
         catalogue_of(
             FakeModelCatalog::with_models(models),
@@ -216,19 +267,38 @@ pub(crate) mod tests {
         assert_eq!(second.next, None);
     }
 
+    /// The verdict on each format `model` offers.
+    fn verdicts_of(model: &RemoteModelView) -> Vec<(FormatView, VerdictView)> {
+        model
+            .offers
+            .iter()
+            .map(|offer| (offer.format, offer.verdict.clone()))
+            .collect()
+    }
+
+    /// The verdict on a model refused with `code`, naming `name`.
+    fn unusable(code: ErrorCode, name: Option<&str>) -> VerdictView {
+        VerdictView::Unusable {
+            reason: crate::ReasonView {
+                code,
+                name: name.map(str::to_owned),
+                needed_bytes: None,
+                available_bytes: None,
+            },
+        }
+    }
+
+    const USABLE: VerdictView = VerdictView::Usable {
+        warnings: Vec::new(),
+    };
+
     #[test]
-    fn a_search_in_one_format_gives_the_repositories_offering_it_and_their_architecture() {
-        let mut safetensors = model("Qwen/Qwen2.5-0.5B-Instruct");
-        safetensors.formats = vec![ModelFormat::Safetensors];
-        safetensors.safetensors_architecture = Some("qwen2".to_owned());
-        let mut unsupported = model("state-spaces/mamba-130m");
-        unsupported.formats = vec![ModelFormat::Safetensors];
-        unsupported.safetensors_architecture = Some("mamba".to_owned());
+    fn a_search_in_one_format_gives_the_repositories_offering_it_and_their_verdict() {
         let catalogue = catalogue_of(
             FakeModelCatalog::with_models(vec![
-                model("Qwen/Qwen2.5-0.5B-Instruct-GGUF"),
-                safetensors,
-                unsupported,
+                gguf("Qwen/Qwen2.5-0.5B-Instruct-GGUF", "qwen2"),
+                safetensors("Qwen/Qwen2.5-0.5B-Instruct", "qwen2"),
+                safetensors("state-spaces/mamba-130m", "mamba"),
             ]),
             FakeModelDownloader::default(),
         );
@@ -240,64 +310,60 @@ pub(crate) mod tests {
         let found: Vec<_> = page
             .models
             .iter()
-            .map(|model| (model.repository.as_str(), support_of(model)))
+            .map(|model| (model.repository.as_str(), verdicts_of(model)))
             .collect();
+        let mamba = unusable(ErrorCode::UnsupportedArchitecture, Some("mamba"));
         assert_eq!(
             found,
             [
                 (
                     "Qwen/Qwen2.5-0.5B-Instruct",
-                    vec![(FormatView::Safetensors, SupportView::Supported)]
+                    vec![(FormatView::Safetensors, USABLE)]
                 ),
                 (
                     "state-spaces/mamba-130m",
-                    vec![(FormatView::Safetensors, SupportView::Unsupported)]
+                    vec![(FormatView::Safetensors, mamba)]
                 ),
             ]
         );
     }
 
-    fn support_of(model: &RemoteModelView) -> Vec<(FormatView, SupportView)> {
-        model
-            .architectures
-            .iter()
-            .map(|architecture| (architecture.format, architecture.support))
-            .collect()
-    }
-
     #[test]
-    fn a_gguf_architecture_is_run_unknown_or_known_not_to_chat() {
-        let gguf = |id: &str, architecture: &str| RemoteModel {
-            gguf_architecture: Some(architecture.to_owned()),
-            ..model(id)
-        };
+    fn a_search_says_of_each_gguf_repository_whether_libria_can_run_it() {
+        let mut split = gguf("Qwen/Qwen4-235B-GGUF", "qwen2");
+        split.file_names = vec!["model-Q4_K_M-00001-of-00003.gguf".to_owned()];
+        let mut gated = gguf("meta-llama/Llama-GGUF", "qwen2");
+        gated.facts.gated = true;
+        let mut unread = gguf("someone/Unread-GGUF", "");
+        unread.facts = RepositoryFacts::default();
         let catalogue = catalogue_of(
             FakeModelCatalog::with_models(vec![
                 gguf("Qwen/Qwen2.5-0.5B-Instruct-GGUF", "qwen2"),
                 gguf("unsloth/Inkling-2-Mini-GGUF", "inkling2_loop"),
                 gguf("nomic-ai/nomic-embed-text-v1.5-GGUF", "bert"),
-                model("someone/Unread-GGUF"),
+                split,
+                gated,
+                unread,
             ]),
             FakeModelDownloader::default(),
         );
 
         let page = catalogue.search("", Some(FormatView::Gguf), None).unwrap();
 
-        let found: Vec<_> = page.models.iter().map(support_of).collect();
-        assert_eq!(
-            found,
-            [
-                vec![(FormatView::Gguf, SupportView::Supported)],
-                vec![(FormatView::Gguf, SupportView::Unsupported)],
-                vec![(FormatView::Gguf, SupportView::NotChat)],
-                // The catalogue did not name it: nothing is said.
-                vec![],
-            ]
-        );
+        let found: Vec<_> = page.models.iter().flat_map(verdicts_of).collect();
+        let expected = [
+            USABLE,
+            unusable(ErrorCode::UnsupportedArchitecture, Some("inkling2_loop")),
+            unusable(ErrorCode::NotChatModel, Some("bert")),
+            unusable(ErrorCode::SplitModel, None),
+            unusable(ErrorCode::AccessDenied, None),
+            VerdictView::NotJudged,
+        ];
+        assert_eq!(found, expected.map(|verdict| (FormatView::Gguf, verdict)));
     }
 
     #[test]
-    fn a_repository_s_files_say_whether_they_fit_and_what_was_left_of_them() {
+    fn a_repository_s_files_say_whether_they_can_be_run_fit_and_what_was_left_of_them() {
         let partial = file("small-q4_k_m.gguf", 4 * GIB);
         let downloads = FakeModelDownloader::default().with_partial_file(
             &RemoteFile {
@@ -306,10 +372,23 @@ pub(crate) mod tests {
             },
             GIB,
         );
-        let catalog = FakeModelCatalog::default().with_files(
-            repository(),
-            vec![file("large-f16.gguf", 15 * GIB), partial],
-        );
+        let catalog = FakeModelCatalog::default()
+            .with_files(
+                repository(),
+                vec![
+                    file("huge-f16.gguf", 30 * GIB),
+                    file("large-q4_k_l.gguf", 12 * GIB),
+                    partial,
+                    file("mmproj-f16.gguf", GIB),
+                ],
+            )
+            .with_facts(
+                repository(),
+                RepositoryFacts {
+                    gguf: chat("qwen2"),
+                    ..RepositoryFacts::default()
+                },
+            );
 
         let listed = catalogue_of(catalog, downloads)
             .list_files("Qwen/Qwen2.5-7B-Instruct-GGUF")
@@ -325,9 +404,88 @@ pub(crate) mod tests {
             summary,
             [
                 ("small-q4_k_m.gguf", Some(MemoryFitView::Fits), GIB),
-                ("large-f16.gguf", Some(MemoryFitView::TooLarge), 0),
+                ("large-q4_k_l.gguf", Some(MemoryFitView::TooLarge), 0),
+                ("huge-f16.gguf", Some(MemoryFitView::TooLarge), 0),
             ]
         );
+        assert_eq!(listed.files[0].verdict, USABLE);
+        // Larger than the free memory only: other programs can be closed.
+        assert_eq!(
+            listed.files[1].verdict,
+            VerdictView::Usable {
+                warnings: vec![WarningView::TightMemory]
+            }
+        );
+        // Larger than all the memory of the computer.
+        let VerdictView::Unusable { reason } = &listed.files[2].verdict else {
+            panic!("{:?}", listed.files[2].verdict);
+        };
+        assert_eq!(reason.code, ErrorCode::NotEnoughMemory);
+        assert_eq!(reason.available_bytes, Some(16 * GIB));
+        let set_aside: Vec<_> = listed
+            .set_aside
+            .iter()
+            .map(|file| (file.name.as_str(), file.reason.code))
+            .collect();
+        assert_eq!(set_aside, [("mmproj-f16.gguf", ErrorCode::CompanionFile)]);
+    }
+
+    /// What the page sends to check, then download, a file of the catalogue.
+    fn request(format: FormatView, name: &str) -> DownloadRequestView {
+        DownloadRequestView {
+            repository: repository().as_str().to_owned(),
+            format,
+            files: vec![PackageFileView::from(&file(name, GIB))],
+            licence: None,
+        }
+    }
+
+    /// The catalogue where `model.gguf` starts with `header`; `None` for
+    /// one too long to read.
+    fn catalogue_with_header(header: Option<HeaderFacts>) -> Catalogue {
+        let model = RemoteFile {
+            repository: repository(),
+            file: file("model.gguf", GIB),
+        };
+        let catalog = FakeModelCatalog::default().with_header(&model, header.map(FileHeader::Read));
+        catalogue_of(catalog, FakeModelDownloader::default())
+    }
+
+    #[test]
+    fn a_file_the_catalogue_says_too_little_of_is_judged_by_its_own_header() {
+        let unreadable = HeaderFacts {
+            tensor_types: vec![142],
+            ..gguf_chat_header()
+        };
+        let cases = [
+            (Some(gguf_chat_header()), USABLE),
+            (
+                Some(unreadable),
+                unusable(ErrorCode::UnsupportedQuantization, Some("142")),
+            ),
+            (None, VerdictView::NotJudged),
+        ];
+
+        for (header, expected) in cases {
+            let catalogue = catalogue_with_header(header.clone());
+
+            let verdict = catalogue.check_file(&request(FormatView::Gguf, "model.gguf"));
+
+            assert_eq!(verdict, Ok(expected), "{header:?}");
+        }
+    }
+
+    #[test]
+    fn a_safetensors_model_has_no_header_to_check() {
+        // Asking the catalogue would fail: nothing is asked.
+        let catalogue = catalogue_of(
+            FakeModelCatalog::failing(CatalogError::Offline),
+            FakeModelDownloader::default(),
+        );
+
+        let verdict = catalogue.check_file(&request(FormatView::Safetensors, "model.safetensors"));
+
+        assert_eq!(verdict, Ok(VerdictView::NotJudged));
     }
 
     #[test]
@@ -340,6 +498,10 @@ pub(crate) mod tests {
         assert_eq!(catalogue.search("", None, None), Err(ErrorCode::Offline));
         assert_eq!(
             catalogue.list_files("Qwen/Qwen2.5-7B-Instruct-GGUF"),
+            Err(ErrorCode::Offline)
+        );
+        assert_eq!(
+            catalogue.check_file(&request(FormatView::Gguf, "model.gguf")),
             Err(ErrorCode::Offline)
         );
     }

@@ -6,9 +6,12 @@ import {
   FakeBackend,
   fileChoice,
   importedModel,
+  NOT_JUDGED,
   remoteModel,
   safetensorsChoice,
   safetensorsRepository,
+  unusable,
+  USABLE,
 } from '../testing/fake-backend'
 import { ModelsSession } from './models.svelte'
 
@@ -57,6 +60,7 @@ describe('the library', () => {
         licence: 'apache-2.0',
         state: 'paused',
         failure: null,
+        refusal: null,
       },
     ]
 
@@ -318,5 +322,59 @@ describe('the download indicator', () => {
     backend.failDownload({ code: 'offline' })
 
     expect(models.indicator).toEqual({ kind: 'failed' })
+  })
+})
+
+describe('the verdict on a file', () => {
+  const UNREAD = fileChoice('model-pq2_0.gguf', 500_000_000, { verdict: NOT_JUDGED })
+  const REFUSED = unusable('unsupported_quantization', { name: '142' })
+
+  it('is the one of the listing, asked nowhere else, when it tells', async () => {
+    await started()
+
+    await models.check(QWEN, SMALL)
+
+    expect(backend.checks).toEqual([])
+    expect(models.verdictOf(QWEN.repository, SMALL)).toEqual(USABLE)
+  })
+
+  it('is the one of the check, asked once, when the listing did not tell', async () => {
+    await started()
+
+    const checked = models.check(QWEN, UNREAD)
+    expect(models.isChecking(QWEN.repository, UNREAD)).toBe(true)
+    backend.finishCheck(REFUSED)
+    await checked
+    await models.check(QWEN, UNREAD)
+
+    expect(models.isChecking(QWEN.repository, UNREAD)).toBe(false)
+    expect(models.verdictOf(QWEN.repository, UNREAD)).toEqual(REFUSED)
+    expect(backend.checks).toHaveLength(1)
+  })
+
+  it('is asked again after a check that failed, without an error to show', async () => {
+    await started()
+
+    const checked = models.check(QWEN, UNREAD)
+    backend.failCheck('timed_out')
+    await checked
+
+    expect(models.isChecking(QWEN.repository, UNREAD)).toBe(false)
+    expect(models.verdictOf(QWEN.repository, UNREAD)).toEqual(NOT_JUDGED)
+    expect(models.failure).toBeNull()
+    void models.check(QWEN, UNREAD)
+    expect(backend.checks).toHaveLength(2)
+  })
+
+  it('is the reason a download was stopped for, kept once the download is removed', async () => {
+    await started()
+    await download(SMALL)
+
+    backend.refuseDownload('unsupported_quantization', { name: '142' })
+    expect(models.indicator).toEqual({ kind: 'failed' })
+    await models.cancel(models.downloads[0])
+
+    expect(models.downloads).toEqual([])
+    expect(models.verdictOf(QWEN.repository, SMALL)).toEqual(REFUSED)
   })
 })

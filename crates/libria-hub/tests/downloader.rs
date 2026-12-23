@@ -13,8 +13,21 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use libria_application::ports::{DownloadError, DownloadOutcome, DownloadedFile, ModelDownloader};
-use libria_domain::{GitBlobSha1, ModelFile, RemoteFile, RepositoryId, Sha256, Timestamp};
+use libria_application::ApplicationError;
+use libria_application::downloads::{DownloadQueue, DownloadState};
+use libria_application::fakes::{
+    FakeClock, FakeEngineDescription, FakeModelLibrary, FakeSystemMemory, gguf_abilities,
+    gguf_chat_header,
+};
+use libria_application::ports::{
+    DownloadError, DownloadListener, DownloadOutcome, DownloadedFile, ModelDownloader,
+};
+use libria_application::use_cases::{FileJudge, finish_download, request_download, run_download};
+use libria_domain::{
+    DownloadProgress, FileHeader, GitBlobSha1, HeaderFacts, ModelFile, ModelFormat, ModelPackage,
+    Reason, RemoteFile, RemotePackage, RepositoryId, Sha256, Timestamp,
+};
+use libria_gguf::test_support::GgufBytes;
 use libria_hub::{HubClient, HubDownloader, HubOptions};
 use support::FakeHub;
 use tempfile::TempDir;
@@ -114,20 +127,22 @@ impl Setup {
 
     fn download(&mut self, file: &RemoteFile) -> Result<DownloadOutcome, DownloadError> {
         self.downloader
-            .download(file, &mut |_| ControlFlow::Continue(()))
+            .download(file, &mut |_: DownloadProgress| ControlFlow::Continue(()))
     }
 
     /// Downloads `file` and cancels at the first progress that shows bytes
     /// downloaded; gives the bytes kept.
     fn download_and_cancel(&mut self, file: &RemoteFile) -> u64 {
         let mut kept = 0;
-        let result = self.downloader.download(file, &mut |progress| {
-            kept = progress.downloaded_bytes();
-            if kept == 0 {
-                return ControlFlow::Continue(());
-            }
-            ControlFlow::Break(())
-        });
+        let result = self
+            .downloader
+            .download(file, &mut |progress: DownloadProgress| {
+                kept = progress.downloaded_bytes();
+                if kept == 0 {
+                    return ControlFlow::Continue(());
+                }
+                ControlFlow::Break(())
+            });
         assert_eq!(result, Ok(DownloadOutcome::Cancelled));
         kept
     }
@@ -827,4 +842,167 @@ fn a_file_kept_in_git_stopped_midway_resumes_by_reading_back_its_bytes() {
 
     assert_eq!(&downloaded.checksum, served.file.file.checksum());
     assert_eq!(fs::read(&downloaded.path).unwrap(), content());
+}
+
+/// A chat model's GGUF file of a few hundred kibibytes, whose weights hold
+/// `tensor_type`.
+fn served_model(tensor_type: u32) -> ServedFile {
+    let mut content = GgufBytes::saying(&HeaderFacts {
+        tensor_types: vec![tensor_type],
+        ..gguf_chat_header()
+    })
+    // Longer than the first piece of the file the hub sends.
+    .text("tokenizer.ggml.vocabulary", &"x".repeat(40 * 1024))
+    .build();
+    content.resize(600 * 1024, 0);
+    ServedFile {
+        file: remote_file(
+            "bartowski/Llama-3.2-1B-Instruct-GGUF",
+            "Q4_K_M/Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+            content.len() as u64,
+            &sha256_of(&content),
+        ),
+        content,
+        connection_drops_at: None,
+    }
+}
+
+/// Notes the header it hears, and stops the download there when told to.
+#[derive(Default)]
+struct HeaderListener {
+    headers: Vec<FileHeader>,
+    stops: bool,
+}
+
+impl DownloadListener for HeaderListener {
+    fn on_progress(&mut self, _: DownloadProgress) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+
+    fn on_header(&mut self, header: &FileHeader) -> ControlFlow<()> {
+        self.headers.push(header.clone());
+        if self.stops {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+}
+
+#[test]
+fn a_download_whose_header_shows_an_unknown_tensor_type_stops_and_leaves_nothing() {
+    let served = served_model(145);
+    let hub = FakeHub::start().serving(std::slice::from_ref(&served));
+    let mut setup = Setup::of(&hub);
+    let package = RemotePackage {
+        repository: served.file.repository.clone(),
+        package: ModelPackage::new(ModelFormat::Gguf, vec![served.file.file.clone()]).unwrap(),
+    };
+    let mut library = FakeModelLibrary::default();
+    let mut queue = DownloadQueue::new();
+    request_download(&mut queue, &setup.downloader, package, None);
+    let job = queue.start_next().unwrap();
+    let judge = FileJudge {
+        engine: &FakeEngineDescription::new(gguf_abilities()),
+        memory: &FakeSystemMemory::unknown(),
+    };
+    let mut most = 0;
+
+    let finished = run_download(&mut setup.downloader, &judge, job, &mut |progress| {
+        most = most.max(progress.downloaded_bytes());
+    });
+    let added = finish_download(
+        &mut queue,
+        &mut setup.downloader,
+        &mut library,
+        &FakeClock::at(Timestamp::from_unix_millis(0)),
+        finished,
+    );
+
+    assert_eq!(added, Ok(None));
+    assert_eq!(
+        queue.downloads().next().unwrap().state(),
+        &DownloadState::Failed(ApplicationError::Unusable(Reason::UnknownTensorType(
+            "145".to_owned()
+        )))
+    );
+    assert!(most < served.content.len() as u64 / 2, "{most} bytes");
+    assert!(!setup.final_path().exists());
+    assert!(!setup.partial_path().exists());
+    assert!(!setup.state_path().exists());
+    let asked = hub.requests();
+    let transfers = asked.iter().filter(|request| request.method == "GET");
+    assert_eq!(transfers.count(), 1, "{asked:?}");
+}
+
+#[test]
+fn a_model_whose_header_proves_nothing_against_it_arrives_whole() {
+    let served = served_model(12);
+    let hub = FakeHub::start().serving(std::slice::from_ref(&served));
+    let mut setup = Setup::of(&hub);
+    let mut listener = HeaderListener::default();
+
+    let downloaded = complete(setup.downloader.download(&served.file, &mut listener));
+
+    assert_eq!(fs::read(downloaded.path).unwrap(), served.content);
+    let [FileHeader::Read(header)] = listener.headers.as_slice() else {
+        panic!("expected one whole header, got {:?}", listener.headers);
+    };
+    assert!(header.tensor_types.contains(&12));
+}
+
+#[test]
+fn the_header_of_a_partial_file_is_read_before_asking_the_hub() {
+    let served = served_model(145);
+    let hub = FakeHub::start().serving(std::slice::from_ref(&served));
+    let mut setup = Setup::of(&hub);
+    // Left by a version that did not look at it.
+    fs::create_dir_all(setup.partial_path().parent().unwrap()).unwrap();
+    fs::write(setup.partial_path(), &served.content[..300 * 1024]).unwrap();
+    let mut listener = HeaderListener {
+        stops: true,
+        ..HeaderListener::default()
+    };
+
+    let outcome = setup.downloader.download(&served.file, &mut listener);
+
+    assert_eq!(outcome, Ok(DownloadOutcome::Cancelled));
+    assert_eq!(listener.headers.len(), 1);
+    assert_eq!(hub.requests(), []);
+}
+
+#[test]
+fn a_header_only_partly_on_disk_is_told_once_the_rest_arrives() {
+    let served = served_model(145);
+    let hub = FakeHub::start().serving(std::slice::from_ref(&served));
+    let mut setup = Setup::of(&hub);
+    fs::create_dir_all(setup.partial_path().parent().unwrap()).unwrap();
+    fs::write(setup.partial_path(), &served.content[..10 * 1024]).unwrap();
+    let mut listener = HeaderListener::default();
+
+    complete(setup.downloader.download(&served.file, &mut listener));
+
+    assert!(matches!(listener.headers.as_slice(), [FileHeader::Read(_)]));
+}
+
+#[test]
+fn a_file_that_ends_before_its_header_does_is_damaged() {
+    let mut served = served_model(12);
+    served.content.truncate(20 * 1024);
+    served.file = remote_file(
+        "bartowski/Llama-3.2-1B-Instruct-GGUF",
+        "Q4_K_M/Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+        served.content.len() as u64,
+        &sha256_of(&served.content),
+    );
+    let hub = FakeHub::start().serving(std::slice::from_ref(&served));
+    let mut listener = HeaderListener::default();
+
+    complete(
+        Setup::of(&hub)
+            .downloader
+            .download(&served.file, &mut listener),
+    );
+
+    assert_eq!(listener.headers, [FileHeader::Damaged]);
 }

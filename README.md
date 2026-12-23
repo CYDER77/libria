@@ -85,11 +85,14 @@ The easiest way is from the app: click **Choose a model…**, which opens
 **My models**, then the **Discover** tab, which searches Hugging Face.
 Search for `qwen2.5-0.5b-instruct`, open
 `Qwen/Qwen2.5-0.5B-Instruct-GGUF`, and click **Download** beside the
-`Q4_K_M` file. Discover lists only models that write text, and marks
-those LibrIA cannot chat with: "not supported yet" for an architecture
-this version does not run, "not a chat model" for an embedding model, a
-voice or a draft for another model. Each file says whether it fits in
-your free memory.
+`Q4_K_M` file. Discover lists only models that write text, and greys
+those LibrIA cannot run, with the reason: an architecture this version
+does not know, a model split into several files, one too large for this
+computer… Each file says whether it fits in your free memory.
+When Hugging Face does not say enough of a file, LibrIA reads its first
+megabytes once you choose it; and it checks every GGUF file again as its
+first bytes arrive, stopping the download, and deleting it, if the file
+cannot be used.
 Before downloading, LibrIA shows the model's licence: each model has its
 own, which LibrIA's does not cover. Once downloaded, click **Use** in
 **My models**, and wait for its name to appear in the top bar.
@@ -146,7 +149,7 @@ Version 0.4.0 is deliberately small. In particular:
   shown again, but a model must be chosen before writing: click **Use**
   beside it in **My models**.
 - **Some models cannot be downloaded from the app.** Models published
-  in several files (`…-00001-of-00003.gguf`) are not listed, and
+  in several files (`…-00001-of-00003.gguf`) are shown but greyed, and
   repositories with restricted access, whose terms must be accepted on
   Hugging Face, are refused: LibrIA uses no Hugging Face account, not
   even one you logged in to with other tools. Download those yourself
@@ -164,8 +167,8 @@ Version 0.4.0 is deliberately small. In particular:
 - **A reply cut short by a limit looks complete.** A reply stops at 2048
   tokens, or earlier when the context window is full; it is then shown
   as finished, not as "Stopped before the end".
-- **Safetensors models: Qwen2 and Qwen2.5 only.** Discover marks the
-  other architectures as "not supported yet", and they are refused when
+- **Safetensors models: Qwen2 and Qwen2.5 only.** Discover greys the
+  models of other architectures, and they are refused when
   they load. Safetensors weights are not quantized: a 7-billion-weight
   model needs about 15 GB of memory, and LibrIA refuses to load a model
   that does not fit in the memory to spare.
@@ -184,10 +187,14 @@ Version 0.4.0 is deliberately small. In particular:
   there is.
 - **Some recent model families are refused.** LibrIA runs one pinned
   build of llama.cpp (`b13368`), which knows 153 architectures of chat
-  models. A model of a newer family is marked "not supported yet" in
-  Discover and refused when it is imported. Discover reads the
-  architecture the Hugging Face hub gives for the repository: when the hub
-  names none, nothing is marked.
+  models. A model of a newer family is greyed in Discover and refused
+  when it is imported.
+- **Discover's word on a repository comes from one of its files.** The
+  Hugging Face hub describes a single GGUF file of each repository, and
+  LibrIA takes its word for the others. A model it says nothing of is
+  marked "not checked"; another file of the repository may turn out not
+  to work, which LibrIA then finds in the first megabytes of its
+  download.
 - **A model's reasoning is shown as part of its answer**, between
   `<think>` and `</think>`, and counts in the length of the reply.
 - **Safetensors models run on the CPU only.** `libria-candle` can use a
@@ -206,8 +213,9 @@ It goes online only when you ask it to, and only to Hugging Face:
 
 - **Nothing is sent at start-up.** The models screen opens on **My
   models**; an unfinished download comes back paused. Opening
-  **Discover**, searching, opening a repository, and downloading or
-  resuming a file are the only actions that reach the network.
+  **Discover**, searching, opening a repository, choosing a file to
+  download (its first megabytes may be read to check it), and downloading
+  or resuming it are the only actions that reach the network.
 - **What Hugging Face receives**: your search text, the repositories you
   open, the files you download, and the names and versions of LibrIA
   and of the libraries it downloads with, as their user agent. Like any

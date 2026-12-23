@@ -67,6 +67,27 @@ impl Quantization {
             .and_then(|rest| rest.chars().next());
         matches!(bits, Some('1' | '2'))
     }
+
+    /// Whether an engine that reads `tensor_types` knows the weights the
+    /// label names. "Q4_K_M" and "Q4_K_S" both mix "Q4_K" with other types,
+    /// so the size at the end is not compared, on either side.
+    pub fn is_known_to(&self, tensor_types: &[String]) -> bool {
+        tensor_types
+            .iter()
+            .any(|tensor_type| without_size(tensor_type) == without_size(&self.0))
+    }
+}
+
+/// The sizes that may end a label: how much of a model is kept in finer
+/// types than the one named.
+const SIZES: [&str; 6] = ["XXS", "XS", "S", "M", "L", "XL"];
+
+/// `label` without the size that ends it, if one does.
+fn without_size(label: &str) -> &str {
+    match label.rsplit_once('_') {
+        Some((family, size)) if SIZES.contains(&size) => family,
+        _ => label,
+    }
 }
 
 /// The label of `piece`, one piece of a file name between separators,
@@ -218,6 +239,32 @@ mod tests {
 
         for file_name in names {
             assert_eq!(label(file_name), None, "{file_name}");
+        }
+    }
+
+    #[test]
+    fn a_label_is_known_when_an_engine_reads_its_type_whatever_the_size() {
+        let engine = ["Q4_K", "Q8_0", "IQ2_S", "IQ3_XXS", "TQ1_0", "BF16"].map(str::to_owned);
+        let known = |name: &str| {
+            Quantization::from_file_name(name).is_some_and(|label| label.is_known_to(&engine))
+        };
+
+        // The size after the type tells how a model mixes types, all of the
+        // same family.
+        for name in [
+            "m-Q4_K_M.gguf",
+            "m-Q4_K_XL.gguf",
+            "m-IQ2_M.gguf",
+            "m-IQ3_M.gguf",
+        ] {
+            assert!(known(name), "{name}");
+        }
+        for name in ["m-Q8_0.gguf", "m-TQ1_0.gguf", "m-bf16.gguf"] {
+            assert!(known(name), "{name}");
+        }
+        // Repacked for one processor, or of another program: other types.
+        for name in ["m-Q4_0_4_4.gguf", "m-TQ3_0.gguf", "m-Q5_K_M.gguf"] {
+            assert!(!known(name), "{name}");
         }
     }
 }

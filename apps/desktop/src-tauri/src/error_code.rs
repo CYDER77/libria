@@ -27,6 +27,9 @@ pub enum ErrorCode {
     /// The file holds only part of a model, such as a multi-token
     /// prediction head, and cannot chat on its own.
     IncompleteModel,
+    /// The file is one part of a model split into several files, which
+    /// LibrIA cannot put together yet.
+    SplitModel,
     /// The model's file is damaged or was cut short.
     DamagedFile,
     /// The file goes with a model, such as a vision projector, and is none
@@ -139,6 +142,9 @@ pub(crate) fn code_of(error: ApplicationError) -> ErrorCode {
         ApplicationError::Library(LibraryError::Unusable(reason)) => {
             tracing::warn!("the model cannot be run, {reason:?}: not imported");
         }
+        ApplicationError::Unusable(reason) => {
+            tracing::warn!("the model cannot be run, {reason:?}: not downloaded");
+        }
         ApplicationError::Repository(RepositoryError::StorageFailure(details)) => {
             tracing::error!("conversation storage failure: {details}");
         }
@@ -177,6 +183,7 @@ impl From<ApplicationError> for ErrorCode {
             ApplicationError::ModelLoaded => Self::ModelLoaded,
             ApplicationError::Catalog(error) => error.into(),
             ApplicationError::Download(error) => error.into(),
+            ApplicationError::Unusable(reason) => reason.into(),
             ApplicationError::NotEnoughDiskSpace { .. } => Self::NotEnoughDiskSpace,
             ApplicationError::ChecksumMismatch => Self::ChecksumMismatch,
             // A bug in the downloader, which the transfer thread logs.
@@ -250,13 +257,15 @@ impl From<LibraryError> for ErrorCode {
     }
 }
 
-/// One code per kind of reason, wherever a model is refused: as it is
-/// imported or as it is loaded, the user meets the same problem.
+/// One code per kind of reason, wherever a model is refused: before it is
+/// downloaded, as it is imported or as it is loaded, the user meets the
+/// same problem.
 impl From<Reason> for ErrorCode {
     fn from(reason: Reason) -> Self {
         match reason {
             Reason::CompanionFile => Self::CompanionFile,
-            Reason::SplitModel | Reason::MissingFiles(None) => Self::IncompleteModel,
+            Reason::SplitModel => Self::SplitModel,
+            Reason::MissingFiles(None) => Self::IncompleteModel,
             Reason::MissingFiles(Some(_)) => Self::MissingModelFile,
             Reason::DamagedFile => Self::DamagedFile,
             Reason::NotChatModel(_) => Self::NotChatModel,
@@ -327,7 +336,7 @@ mod tests {
 
     #[test]
     fn the_details_a_code_drops_are_logged_first() {
-        let cases: [(ApplicationError, ErrorCode, &str); 16] = [
+        let cases: [(ApplicationError, ErrorCode, &str); 17] = [
             (
                 InferenceError::EngineFailure("out of memory".to_owned()).into(),
                 ErrorCode::EngineFailure,
@@ -368,6 +377,11 @@ mod tests {
                 LibraryError::Unusable(Reason::NotChatModel("eagle3".to_owned())).into(),
                 ErrorCode::NotChatModel,
                 "eagle3",
+            ),
+            (
+                ApplicationError::Unusable(Reason::UnknownTensorType("145".to_owned())),
+                ErrorCode::UnsupportedQuantization,
+                "145",
             ),
             (
                 InferenceError::from(Reason::TooLarge(Some(MemoryShortage {
@@ -580,11 +594,11 @@ mod tests {
     }
 
     #[test]
-    fn a_reason_has_the_same_code_when_a_model_is_imported_and_when_it_is_loaded() {
+    fn a_reason_has_the_same_code_when_a_model_is_downloaded_imported_or_loaded() {
         let name = || "some name".to_owned();
         let cases = [
             (Reason::CompanionFile, ErrorCode::CompanionFile),
-            (Reason::SplitModel, ErrorCode::IncompleteModel),
+            (Reason::SplitModel, ErrorCode::SplitModel),
             (Reason::MissingFiles(None), ErrorCode::IncompleteModel),
             (
                 Reason::MissingFiles(Some(name())),
@@ -614,11 +628,13 @@ mod tests {
         ];
 
         for (reason, code) in cases {
+            let downloaded = ApplicationError::Unusable(reason.clone());
             let imported = LibraryError::Unusable(reason.clone());
             let loaded = InferenceError::Unusable {
                 reason,
                 details: None,
             };
+            assert_eq!(ErrorCode::from(downloaded), code, "{loaded:?}");
             assert_eq!(ErrorCode::from(imported), code, "{loaded:?}");
             assert_eq!(ErrorCode::from(loaded.clone()), code, "{loaded:?}");
         }
@@ -681,12 +697,13 @@ mod tests {
     }
 
     /// Every code, in declaration order.
-    const EVERY_CODE: [ErrorCode; 40] = [
+    const EVERY_CODE: [ErrorCode; 41] = [
         ErrorCode::EmptyMessage,
         ErrorCode::InvalidModelPath,
         ErrorCode::ModelNotFound,
         ErrorCode::UnsupportedFormat,
         ErrorCode::IncompleteModel,
+        ErrorCode::SplitModel,
         ErrorCode::DamagedFile,
         ErrorCode::CompanionFile,
         ErrorCode::NotChatModel,
@@ -734,6 +751,7 @@ mod tests {
             | ErrorCode::ModelNotFound
             | ErrorCode::UnsupportedFormat
             | ErrorCode::IncompleteModel
+            | ErrorCode::SplitModel
             | ErrorCode::DamagedFile
             | ErrorCode::CompanionFile
             | ErrorCode::NotChatModel

@@ -1,9 +1,10 @@
 use libria_domain::{
-    MemoryFit, ModelPackage, RemotePackage, RepositoryId, estimate_memory_fit,
-    estimate_memory_needed,
+    Candidate, CandidateForm, Judgement, MemoryFit, ModelFormat, ModelPackage, RemotePackage,
+    RepositoryId, Verdict, estimate_memory_fit, estimate_memory_needed,
 };
 
 use super::download::bytes_on_disk;
+use super::judge_repository::{EngineDescriptions, judge_repository};
 use crate::ApplicationError;
 use crate::ports::{ModelCatalog, ModelDownloader, SystemMemory};
 
@@ -18,6 +19,10 @@ pub struct RepositoryFiles {
     pub available_memory: Option<u64>,
     /// The models, smallest first.
     pub files: Vec<FileChoice>,
+    /// What looks like a model and cannot be downloaded as one, smallest
+    /// first: the files that go with a model, the split models, a
+    /// safetensors model without all its files. Each unusable, with why.
+    pub set_aside: Vec<Judgement>,
 }
 
 /// One model the user may download, with what helps them choose it.
@@ -28,6 +33,8 @@ pub struct FileChoice {
     /// The model: its format and its files, each with its name, size and
     /// checksum, the main one first.
     pub package: ModelPackage,
+    /// Whether LibrIA can run it, as far as the catalogue tells.
+    pub verdict: Verdict,
     /// Whether it is likely to fit in the memory to spare, or `None` when
     /// the system did not say how much there is.
     pub memory_fit: Option<MemoryFit>,
@@ -48,16 +55,29 @@ pub struct FileChoice {
 /// [`estimate_memory_fit`]), counting its weights only, and the bytes
 /// earlier downloads left.
 ///
+/// Each comes too with whether LibrIA can run it (see
+/// [`judge_repository`]), from what the catalogue says, without reading any
+/// file. When the catalogue lists the files and fails to say the rest, the
+/// models are not judged: the download will check them.
+///
 /// A file on disk that cannot be measured counts as none: the download
 /// itself will say what is wrong.
 pub fn list_model_files(
     catalog: &dyn ModelCatalog,
+    engines: &EngineDescriptions<'_>,
     memory: &dyn SystemMemory,
     downloader: &dyn ModelDownloader,
     repository: &RepositoryId,
 ) -> Result<RepositoryFiles, ApplicationError> {
     let available_memory = memory.available_bytes();
-    let mut files: Vec<FileChoice> = ModelPackage::in_repository(&catalog.list_files(repository)?)
+    let listed = catalog.list_files(repository)?;
+    let facts = catalog.facts(repository).unwrap_or_default();
+    let (models, mut set_aside): (Vec<Judgement>, Vec<Judgement>) =
+        [ModelFormat::Gguf, ModelFormat::Safetensors]
+            .into_iter()
+            .flat_map(|format| judge_repository(engines.of(format), memory, &listed, &facts))
+            .partition(|judgement| judgement.candidate.form() == CandidateForm::Model);
+    let mut files: Vec<FileChoice> = ModelPackage::in_repository(&listed)
         .into_iter()
         .map(|package| {
             let remote = RemotePackage {
@@ -65,6 +85,7 @@ pub fn list_model_files(
                 package,
             };
             FileChoice {
+                verdict: verdict_on(&remote.package, &models),
                 memory_fit: available_memory
                     .map(|memory| estimate_memory_fit(remote.package.weights_bytes(), memory)),
                 memory_needed: estimate_memory_needed(remote.package.weights_bytes()),
@@ -74,18 +95,38 @@ pub fn list_model_files(
         })
         .collect();
     files.sort_by_key(|choice| choice.package.size_bytes());
+    set_aside.sort_by_key(|judgement| judgement.candidate.weights_bytes());
     Ok(RepositoryFiles {
         available_memory,
         files,
+        set_aside,
     })
+}
+
+/// The verdict on `package` among `judgements`, those of its repository's
+/// models: every package is one of them.
+fn verdict_on(package: &ModelPackage, judgements: &[Judgement]) -> Verdict {
+    let candidate = Candidate::of_package(package);
+    judgements
+        .iter()
+        .find(|judgement| judgement.candidate == candidate)
+        .map_or(Verdict::NotJudged(Vec::new()), |judgement| {
+            judgement.verdict.clone()
+        })
 }
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::{GitBlobSha1, ModelFile, ModelFormat, Quantization, RemoteFile, Sha256};
+    use libria_domain::{
+        CatalogTemplate, ChatTemplate, EngineAbilities, FormatFacts, GitBlobSha1, MissingFact,
+        ModelFile, ModelFormat, Quantization, Reason, RemoteFile, RepositoryFacts, Sha256, Warning,
+    };
 
     use super::*;
-    use crate::fakes::{FakeModelCatalog, FakeModelDownloader, FakeSystemMemory};
+    use crate::fakes::{
+        FakeEngineDescription, FakeModelCatalog, FakeModelDownloader, FakeSystemMemory,
+        gguf_abilities,
+    };
     use crate::ports::CatalogError;
 
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -112,7 +153,24 @@ mod tests {
         memory: FakeSystemMemory,
         downloader: &FakeModelDownloader,
     ) -> RepositoryFiles {
-        list_model_files(catalog, &memory, downloader, &repository()).unwrap()
+        list_with(catalog, &memory, downloader).unwrap()
+    }
+
+    /// Lists the files for engines that run Qwen2, in either format.
+    fn list_with(
+        catalog: &FakeModelCatalog,
+        memory: &FakeSystemMemory,
+        downloader: &FakeModelDownloader,
+    ) -> Result<RepositoryFiles, ApplicationError> {
+        let safetensors = EngineAbilities {
+            format: ModelFormat::Safetensors,
+            ..gguf_abilities()
+        };
+        let engines = EngineDescriptions {
+            gguf: &FakeEngineDescription::new(gguf_abilities()),
+            safetensors: &FakeEngineDescription::new(safetensors),
+        };
+        list_model_files(catalog, &engines, memory, downloader, &repository())
     }
 
     fn names(listed: &RepositoryFiles) -> Vec<&str> {
@@ -346,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn the_parts_of_a_split_model_are_left_out() {
+    fn a_split_model_is_set_aside_once_and_says_so() {
         let catalog = catalog_with(vec![
             file("Qwen2.5-7B-Instruct-Q4_K_M.gguf", 4 * GIB),
             file("Qwen2.5-7B-Instruct-F16-00001-of-00002.gguf", 8 * GIB),
@@ -360,10 +418,18 @@ mod tests {
         );
 
         assert_eq!(names(&listed), ["Qwen2.5-7B-Instruct-Q4_K_M.gguf"]);
+        assert_eq!(
+            set_aside(&listed),
+            [(
+                "Qwen2.5-7B-Instruct-F16-00001-of-00002.gguf",
+                15 * GIB,
+                &Verdict::Unusable(Reason::SplitModel)
+            )]
+        );
     }
 
     #[test]
-    fn the_files_that_go_with_a_model_are_left_out() {
+    fn the_files_that_go_with_a_model_are_set_aside_smallest_first() {
         let catalog = catalog_with(vec![
             file("Qwen3.8-Flash-Next-Q4_K_M.gguf", 40 * GIB),
             file("MTP/mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf", 3 * GIB),
@@ -379,6 +445,139 @@ mod tests {
         );
 
         assert_eq!(names(&listed), ["Qwen3.8-Flash-Next-Q4_K_M.gguf"]);
+        let companion = &Verdict::Unusable(Reason::CompanionFile);
+        assert_eq!(
+            set_aside(&listed),
+            [
+                ("imatrix_unsloth.gguf", 1_000, companion),
+                ("mmproj-F16.gguf", GIB, companion),
+                ("dspark-Qwen3.8-Flash-Next-Q8_0.gguf", GIB, companion),
+                ("MTP/mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf", 3 * GIB, companion),
+            ]
+        );
+    }
+
+    #[test]
+    fn safetensors_weights_without_their_other_files_are_set_aside() {
+        let catalog = catalog_with(vec![file("model.safetensors", GIB)]);
+
+        let listed = list(
+            &catalog,
+            FakeSystemMemory::unknown(),
+            &FakeModelDownloader::default(),
+        );
+
+        assert!(listed.files.is_empty());
+        assert_eq!(
+            set_aside(&listed),
+            [(
+                "model.safetensors",
+                GIB,
+                &Verdict::Unusable(Reason::MissingFiles(None))
+            )]
+        );
+    }
+
+    /// The name, weight and verdict of each file set aside.
+    fn set_aside(listed: &RepositoryFiles) -> Vec<(&str, u64, &Verdict)> {
+        listed
+            .set_aside
+            .iter()
+            .map(|judgement| {
+                let candidate = &judgement.candidate;
+                (
+                    candidate.name(),
+                    candidate.weights_bytes(),
+                    &judgement.verdict,
+                )
+            })
+            .collect()
+    }
+
+    /// Facts of a Qwen2 model the engines run, in both formats.
+    fn qwen2() -> RepositoryFacts {
+        let facts = FormatFacts {
+            architecture: Some("qwen2".to_owned()),
+            chat_template: CatalogTemplate::Present(ChatTemplate::new("{{ messages }}")),
+            ..FormatFacts::default()
+        };
+        RepositoryFacts {
+            gated: false,
+            gguf: facts.clone(),
+            safetensors: FormatFacts {
+                architecture: Some("mamba".to_owned()),
+                ..facts
+            },
+        }
+    }
+
+    #[test]
+    fn each_model_comes_with_its_verdict() {
+        let mut files = mixed_repository();
+        files.push(file("qwen2.5-7b-instruct.gguf", 9 * GIB));
+        let catalog = catalog_with(files).with_facts(repository(), qwen2());
+
+        let listed = list(
+            &catalog,
+            FakeSystemMemory::with_available(4 * GIB).out_of(20 * GIB),
+            &FakeModelDownloader::default(),
+        );
+
+        let verdicts: Vec<_> = listed
+            .files
+            .iter()
+            .map(|choice| (choice.package.name(), choice.verdict.clone()))
+            .collect();
+        let tight = Verdict::UsableWithWarnings(vec![Warning::TightMemory]);
+        assert_eq!(
+            verdicts,
+            [
+                ("qwen2.5-7b-instruct-q4_k_m.gguf", tight),
+                // Its engine reads no Q8_0: only its header can tell.
+                (
+                    "qwen2.5-7b-instruct-q8_0.gguf",
+                    Verdict::NotJudged(vec![MissingFact::TensorTypes])
+                ),
+                (
+                    "qwen2.5-7b-instruct.gguf",
+                    Verdict::NotJudged(vec![MissingFact::TensorTypes])
+                ),
+                (
+                    "model.safetensors.index.json",
+                    Verdict::Unusable(Reason::UnknownArchitecture("mamba".to_owned()))
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_header_is_read_to_list_the_files() {
+        let catalog = catalog_with(mixed_repository());
+
+        list(
+            &catalog,
+            FakeSystemMemory::unknown(),
+            &FakeModelDownloader::default(),
+        );
+
+        assert!(catalog.headers_read().is_empty());
+    }
+
+    #[test]
+    fn a_catalogue_that_does_not_give_the_facts_leaves_the_files_not_judged() {
+        let catalog = catalog_with(vec![file("small-q4_k_m.gguf", GIB)])
+            .without_facts(CatalogError::TimedOut);
+
+        let listed = list(
+            &catalog,
+            FakeSystemMemory::unknown(),
+            &FakeModelDownloader::default(),
+        );
+
+        assert_eq!(
+            listed.files[0].verdict,
+            Verdict::NotJudged(vec![MissingFact::Architecture, MissingFact::ChatTemplate])
+        );
     }
 
     #[test]
@@ -405,11 +604,10 @@ mod tests {
         let catalog = FakeModelCatalog::default();
 
         assert_eq!(
-            list_model_files(
+            list_with(
                 &catalog,
                 &FakeSystemMemory::unknown(),
                 &FakeModelDownloader::default(),
-                &repository()
             ),
             Err(ApplicationError::Catalog(CatalogError::RepositoryNotFound))
         );

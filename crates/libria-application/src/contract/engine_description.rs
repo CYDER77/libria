@@ -103,7 +103,7 @@ pub fn the_engine_reads_some_tensor_type(description: &dyn EngineDescription, _:
 pub fn a_chatml_template_is_accepted(description: &dyn EngineDescription, _: ModelFormat) {
     let template = ChatTemplate::new(CHATML).with_special_tokens(None, Some("<|im_end|>"));
 
-    assert!(description.accepts_chat_template(&template));
+    assert_eq!(description.accepts_chat_template(&template), Some(true));
 }
 
 /// A template that lays out no conversation and refuses every one cannot
@@ -115,5 +115,5 @@ pub fn a_template_that_refuses_every_conversation_is_refused(
     let template =
         ChatTemplate::new("{{ raise_exception('This template refuses every conversation.') }}");
 
-    assert!(!description.accepts_chat_template(&template));
+    assert_eq!(description.accepts_chat_template(&template), Some(false));
 }

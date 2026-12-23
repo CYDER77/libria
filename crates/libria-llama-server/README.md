@@ -117,7 +117,10 @@ conversations nor the key.
 `engines/llama-server-capabilities.toml`, read in llama.cpp's sources by
 `just engine-capabilities` and built into the crate, holds the architectures
 and the tensor types. A chat template is judged by the server itself
-(`--chat-template-file <file> --help`, about 10 ms, without a model).
+(`--chat-template-file <file> --help`, about 10 ms, without a model), once
+for each template: a `LlamaServerDescription` and its clones share what they
+learnt. When the server cannot run (it is not installed), the template is
+not known, neither accepted nor refused.
 
 ## Speed
 

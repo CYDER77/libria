@@ -13,6 +13,9 @@ pub(crate) struct Options {
     /// The memory to judge models against, in bytes, or `None` for the
     /// whole memory of the machine the census runs on.
     pub memory_bytes: Option<u64>,
+    /// Whether to read the header of each GGUF repository's best file, a
+    /// few megabytes each, besides what the hub says.
+    pub deep: bool,
     /// Whether the hub's answers kept on disk are used, and whether the
     /// network may be.
     pub mode: CacheMode,
@@ -26,7 +29,7 @@ pub(crate) struct Options {
 }
 
 /// How to call the census, for the message of a wrong command line.
-pub(crate) const USAGE: &str = "usage: libria-census [--top N] [--memory-gib N] \
+pub(crate) const USAGE: &str = "usage: libria-census [--top N] [--memory-gib N] [--deep] \
 [--offline | --refresh] [--watchlist FILE] [--cache FOLDER] [--output FOLDER]";
 
 impl Default for Options {
@@ -37,6 +40,7 @@ impl Default for Options {
         Self {
             top: 200,
             memory_bytes: None,
+            deep: false,
             mode: CacheMode::UseKept,
             watchlist: PathBuf::from("compat/watchlist.toml"),
             cache: PathBuf::from("compat/cache"),
@@ -66,6 +70,7 @@ impl Options {
                         .map_err(|_| CensusError::Usage(format!("{option} is too large")))?;
                     options.memory_bytes = Some(gibibytes.saturating_mul(GIB));
                 }
+                "--deep" => options.deep = true,
                 "--offline" | "--refresh" => {
                     modes += 1;
                     options.mode = if option == "--offline" {
@@ -114,6 +119,7 @@ mod tests {
     fn no_argument_gives_the_defaults() {
         assert_eq!(parse(&[]).unwrap(), Options::default());
         assert_eq!(Options::default().top, 200);
+        assert!(!Options::default().deep);
     }
 
     #[test]
@@ -123,6 +129,7 @@ mod tests {
             "50",
             "--memory-gib",
             "16",
+            "--deep",
             "--refresh",
             "--watchlist",
             "list.toml",
@@ -138,6 +145,7 @@ mod tests {
             Options {
                 top: 50,
                 memory_bytes: Some(16 * 1024 * 1024 * 1024),
+                deep: true,
                 mode: CacheMode::Refresh,
                 watchlist: PathBuf::from("list.toml"),
                 cache: PathBuf::from("/tmp/cache"),

@@ -56,6 +56,7 @@ export const fr: Messages = {
     queued: 'En attente',
     paused: 'En pause',
     failed: 'Échec',
+    stopped: 'Arrêté :',
     pause: 'Pause',
     pauseNamed: (file) => `Mettre en pause ${file}`,
     resume: 'Reprendre',
@@ -94,15 +95,35 @@ export const fr: Messages = {
     gated: 'Accès restreint',
     gatedHint: 'Son éditeur demande d’accepter ses conditions sur Hugging Face.',
     architecture: (architecture) => `Architecture : ${architecture}`,
-    architectureUnsupported: (architecture) => `${architecture} : pas encore prise en charge`,
-    architectureUnsupportedHint: {
-      gguf: 'Le llama.cpp intégré à cette version de LibrIA ne connaît pas cette architecture : une version plus récente la connaîtra peut-être.',
-      safetensors:
-        'Cette version de LibrIA ne sait pas faire tourner cette architecture au format safetensors.',
+    notJudged: 'Non vérifié',
+    notJudgedHint:
+      'Hugging Face n’en dit pas assez pour savoir si LibrIA peut l’utiliser : LibrIA le vérifiera avant ou pendant le téléchargement.',
+    reasonIn: (format, reason) => `${format} : ${reason}`,
+    reasons: {
+      companion_file: 'Fichier qui accompagne un modèle, pas un modèle',
+      split_model: 'Modèle découpé en plusieurs fichiers',
+      incomplete_model: 'Un fichier que LibrIA doit lire manque, ou porte un nom inhabituel',
+      missing_model_file: 'Un fichier que LibrIA doit lire manque, ou porte un nom inhabituel',
+      damaged_file: 'Fichier abîmé',
+      not_chat_model: 'Pas un modèle de conversation',
+      unsupported_architecture: 'Architecture non prise en charge',
+      unsupported_quantization: 'Poids d’une forme que LibrIA ne sait pas lire',
+      missing_chat_template: 'Sans gabarit de conversation : sans doute un modèle de base',
+      unsupported_chat_template: 'Gabarit de conversation non pris en charge',
+      access_denied: 'Accès restreint',
+      not_enough_memory: 'Trop gros pour cet ordinateur',
     },
-    notChat: (architecture) => `${architecture} : pas un modèle de conversation`,
-    notChatHint:
-      'LibrIA connaît ce type de modèle mais ne peut pas converser avec : il sert à autre chose, comme la recherche, la voix, les images ou l’aide à un autre modèle.',
+    missingFileShort: (name) => `Modèle incomplet : il manque ${name}`,
+    unsupportedArchitectureShort: (name) => `Architecture ${name} non prise en charge`,
+    unsupportedQuantizationShort: (name) =>
+      `Poids d’une forme que LibrIA ne sait pas lire (type ${name})`,
+    tooLargeForComputer: (needed, total) =>
+      `Trop gros pour cet ordinateur : il lui faut au moins ${needed} de mémoire, et il y en a ${total} en tout`,
+    warnings: {
+      coarse_quantization:
+        'Très compressé (2 bits ou moins par poids) : ses réponses peuvent être mauvaises.',
+      reasoning_model: 'Modèle de raisonnement : il réfléchit avant de répondre.',
+    },
     tryAgain: 'Réessayer',
     backToResults: 'Résultats',
     viewOnHub: 'Voir sur Hugging Face',
@@ -117,14 +138,11 @@ export const fr: Messages = {
       'Un modèle safetensors tourne environ quatre fois plus lentement que le même modèle en fichier GGUF quantifié, et prend plus de mémoire.',
     tooLargeUnquantized: (needed, available) =>
       `Non quantifié, ce modèle demande environ ${needed} de mémoire, et ${available} sont libres : il ne se chargera très probablement pas. Cherchez-en une version GGUF quantifiée, bien plus légère.`,
-    architectureWarning: {
-      gguf: (architecture) =>
-        `Cette version de LibrIA ne connaît pas l’architecture ${architecture} : le fichier GGUF se téléchargerait mais ne se chargerait pas.`,
-      safetensors: (architecture) =>
-        `Cette version de LibrIA ne sait pas faire tourner l’architecture ${architecture} au format safetensors : le modèle se téléchargerait mais ne se chargerait pas.`,
-    },
-    notChatWarning: (architecture) =>
-      `Un modèle de l’architecture ${architecture} n’est pas un modèle de conversation : LibrIA ne pourrait pas converser avec.`,
+    noUsableFiles: 'LibrIA ne peut utiliser aucun modèle de ce dépôt.',
+    unusableFiles: (count) =>
+      count === 1
+        ? 'LibrIA ne peut pas utiliser ce fichier (1)'
+        : `LibrIA ne peut pas utiliser ces fichiers (${count})`,
     fit: {
       fits: 'Tient en mémoire',
       tight: 'Juste',
@@ -148,8 +166,13 @@ export const fr: Messages = {
     readPage: 'Lire la page du modèle',
     notCovered:
       'La licence de LibrIA ne couvre pas les modèles : chacun a la sienne, fixée par son éditeur, et c’est à vous de la respecter.',
-    gatedWarning:
-      'Accès restreint : son éditeur demande d’accepter ses conditions sur Hugging Face, et LibrIA ne sait pas encore utiliser un compte Hugging Face. Le téléchargement sera sans doute refusé.',
+    checkingFile: 'Vérification du fichier…',
+    cannotUse: (file) => `LibrIA ne peut pas utiliser ${file}`,
+    notJudgedExplanation: {
+      gguf: 'Rien ne dit encore si LibrIA peut utiliser ce fichier. LibrIA le vérifiera dès ses premiers mégaoctets, et arrêtera le téléchargement s’il est inutilisable.',
+      safetensors:
+        'Hugging Face n’en dit pas assez pour savoir si LibrIA peut utiliser ce modèle : vous le saurez en le chargeant.',
+    },
     accept: (licence) => `J’ai pris connaissance de la licence ${licence} et je m’engage à la respecter.`,
     acceptNoLicence: 'J’ai lu la page du modèle et je m’engage à respecter ses conditions.',
   },
@@ -223,6 +246,8 @@ export const fr: Messages = {
       'Ce fichier ne contient qu’une partie d’un modèle et ne peut pas discuter seul. Choisissez le fichier principal du modèle.',
     companion_file:
       'Ce fichier accompagne un modèle (un projecteur de vision, par exemple) et ne peut pas discuter seul. Choisissez le fichier principal du modèle.',
+    split_model:
+      'Ce fichier est une partie d’un modèle découpé en plusieurs fichiers, que LibrIA ne sait pas encore réunir. Choisissez une version du modèle en un seul fichier.',
     damaged_file: 'Le fichier du modèle est abîmé ou incomplet. Téléchargez-le à nouveau.',
     not_chat_model:
       'Ce modèle ne discute pas : il est d’un autre genre, comme un modèle d’embeddings ou de synthèse vocale. Choisissez un modèle « chat » (instruct).',

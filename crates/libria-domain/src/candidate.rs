@@ -1,5 +1,5 @@
 use crate::package::is_gguf;
-use crate::{ModelFile, ModelFormat, ModelPackage, Quantization};
+use crate::{ModelFile, ModelFormat, ModelPackage, Quantization, Sha256};
 
 /// What a candidate's files are, as their names tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +69,21 @@ impl Candidate {
         candidates
     }
 
+    /// The same, when only the `names` of the repository's files are known,
+    /// as in the results of a search: the candidates weigh 0, and a
+    /// companion that only its size tells passes for a model.
+    pub fn named(names: &[String]) -> Vec<Self> {
+        // Stands for the checksums, which no candidate keeps nor gives.
+        let Ok(no_checksum) = Sha256::from_hex(&"0".repeat(64)) else {
+            return Vec::new();
+        };
+        let files: Vec<ModelFile> = names
+            .iter()
+            .filter_map(|name| ModelFile::new(name, 0, no_checksum.clone()).ok())
+            .collect();
+        Self::in_repository(&files)
+    }
+
     /// The candidate a GGUF file of `repository`, which is no part of a
     /// split model, is.
     fn of_gguf_file(file: &ModelFile, repository: &[ModelFile]) -> Self {
@@ -119,7 +134,8 @@ impl Candidate {
         self.form
     }
 
-    /// The size of its weights, in bytes, as stored.
+    /// The size of its weights, in bytes, as stored; 0 when only its name
+    /// is known (see [`Self::named`]).
     pub fn weights_bytes(&self) -> u64 {
         self.weights_bytes
     }
@@ -326,6 +342,39 @@ mod tests {
         assert_eq!(
             candidate.quantization().map(Quantization::label),
             Some("Q8_0")
+        );
+    }
+
+    #[test]
+    fn names_alone_tell_the_candidates_of_a_repository_but_not_their_size() {
+        let names = [
+            "README.md",
+            "Qwen3.8-27B-Q4_0.gguf",
+            "mmproj-F16.gguf",
+            "BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf",
+            "BF16/Qwen3.8-27B-BF16-00002-of-00002.gguf",
+            "model.safetensors",
+        ]
+        .map(str::to_owned);
+
+        let candidates = Candidate::named(&names);
+
+        assert_eq!(
+            forms(&candidates),
+            [
+                ("Qwen3.8-27B-Q4_0.gguf", CandidateForm::Model),
+                ("mmproj-F16.gguf", CandidateForm::Companion),
+                (
+                    "BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf",
+                    CandidateForm::Split
+                ),
+                ("model.safetensors", CandidateForm::Incomplete),
+            ]
+        );
+        assert!(candidates.iter().all(|one| one.weights_bytes() == 0));
+        assert_eq!(
+            candidates[0].quantization().map(Quantization::label),
+            Some("Q4_0")
         );
     }
 }

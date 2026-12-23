@@ -17,7 +17,9 @@ mod repository;
 pub use catalog::{CatalogError, ModelCatalog, Page, PageCursor, PageRequest};
 pub use clock::Clock;
 pub use download_list::{DownloadList, DownloadListError, SavedDownload};
-pub use downloader::{DownloadError, DownloadOutcome, DownloadedFile, ModelDownloader};
+pub use downloader::{
+    DownloadError, DownloadListener, DownloadOutcome, DownloadedFile, ModelDownloader,
+};
 pub use engine_description::EngineDescription;
 pub use ids::IdGenerator;
 pub use inference::{InferenceEngine, InferenceError};

@@ -21,7 +21,7 @@ use crate::views::{parse_id, parse_key};
 use crate::{
     Catalogue, ChatWorker, ConversationSummaryView, ConversationView, DownloadRequestView,
     DownloadView, ErrorCode, FormatView, LoadFailureView, LocalModelView, ModelFailureView,
-    RepositoryFilesView, SearchPageView, StartupProblemView,
+    RepositoryFilesView, SearchPageView, StartupProblemView, VerdictView,
 };
 
 /// Resolves with why the app opened without its conversations, or `null`
@@ -88,7 +88,7 @@ pub async fn search_models(
 }
 
 /// Resolves with the models of `repository` ("owner/name"), smallest
-/// first, with whether each fits in memory. Waits for the catalogue, over
+/// first, with whether LibrIA can run each and whether it fits in memory. Waits for the catalogue, over
 /// the network.
 #[tauri::command]
 pub async fn list_model_files(
@@ -97,6 +97,18 @@ pub async fn list_model_files(
 ) -> Result<RepositoryFilesView, ErrorCode> {
     let catalogue = Arc::clone(catalogue.inner());
     in_blocking_pool(move || catalogue.list_files(&repository)).await
+}
+
+/// Resolves with whether LibrIA can run the catalogue's model `file`, by its
+/// first bytes: for the one the user is about to download, when the listing
+/// could not judge it. Waits for the catalogue, over the network.
+#[tauri::command]
+pub async fn check_model_file(
+    file: DownloadRequestView,
+    catalogue: State<'_, Arc<Catalogue>>,
+) -> Result<VerdictView, ErrorCode> {
+    let catalogue = Arc::clone(catalogue.inner());
+    in_blocking_pool(move || catalogue.check_file(&file)).await
 }
 
 /// Resolves with every download not ended yet, in the order asked.

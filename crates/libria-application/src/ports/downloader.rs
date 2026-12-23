@@ -2,7 +2,7 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use libria_domain::{Checksum, DownloadProgress, RemoteFile, Timestamp};
+use libria_domain::{Checksum, DownloadProgress, FileHeader, RemoteFile, Timestamp};
 
 /// The port through which the application downloads model files from the
 /// catalogue onto the user's disk, one file per call: a model of several
@@ -22,15 +22,19 @@ pub trait ModelDownloader {
     fn bytes_on_disk(&self, file: &RemoteFile) -> Result<u64, DownloadError>;
 
     /// Downloads `file`, continuing after its partial bytes if any, and
-    /// hands the progress to `on_progress` as the bytes arrive (a resumed
-    /// download counts the bytes kept from before).
+    /// tells `listener` the progress as the bytes arrive (a resumed download
+    /// counts the bytes kept from before).
     ///
-    /// Stops as soon as `on_progress` returns `Break`, and then returns
+    /// Tells it the header of a GGUF file once, as soon as the bytes on disk
+    /// hold all of it, those an earlier download left included: a file that
+    /// cannot be run is known as such after a few megabytes, of gigabytes.
+    ///
+    /// Stops as soon as `listener` answers `Break`, and then returns
     /// [`DownloadOutcome::Cancelled`]: being stopped is a normal end, not
     /// an error. While no byte arrives (the network is slow or silent, or
-    /// the bytes kept are read back), `on_progress` is asked again now and
-    /// then with the same progress, so that a pause or a cancel takes
-    /// effect at once. Whether stopped or failed, what was written stays on disk
+    /// the bytes kept are read back), the listener is told the same progress
+    /// again now and then, so that a pause or a cancel takes effect at
+    /// once. Whether stopped or failed, what was written stays on disk
     /// as a partial file, for the next download to continue or for
     /// [`Self::discard`] to delete.
     ///
@@ -44,12 +48,12 @@ pub trait ModelDownloader {
     /// app may have closed after that download, before its model entered
     /// the library, or the file may be one of several that make up a
     /// model, whose download stopped on a later one.
-    // `on_progress` is a trait object for the same reason as in
+    // `listener` is a trait object for the same reason as `on_chunk` in
     // `InferenceEngine::generate`: so the trait can be used as `dyn`.
     fn download(
         &mut self,
         file: &RemoteFile,
-        on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
+        listener: &mut dyn DownloadListener,
     ) -> Result<DownloadOutcome, DownloadError>;
 
     /// Deletes whatever was downloaded of `file`, partial or complete.
@@ -64,6 +68,26 @@ pub trait ModelDownloader {
         &mut self,
         cutoff: Timestamp,
     ) -> Result<Vec<PathBuf>, DownloadError>;
+}
+
+/// Who hears of a file as it arrives, and may stop it by answering
+/// `Break`. A closure that takes the progress is a listener that lets every
+/// header pass.
+pub trait DownloadListener {
+    /// How many bytes of the file are on disk now.
+    fn on_progress(&mut self, progress: DownloadProgress) -> ControlFlow<()>;
+
+    /// The header of the file, a GGUF one: heard at most once, before the
+    /// rest of the file arrives.
+    fn on_header(&mut self, _header: &FileHeader) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+}
+
+impl<F: FnMut(DownloadProgress) -> ControlFlow<()>> DownloadListener for F {
+    fn on_progress(&mut self, progress: DownloadProgress) -> ControlFlow<()> {
+        self(progress)
+    }
 }
 
 /// How a download that did not fail ended.

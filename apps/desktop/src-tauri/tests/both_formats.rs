@@ -13,8 +13,8 @@ use std::path::PathBuf;
 
 use libria_application::fakes::{
     FakeClock, FakeConversationRepository, FakeDownloadList, FakeIdGenerator, FakeModelDownloader,
+    FakeSystemMemory,
 };
-use libria_application::ports::EngineDescription;
 use libria_desktop::{
     ChatWorker, FormatView, RoleView, WorkerEvents, WorkerPorts, engines, server_program,
 };
@@ -41,7 +41,8 @@ fn worker() -> (ChatWorker, TempDir) {
     let program = server_program();
     let ports = WorkerPorts {
         engine: Box::new(engines(program.clone())),
-        gguf_engine: LlamaServerDescription::new(program).abilities(),
+        gguf_engine: Box::new(LlamaServerDescription::new(program)),
+        memory: Box::new(FakeSystemMemory::unknown()),
         repository: Box::new(FakeConversationRepository::default()),
         library: Box::new(library),
         clock: Box::new(FakeClock::default()),

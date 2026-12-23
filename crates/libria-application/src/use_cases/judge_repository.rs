@@ -1,38 +1,29 @@
 use libria_domain::{
-    Candidate, ChatTemplate, Judgement, ModelFacts, ModelFile, TemplateFact, judge,
+    Candidate, CatalogTemplate, FileHeader, Judgement, MissingFact, ModelFacts, ModelFile,
+    ModelFormat, Reason, RemoteModel, RepositoryFacts, TemplateFact, Verdict, judge, judge_header,
 };
 
 use crate::ports::{EngineDescription, SystemMemory};
 
-/// What the catalogue says of a repository in one format, besides its
-/// files: the facts its models share.
+/// The engines LibrIA runs models with, one for each format.
 ///
 /// The fields are public because it is plain data: no rule links them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RepositoryFacts {
-    /// The architecture of its models in that format, when the catalogue
-    /// names it.
-    pub architecture: Option<String>,
-    /// What the catalogue says of their chat template.
-    pub chat_template: CatalogTemplate,
-    /// The types of numbers their weights hold, when the catalogue says.
-    pub tensor_types: Option<Vec<String>>,
-    /// The method their safetensors weights are compressed by, if any.
-    pub quantization_method: Option<String>,
-    /// Whether the repository asks users to accept terms or to be approved
-    /// before downloading.
-    pub gated: bool,
+#[derive(Clone, Copy)]
+pub struct EngineDescriptions<'a> {
+    /// The one of GGUF models.
+    pub gguf: &'a dyn EngineDescription,
+    /// The one of safetensors models.
+    pub safetensors: &'a dyn EngineDescription,
 }
 
-/// What the catalogue says of a chat template.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CatalogTemplate {
-    /// It says nothing of it.
-    Unknown,
-    /// It says there is none.
-    Absent,
-    /// It gives this one.
-    Present(ChatTemplate),
+impl<'a> EngineDescriptions<'a> {
+    /// The engine that runs models in `format`.
+    pub fn of(&self, format: ModelFormat) -> &'a dyn EngineDescription {
+        match format {
+            ModelFormat::Gguf => self.gguf,
+            ModelFormat::Safetensors => self.safetensors,
+        }
+    }
 }
 
 /// Use case: judges whether LibrIA can run each model of a repository in
@@ -48,20 +39,83 @@ pub fn judge_repository(
     files: &[ModelFile],
     facts: &RepositoryFacts,
 ) -> Vec<Judgement> {
+    judge_candidates(engine, Some(memory), Candidate::in_repository(files), facts)
+}
+
+/// What a search tells of a repository's models in one format.
+///
+/// The fields are public because it is plain data: no rule links them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundModels {
+    /// Their architecture, when the catalogue names it: not the one of a
+    /// companion it read in their place.
+    pub architecture: Option<String>,
+    /// The verdict on the best of them: what opening the repository leads
+    /// to.
+    pub verdict: Verdict,
+}
+
+/// Use case: judges the models of `repository`, as a search found it, in
+/// the format `engine` runs. The search gives the names of the files and
+/// not their sizes, so the memory is not looked at.
+pub fn judge_found(engine: &dyn EngineDescription, repository: &RemoteModel) -> FoundModels {
     let abilities = engine.abilities();
-    let chat_template = template_fact(engine, &facts.chat_template);
-    let available_memory = memory.available_bytes();
-    Candidate::in_repository(files)
+    let candidates: Vec<Candidate> = Candidate::named(&repository.file_names)
         .into_iter()
         .filter(|candidate| candidate.format() == abilities.format)
+        .collect();
+    let architecture = repository
+        .facts
+        .of(abilities.format)
+        .of_models_among(&candidates, &abilities)
+        .architecture;
+    let judgements = judge_candidates(engine, None, candidates, &repository.facts);
+    let verdict = match Judgement::best(&judgements) {
+        Some(judgement) => judgement.verdict.clone(),
+        None if repository.facts.gated => Verdict::Unusable(Reason::Gated),
+        None if repository.file_names.is_empty() => Verdict::NotJudged(vec![MissingFact::Files]),
+        None => Verdict::Unusable(Reason::MissingFiles(None)),
+    };
+    FoundModels {
+        architecture,
+        verdict,
+    }
+}
+
+/// Judges those of `candidates` in the format `engine` runs, which share
+/// `facts`; without a `memory`, their size is not looked at.
+fn judge_candidates(
+    engine: &dyn EngineDescription,
+    memory: Option<&dyn SystemMemory>,
+    candidates: Vec<Candidate>,
+    facts: &RepositoryFacts,
+) -> Vec<Judgement> {
+    let abilities = engine.abilities();
+    let candidates: Vec<Candidate> = candidates
+        .into_iter()
+        .filter(|candidate| candidate.format() == abilities.format)
+        .collect();
+    if candidates.is_empty() {
+        // Trying the template may cost a little.
+        return Vec::new();
+    }
+    let of_format = facts
+        .of(abilities.format)
+        .of_models_among(&candidates, &abilities);
+    let chat_template = template_fact(engine, &of_format.chat_template);
+    let total_memory = memory.and_then(SystemMemory::total_bytes);
+    let available_memory = memory.and_then(SystemMemory::available_bytes);
+    candidates
+        .into_iter()
         .map(|candidate| {
             let model = ModelFacts {
                 candidate,
-                architecture: facts.architecture.clone(),
+                architecture: of_format.architecture.clone(),
                 chat_template,
-                tensor_types: facts.tensor_types.clone(),
-                quantization_method: facts.quantization_method.clone(),
+                tensor_types: of_format.tensor_types.clone(),
+                quantization_method: of_format.quantization_method.clone(),
                 gated: facts.gated,
+                total_memory,
                 available_memory,
             };
             Judgement {
@@ -72,29 +126,81 @@ pub fn judge_repository(
         .collect()
 }
 
-/// What is known of a template the catalogue speaks of, once `engine` has
-/// tried it.
+/// Judges a GGUF file by its own header, once its first bytes are read,
+/// from the catalogue or as it is downloaded: with the engine that would
+/// run it, on this machine.
+///
+/// The fields are public because it is plain data: no rule links them.
+#[derive(Clone, Copy)]
+pub struct FileJudge<'a> {
+    /// The engine of GGUF models.
+    pub engine: &'a dyn EngineDescription,
+    /// The memory of this machine.
+    pub memory: &'a dyn SystemMemory,
+}
+
+impl FileJudge<'_> {
+    /// The verdict on `candidate`, whose file of `file_bytes` bytes starts
+    /// with `header`.
+    pub fn verdict(&self, candidate: &Candidate, header: &FileHeader, file_bytes: u64) -> Verdict {
+        let FileHeader::Read(header) = header else {
+            return Verdict::Unusable(Reason::DamagedFile);
+        };
+        let facts = ModelFacts {
+            candidate: candidate.clone(),
+            architecture: header.architecture.clone(),
+            chat_template: match &header.chat_template {
+                Some(template) => {
+                    template_fact(self.engine, &CatalogTemplate::Present(template.clone()))
+                }
+                None => TemplateFact::Absent,
+            },
+            tensor_types: None,
+            quantization_method: None,
+            // Whoever reads the file was given access to it.
+            gated: false,
+            total_memory: self.memory.total_bytes(),
+            available_memory: self.memory.available_bytes(),
+        };
+        judge_header(&facts, header, file_bytes, &self.engine.abilities())
+    }
+
+    /// Why a later part of a split model, a file of `file_bytes` bytes that
+    /// starts with `header`, cannot be read, if its header proves it: the
+    /// first part answers for the rest.
+    pub(crate) fn part_refusal(&self, header: &FileHeader, file_bytes: u64) -> Option<Reason> {
+        match header {
+            FileHeader::Read(header) => header.part_refusal(&self.engine.abilities(), file_bytes),
+            FileHeader::Damaged => Some(Reason::DamagedFile),
+        }
+    }
+}
+
+/// What is known of a template the catalogue or a header speaks of, once
+/// `engine` has tried it.
 fn template_fact(engine: &dyn EngineDescription, template: &CatalogTemplate) -> TemplateFact {
     match template {
         CatalogTemplate::Unknown => TemplateFact::Unknown,
         CatalogTemplate::Absent => TemplateFact::Absent,
-        CatalogTemplate::Present(template) if engine.accepts_chat_template(template) => {
-            TemplateFact::Accepted {
+        CatalogTemplate::Present(template) => match engine.accepts_chat_template(template) {
+            Some(true) => TemplateFact::Accepted {
                 reasoning: template.writes_reasoning(),
-            }
-        }
-        CatalogTemplate::Present(_) => TemplateFact::Refused,
+            },
+            Some(false) => TemplateFact::Refused,
+            None => TemplateFact::Unknown,
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use libria_domain::{
-        EngineAbilities, MemoryShortage, MissingFact, ModelFormat, Reason, Sha256, Verdict, Warning,
+        ChatTemplate, EngineAbilities, FormatFacts, HeaderFacts, MemoryShortage, MissingFact,
+        ModelFormat, Reason, RepositoryId, Sha256, Warning,
     };
 
     use super::*;
-    use crate::fakes::{FakeEngineDescription, FakeSystemMemory};
+    use crate::fakes::{FakeEngineDescription, FakeSystemMemory, gguf_chat_header};
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -118,20 +224,31 @@ mod tests {
             engine: "llama.cpp".to_owned(),
             chat_architectures: vec!["qwen2".to_owned(), "qwen35".to_owned()],
             not_chat_architectures: vec!["clip".to_owned()],
-            tensor_types: vec!["Q4_K".to_owned()],
+            tensor_types: vec!["Q4_K".to_owned(), "Q8_0".to_owned()],
             tensor_type_numbers: vec![12],
             quantization_methods: Vec::new(),
         })
     }
 
-    fn qwen() -> RepositoryFacts {
-        RepositoryFacts {
+    /// What the catalogue says of a Qwen2 model in GGUF files.
+    fn qwen_facts() -> FormatFacts {
+        FormatFacts {
             architecture: Some("qwen2".to_owned()),
             chat_template: CatalogTemplate::Present(ChatTemplate::new(CHATML)),
-            tensor_types: None,
-            quantization_method: None,
-            gated: false,
+            ..FormatFacts::default()
         }
+    }
+
+    /// A repository whose GGUF models `gguf` describes.
+    fn holding(gguf: FormatFacts) -> RepositoryFacts {
+        RepositoryFacts {
+            gguf,
+            ..RepositoryFacts::default()
+        }
+    }
+
+    fn qwen() -> RepositoryFacts {
+        holding(qwen_facts())
     }
 
     fn verdicts(judgements: &[Judgement]) -> Vec<(&str, &Verdict)> {
@@ -179,10 +296,10 @@ mod tests {
             &llama(),
             &memory,
             &files,
-            &RepositoryFacts {
+            &holding(FormatFacts {
                 chat_template: CatalogTemplate::Present(ChatTemplate::new(REASONING)),
-                ..qwen()
-            },
+                ..qwen_facts()
+            }),
         );
 
         assert_eq!(
@@ -198,15 +315,11 @@ mod tests {
     #[test]
     fn what_the_catalogue_does_not_say_is_not_known() {
         let files = [file("qwen-Q4_K_M.gguf", 4 * GIB)];
-        let silent = RepositoryFacts {
-            architecture: None,
-            chat_template: CatalogTemplate::Unknown,
-            ..qwen()
-        };
-        let base = RepositoryFacts {
+        let silent = RepositoryFacts::default();
+        let base = holding(FormatFacts {
             chat_template: CatalogTemplate::Absent,
-            ..qwen()
-        };
+            ..qwen_facts()
+        });
         let memory = FakeSystemMemory::with_available(16 * GIB);
 
         assert_eq!(
@@ -226,10 +339,10 @@ mod tests {
             gated: true,
             ..qwen()
         };
-        let unknown_type = RepositoryFacts {
+        let unknown_type = holding(FormatFacts {
             tensor_types: Some(vec!["Q4_K".to_owned(), "Q1_9".to_owned()]),
-            ..qwen()
-        };
+            ..qwen_facts()
+        });
         let memory = FakeSystemMemory::with_available(16 * GIB);
 
         assert_eq!(
@@ -266,5 +379,214 @@ mod tests {
         );
 
         assert!(judgements.is_empty());
+    }
+
+    #[test]
+    fn a_template_the_engine_cannot_try_is_not_known_rather_than_refused() {
+        // No engine is installed, for example.
+        let files = [file("qwen-Q4_K_M.gguf", 4 * GIB)];
+
+        let judged = judge_repository(
+            &llama().unable_to_try_templates(),
+            &FakeSystemMemory::with_available(16 * GIB),
+            &files,
+            &qwen(),
+        );
+
+        assert_eq!(
+            judged[0].verdict,
+            Verdict::NotJudged(vec![MissingFact::ChatTemplate])
+        );
+    }
+
+    /// The verdict on `repository`, as a search found it.
+    fn verdict_found(repository: &RemoteModel) -> Verdict {
+        judge_found(&llama(), repository).verdict
+    }
+
+    /// A repository a search found, holding `names`, whose GGUF models
+    /// `gguf` describes.
+    fn found(names: &[&str], gguf: FormatFacts) -> RemoteModel {
+        RemoteModel {
+            repository: RepositoryId::new("Qwen/Qwen2.5-7B-Instruct-GGUF").unwrap(),
+            licence: None,
+            downloads: 0,
+            formats: vec![ModelFormat::Gguf],
+            file_names: names.iter().map(|name| (*name).to_owned()).collect(),
+            facts: holding(gguf),
+        }
+    }
+
+    #[test]
+    fn a_repository_found_is_judged_by_its_best_file_from_their_names() {
+        let mixed = found(
+            &["README.md", "mmproj-F16.gguf", "qwen-Q4_K_M.gguf"],
+            qwen_facts(),
+        );
+        let split = found(
+            &[
+                "mmproj-F16.gguf",
+                "qwen-Q4_K_M-00001-of-00002.gguf",
+                "qwen-Q4_K_M-00002-of-00002.gguf",
+            ],
+            qwen_facts(),
+        );
+        let unknown = found(
+            &["m-Q4_K_M.gguf"],
+            FormatFacts {
+                architecture: Some("lfm9".to_owned()),
+                ..qwen_facts()
+            },
+        );
+
+        assert_eq!(verdict_found(&mixed), Verdict::Usable);
+        assert_eq!(verdict_found(&split), Verdict::Unusable(Reason::SplitModel));
+        assert_eq!(
+            verdict_found(&unknown),
+            Verdict::Unusable(Reason::UnknownArchitecture("lfm9".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_companion_the_catalogue_read_instead_of_a_model_condemns_none() {
+        // Its architecture is the model's, and it has no chat template.
+        let adapter = FormatFacts {
+            chat_template: CatalogTemplate::Absent,
+            described_bytes: Some(700),
+            ..qwen_facts()
+        };
+        let not_judged =
+            Verdict::NotJudged(vec![MissingFact::Architecture, MissingFact::ChatTemplate]);
+
+        let opened = judge_repository(
+            &llama(),
+            &FakeSystemMemory::with_available(16 * GIB),
+            &[
+                file("qwen-Q4_K_M.gguf", 4 * GIB),
+                file("qwen-LoRA.gguf", 700),
+            ],
+            &holding(adapter.clone()),
+        );
+
+        assert_eq!(opened[0].verdict, not_judged);
+        assert_eq!(
+            verdict_found(&found(&["qwen-Q4_K_M.gguf", "qwen-LoRA.gguf"], adapter)),
+            not_judged
+        );
+    }
+
+    #[test]
+    fn a_draft_the_catalogue_read_instead_of_a_model_condemns_none_even_with_a_template() {
+        // A draft carries its model's template; its architecture chats with
+        // no engine.
+        let draft = FormatFacts {
+            architecture: Some("clip".to_owned()),
+            described_bytes: Some(700),
+            ..qwen_facts()
+        };
+
+        assert_eq!(
+            verdict_found(&found(
+                &["qwen-Q4_K_M.gguf", "qwen-DFlash.gguf"],
+                draft.clone()
+            )),
+            Verdict::NotJudged(vec![MissingFact::Architecture, MissingFact::ChatTemplate])
+        );
+        assert_eq!(
+            verdict_found(&found(&["qwen-Q4_K_M.gguf"], draft)),
+            Verdict::Unusable(Reason::NotChatModel("clip".to_owned()))
+        );
+    }
+
+    #[test]
+    fn the_architecture_found_is_the_models_and_not_their_companion_s() {
+        let draft = FormatFacts {
+            architecture: Some("clip".to_owned()),
+            described_bytes: Some(700),
+            ..qwen_facts()
+        };
+        let architecture =
+            |names: &[&str], facts| judge_found(&llama(), &found(names, facts)).architecture;
+
+        assert_eq!(
+            architecture(&["qwen-Q4_K_M.gguf"], qwen_facts()).as_deref(),
+            Some("qwen2")
+        );
+        assert_eq!(
+            architecture(&["qwen-Q4_K_M.gguf", "qwen-DFlash.gguf"], draft.clone()),
+            None
+        );
+        assert_eq!(
+            architecture(&["qwen-Q4_K_M.gguf"], draft).as_deref(),
+            Some("clip")
+        );
+    }
+
+    #[test]
+    fn a_repository_found_without_a_model_file_lacks_it_or_is_not_judged() {
+        let no_model = found(&["README.md"], qwen_facts());
+        let silent = found(&[], qwen_facts());
+        let mut gated = found(&[], qwen_facts());
+        gated.facts.gated = true;
+
+        assert_eq!(
+            verdict_found(&no_model),
+            Verdict::Unusable(Reason::MissingFiles(None))
+        );
+        assert_eq!(
+            verdict_found(&silent),
+            Verdict::NotJudged(vec![MissingFact::Files])
+        );
+        assert_eq!(verdict_found(&gated), Verdict::Unusable(Reason::Gated));
+    }
+
+    /// The header of a Qwen2 chat model.
+    fn header() -> HeaderFacts {
+        HeaderFacts {
+            tensor_types: vec![12],
+            chat_template: Some(ChatTemplate::new(CHATML)),
+            ..gguf_chat_header()
+        }
+    }
+
+    /// The verdict on a file of 4 GiB whose first bytes are `header`, on a
+    /// machine of 16 GiB.
+    fn read(engine: &FakeEngineDescription, header: FileHeader) -> Verdict {
+        let candidate = Candidate::in_repository(&[file("model.gguf", 4 * GIB)]).remove(0);
+        let judge = FileJudge {
+            engine,
+            memory: &FakeSystemMemory::with_available(16 * GIB),
+        };
+        judge.verdict(&candidate, &header, 4 * GIB)
+    }
+
+    #[test]
+    fn a_file_is_judged_by_its_header_and_the_template_in_it() {
+        let exotic = HeaderFacts {
+            tensor_types: vec![12, 145],
+            ..header()
+        };
+        let reasoning = HeaderFacts {
+            chat_template: Some(ChatTemplate::new(REASONING)),
+            ..header()
+        };
+
+        assert_eq!(read(&llama(), FileHeader::Read(header())), Verdict::Usable);
+        assert_eq!(
+            read(&llama(), FileHeader::Read(exotic)),
+            Verdict::Unusable(Reason::UnknownTensorType("145".to_owned()))
+        );
+        assert_eq!(
+            read(&llama(), FileHeader::Read(reasoning)),
+            Verdict::UsableWithWarnings(vec![Warning::ReasoningModel])
+        );
+        assert_eq!(
+            read(&llama().refusing(CHATML), FileHeader::Read(header())),
+            Verdict::Unusable(Reason::UnsupportedChatTemplate)
+        );
+        assert_eq!(
+            read(&llama(), FileHeader::Damaged),
+            Verdict::Unusable(Reason::DamagedFile)
+        );
     }
 }

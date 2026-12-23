@@ -16,6 +16,8 @@ pub trait EngineDescription {
 
     /// Whether the engine can lay out a conversation with `template`, as it
     /// would when the model loads: a model whose template it refuses is
-    /// refused at load.
-    fn accepts_chat_template(&self, template: &ChatTemplate) -> bool;
+    /// refused at load. `None` when the template could not be tried, because
+    /// the engine is not installed or did not answer in time: that says
+    /// nothing against the template.
+    fn accepts_chat_template(&self, template: &ChatTemplate) -> Option<bool>;
 }

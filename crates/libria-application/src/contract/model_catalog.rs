@@ -18,7 +18,10 @@
 
 use std::num::NonZeroUsize;
 
-use libria_domain::{GitBlobSha1, ModelFile, ModelFormat, RemoteModel, RepositoryId, Sha256};
+use libria_domain::{
+    CatalogTemplate, ChatTemplate, FormatFacts, GitBlobSha1, ModelFile, ModelFormat, RemoteFile,
+    RemoteModel, RepositoryFacts, RepositoryId, Sha256,
+};
 
 use crate::ports::{CatalogError, ModelCatalog, Page, PageRequest};
 
@@ -75,6 +78,10 @@ macro_rules! model_catalog_contract {
             a_file_in_a_folder_is_listed_with_its_path,
             the_files_of_a_gated_repository_are_listed,
             listing_the_files_of_an_unknown_repository_is_not_found,
+            a_result_names_its_files_and_gives_what_is_known_of_its_models,
+            the_facts_of_a_repository_are_those_its_search_gives,
+            the_facts_of_an_unknown_repository_are_not_found,
+            the_header_of_a_file_of_an_unknown_repository_is_not_found,
         );
     };
     (@rules $new_catalog:expr; $($rule:ident),+ $(,)?) => {
@@ -99,21 +106,52 @@ fn file(name: &str, size_bytes: u64, checksum_byte: u8) -> ModelFile {
     ModelFile::new(name, size_bytes, sha256(checksum_byte)).unwrap()
 }
 
+/// The same repository, holding `files`, which its search result names.
+fn holding(mut repository: CatalogRepository, files: Vec<ModelFile>) -> CatalogRepository {
+    repository.model.file_names = files.iter().map(|file| file.name().to_owned()).collect();
+    repository.files = files;
+    repository
+}
+
+/// What a catalogue says of a chat model of `architecture`.
+fn chat_model(architecture: &str) -> FormatFacts {
+    FormatFacts {
+        architecture: Some(architecture.to_owned()),
+        chat_template: CatalogTemplate::Present(
+            ChatTemplate::new("{% for message in messages %}{{ message.content }}{% endfor %}")
+                .with_special_tokens(Some("<s>"), Some("</s>")),
+        ),
+        ..FormatFacts::default()
+    }
+}
+
+/// The same, as a catalogue reads it in a GGUF file of 4,000 bytes, which
+/// it tells.
+fn chat_model_in_gguf(architecture: &str) -> FormatFacts {
+    FormatFacts {
+        described_bytes: Some(4_000),
+        ..chat_model(architecture)
+    }
+}
+
 /// A public repository under the Apache licence, with one GGUF file of
 /// the `qwen2` architecture.
 fn repository(id: &str) -> CatalogRepository {
-    CatalogRepository {
+    let empty = CatalogRepository {
         model: RemoteModel {
             repository: repository_id(id),
             licence: Some("apache-2.0".to_owned()),
             downloads: 1_000,
-            gated: false,
             formats: vec![ModelFormat::Gguf],
-            safetensors_architecture: None,
-            gguf_architecture: Some("qwen2".to_owned()),
+            file_names: Vec::new(),
+            facts: RepositoryFacts {
+                gguf: chat_model_in_gguf("qwen2"),
+                ..RepositoryFacts::default()
+            },
         },
-        files: vec![file("model-Q4_K_M.gguf", 4_000, 0xab)],
-    }
+        files: Vec::new(),
+    };
+    holding(empty, vec![file("model-Q4_K_M.gguf", 4_000, 0xab)])
 }
 
 /// A public repository of a safetensors model of the `qwen2`
@@ -122,10 +160,11 @@ fn safetensors_repository(id: &str, downloads: u64) -> CatalogRepository {
     let mut repository = repository(id);
     repository.model.downloads = downloads;
     repository.model.formats = vec![ModelFormat::Safetensors];
-    repository.model.safetensors_architecture = Some("qwen2".to_owned());
-    repository.model.gguf_architecture = None;
-    repository.files = vec![file("model.safetensors", 9_000, 0x5e)];
-    repository
+    repository.model.facts = RepositoryFacts {
+        safetensors: chat_model("qwen2"),
+        ..RepositoryFacts::default()
+    };
+    holding(repository, vec![file("model.safetensors", 9_000, 0x5e)])
 }
 
 /// A GGUF repository downloaded `downloads` times.
@@ -140,11 +179,12 @@ fn gguf_repository(id: &str, downloads: u64) -> CatalogRepository {
 fn mixed_repositories() -> CatalogContent {
     let mut both = safetensors_repository("Qwen/Qwen2.5-7B-Instruct", 800);
     both.model.formats = vec![ModelFormat::Gguf, ModelFormat::Safetensors];
-    both.model.gguf_architecture = Some("qwen2".to_owned());
-    both.files
-        .push(file("qwen2.5-7b-instruct-q4_k_m.gguf", 4_000, 0x4b));
+    both.model.facts.gguf = chat_model_in_gguf("qwen2");
+    let mut files = both.files.clone();
+    files.push(file("qwen2.5-7b-instruct-q4_k_m.gguf", 4_000, 0x4b));
+    let both = holding(both, files);
     let mut llama = gguf_repository("bartowski/Llama-3.2-3B-Instruct-GGUF", 600);
-    llama.model.gguf_architecture = Some("llama".to_owned());
+    llama.model.facts.gguf = chat_model_in_gguf("llama");
     CatalogContent {
         repositories: vec![
             gguf_repository("Qwen/Qwen2.5-0.5B-Instruct-GGUF", 1_000),
@@ -290,7 +330,7 @@ pub fn a_result_carries_its_licence_downloads_and_gated_status<C: ModelCatalog>(
     let mut gated = repository("meta-llama/Llama-3.2-1B-Instruct-GGUF");
     gated.model.licence = Some("llama3.2".to_owned());
     gated.model.downloads = 250_000;
-    gated.model.gated = true;
+    gated.model.facts.gated = true;
     let mut unlicensed = repository("someone/Unlicensed-GGUF");
     unlicensed.model.licence = None;
     unlicensed.model.downloads = 0;
@@ -402,11 +442,13 @@ pub fn following_the_cursors_of_any_format_gives_every_repository_once_in_order<
 pub fn the_files_of_a_repository_come_with_their_size_and_checksum<C: ModelCatalog>(
     new_catalog: &impl Fn(CatalogContent) -> C,
 ) {
-    let mut qwen = repository("Qwen/Qwen2.5-0.5B-Instruct-GGUF");
-    qwen.files = vec![
-        file("qwen2.5-0.5b-instruct-q4_k_m.gguf", 491_400_032, 0x4a),
-        file("qwen2.5-0.5b-instruct-q8_0.gguf", 675_710_816, 0x8b),
-    ];
+    let qwen = holding(
+        repository("Qwen/Qwen2.5-0.5B-Instruct-GGUF"),
+        vec![
+            file("qwen2.5-0.5b-instruct-q4_k_m.gguf", 491_400_032, 0x4a),
+            file("qwen2.5-0.5b-instruct-q8_0.gguf", 675_710_816, 0x8b),
+        ],
+    );
     let catalog = new_catalog(CatalogContent {
         repositories: vec![qwen.clone(), repository("unsloth/Qwen3-8B-GGUF")],
     });
@@ -422,12 +464,14 @@ pub fn the_files_of_a_repository_come_with_their_size_and_checksum<C: ModelCatal
 pub fn a_small_file_kept_in_git_comes_with_its_git_blob_id<C: ModelCatalog>(
     new_catalog: &impl Fn(CatalogContent) -> C,
 ) {
-    let mut qwen = safetensors_repository("Qwen/Qwen2.5-0.5B-Instruct", 900);
     let blob = GitBlobSha1::from_hex("0dbb161213629a23f0fc00ef286e6b1e366d180f").unwrap();
-    qwen.files = vec![
-        ModelFile::new("config.json", 659, blob).unwrap(),
-        file("model.safetensors", 988_097_824, 0xfd),
-    ];
+    let qwen = holding(
+        safetensors_repository("Qwen/Qwen2.5-0.5B-Instruct", 900),
+        vec![
+            ModelFile::new("config.json", 659, blob).unwrap(),
+            file("model.safetensors", 988_097_824, 0xfd),
+        ],
+    );
     let catalog = new_catalog(CatalogContent {
         repositories: vec![qwen.clone()],
     });
@@ -442,19 +486,21 @@ pub fn a_small_file_kept_in_git_comes_with_its_git_blob_id<C: ModelCatalog>(
 pub fn a_file_in_a_folder_is_listed_with_its_path<C: ModelCatalog>(
     new_catalog: &impl Fn(CatalogContent) -> C,
 ) {
-    let mut split = repository("unsloth/Qwen3-235B-A22B-GGUF");
-    split.files = vec![
-        file(
-            "Q5_K_M/Qwen3-235B-A22B-Q5_K_M-00001-of-00002.gguf",
-            49_000,
-            0x01,
-        ),
-        file(
-            "Q5_K_M/Qwen3-235B-A22B-Q5_K_M-00002-of-00002.gguf",
-            12_000,
-            0x02,
-        ),
-    ];
+    let split = holding(
+        repository("unsloth/Qwen3-235B-A22B-GGUF"),
+        vec![
+            file(
+                "Q5_K_M/Qwen3-235B-A22B-Q5_K_M-00001-of-00002.gguf",
+                49_000,
+                0x01,
+            ),
+            file(
+                "Q5_K_M/Qwen3-235B-A22B-Q5_K_M-00002-of-00002.gguf",
+                12_000,
+                0x02,
+            ),
+        ],
+    );
     let catalog = new_catalog(CatalogContent {
         repositories: vec![split.clone()],
     });
@@ -470,7 +516,7 @@ pub fn the_files_of_a_gated_repository_are_listed<C: ModelCatalog>(
     new_catalog: &impl Fn(CatalogContent) -> C,
 ) {
     let mut gated = repository("meta-llama/Llama-3.2-1B-Instruct-GGUF");
-    gated.model.gated = true;
+    gated.model.facts.gated = true;
     let catalog = new_catalog(CatalogContent {
         repositories: vec![gated.clone()],
     });
@@ -488,6 +534,82 @@ pub fn listing_the_files_of_an_unknown_repository_is_not_found<C: ModelCatalog>(
     let catalog = new_catalog(six_repositories());
 
     let result = catalog.list_files(&repository_id("nobody/No-Such-Model-GGUF"));
+
+    assert_eq!(result, Err(CatalogError::RepositoryNotFound));
+}
+
+/// Repositories of which the catalogue knows more or less: everything, a
+/// model without a chat template, or nothing but its files; and a
+/// safetensors model compressed by a method of its own.
+fn repositories_known_differently() -> CatalogContent {
+    let mut silent = repository("someone/Not-Read-GGUF");
+    silent.model.facts.gguf = FormatFacts::default();
+    let mut base = repository("someone/Base-Model-GGUF");
+    base.model.facts.gguf.chat_template = CatalogTemplate::Absent;
+    let mut compressed = safetensors_repository("Qwen/Qwen2.5-7B-Instruct-AWQ", 700);
+    compressed.model.facts.safetensors = FormatFacts {
+        tensor_types: Some(vec!["F16".to_owned(), "I32".to_owned()]),
+        quantization_method: Some("awq".to_owned()),
+        ..chat_model("qwen2")
+    };
+    CatalogContent {
+        repositories: vec![
+            repository("Qwen/Qwen2.5-7B-Instruct-GGUF"),
+            silent,
+            base,
+            compressed,
+        ],
+    }
+}
+
+/// Each result names the files of its repository and says what the
+/// catalogue knows of its models, so that they can be judged without any
+/// other request.
+pub fn a_result_names_its_files_and_gives_what_is_known_of_its_models<C: ModelCatalog>(
+    new_catalog: &impl Fn(CatalogContent) -> C,
+) {
+    let content = repositories_known_differently();
+    let catalog = new_catalog(content.clone());
+
+    let page = catalog.search("", None, &first_page(10)).unwrap();
+
+    assert_eq!(page.items, models(&content));
+}
+
+/// Asked about one repository, the catalogue says the same as in a search.
+pub fn the_facts_of_a_repository_are_those_its_search_gives<C: ModelCatalog>(
+    new_catalog: &impl Fn(CatalogContent) -> C,
+) {
+    let content = repositories_known_differently();
+    let catalog = new_catalog(content.clone());
+
+    for model in models(&content) {
+        assert_eq!(catalog.facts(&model.repository), Ok(model.facts));
+    }
+}
+
+/// Asking for the facts of a repository the catalogue does not have is
+/// [`CatalogError::RepositoryNotFound`].
+pub fn the_facts_of_an_unknown_repository_are_not_found<C: ModelCatalog>(
+    new_catalog: &impl Fn(CatalogContent) -> C,
+) {
+    let catalog = new_catalog(six_repositories());
+
+    let result = catalog.facts(&repository_id("nobody/No-Such-Model-GGUF"));
+
+    assert_eq!(result, Err(CatalogError::RepositoryNotFound));
+}
+
+/// So is reading the header of a file of such a repository.
+pub fn the_header_of_a_file_of_an_unknown_repository_is_not_found<C: ModelCatalog>(
+    new_catalog: &impl Fn(CatalogContent) -> C,
+) {
+    let catalog = new_catalog(six_repositories());
+
+    let result = catalog.read_header(&RemoteFile {
+        repository: repository_id("nobody/No-Such-Model-GGUF"),
+        file: file("model-Q4_K_M.gguf", 4_000, 0xab),
+    });
 
     assert_eq!(result, Err(CatalogError::RepositoryNotFound));
 }

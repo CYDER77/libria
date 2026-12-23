@@ -1,25 +1,30 @@
 <!--
   Asked before every download: the model, its format, its size and whether
-  it fits in memory, the licence its repository declares with a link to
-  the model's page, the reminder that LibrIA's own licence does not cover
-  models, and a box the user must tick before Download can be clicked. A
-  repository with restricted access gets a warning: the download will
-  likely be refused. So do an unquantized model too large for the free
-  memory and a model LibrIA cannot chat with, as on the repository's
-  page: the user may still download them. Like ConfirmDialog, the rest of the window is inert meanwhile
-  (App.svelte); the focus starts on Cancel, and Escape or a click beside it
-  cancels.
+  it fits in memory, what to know of it, the licence its repository declares
+  with a link to the model's page, the reminder that LibrIA's own licence
+  does not cover models, and a box the user must tick before Download can be
+  clicked. While the first bytes of the file are read, because Hugging Face
+  did not say enough of it, Download waits; when they show a model LibrIA
+  cannot run, the reason takes the place of the licence and there is nothing
+  left but to close. When they do not tell either, the dialog says so and
+  the user may go on: the download checks the file itself. Like
+  ConfirmDialog, the rest of the window is inert meanwhile (App.svelte); the
+  focus starts on Cancel, and Escape or a click beside it cancels.
 -->
 <script lang="ts">
-  import type { FileChoice, RemoteModelView } from '../api'
+  import type { FileChoice, RemoteModelView, Verdict } from '../api'
   import { i18n } from '../i18n'
   import { formatBytes } from '../models/format'
   import { choiceName } from '../models/names'
-  import { architectureWarning, tooLargeUnquantized } from '../models/warnings'
+  import { reasonText, tooLargeUnquantized, warningTexts } from '../models/verdict'
 
   interface Props {
     model: RemoteModelView
     file: FileChoice
+    /** Whether LibrIA can run it, as far as is known. */
+    verdict: Verdict
+    /** Whether its first bytes are being read, to know more. */
+    checking: boolean
     /** The free memory the hints are for; null when the system did not say. */
     availableMemory: number | null
     /** Called once the user has accepted the licence and confirmed. */
@@ -28,11 +33,20 @@
     onOpenLink: (url: string) => void
   }
 
-  let { model, file, availableMemory, onConfirm, onCancel, onOpenLink }: Props = $props()
+  let {
+    model,
+    file,
+    verdict,
+    checking,
+    availableMemory,
+    onConfirm,
+    onCancel,
+    onOpenLink,
+  }: Props = $props()
 
   const m = $derived(i18n.m.models)
   const locale = $derived(i18n.locale)
-  const cannotChat = $derived(architectureWarning(model, file, m))
+  const name = $derived(choiceName(model.repository, file))
   let accepted = $state(false)
 
   /** Focuses Cancel as the dialog opens; gives the focus back to what had it once closed. */
@@ -60,7 +74,7 @@
   }
 
   function confirm(): void {
-    if (accepted) {
+    if (accepted && !checking) {
       onConfirm()
     }
   }
@@ -77,7 +91,9 @@
     tabindex="-1"
     {onkeydown}
   >
-    <h2 id="licence-question">{m.licenceQuestion(choiceName(model.repository, file))}</h2>
+    <h2 id="licence-question">
+      {verdict.kind === 'unusable' ? m.cannotUse(name) : m.licenceQuestion(name)}
+    </h2>
     <p class="facts">
       <span>{m.formats[file.format]}</span>
       <span>· {formatBytes(file.sizeBytes, locale)}</span>
@@ -88,55 +104,75 @@
         <span>· {m.fit[file.memoryFit]}</span>
       {/if}
     </p>
-    {#if tooLargeUnquantized(file) && availableMemory !== null}
-      <p class="danger">
-        {m.tooLargeUnquantized(
-          formatBytes(file.memoryNeeded, locale),
-          formatBytes(availableMemory, locale),
-        )}
-      </p>
-    {/if}
-    {#if cannotChat !== null}
-      <p class="danger">{cannotChat}</p>
-    {/if}
-
-    {#if model.licence !== null}
-      <p>
-        <strong>{m.licenceIs(model.licence)}</strong> —
-        <button type="button" class="link" onclick={() => onOpenLink(model.pageUrl)}>
-          {m.readLicence}
-        </button>
-        <span aria-hidden="true">↗</span>
-      </p>
+    {#if verdict.kind === 'unusable'}
+      <p class="danger">{reasonText(verdict.reason)}</p>
     {:else}
-      <p>
-        {m.noLicenceDeclared}
-        <button type="button" class="link" onclick={() => onOpenLink(model.pageUrl)}>
-          {m.readPage}
-        </button>
-        <span aria-hidden="true">↗</span>
-      </p>
+      {@render licence()}
     {/if}
-    <p>{m.notCovered}</p>
-    {#if model.gated}
-      <p class="warning">{m.gatedWarning}</p>
-    {/if}
-
-    <label class="accept">
-      <input type="checkbox" bind:checked={accepted} />
-      <span>{model.licence === null ? m.acceptNoLicence : m.accept(model.licence)}</span>
-    </label>
 
     <div class="buttons">
       <button type="button" class="button" onclick={onCancel} {@attach focusCancel}>
-        {m.cancel}
+        {verdict.kind === 'unusable' ? i18n.m.common.dismiss : m.cancel}
       </button>
-      <button type="button" class="button primary" disabled={!accepted} onclick={confirm}>
-        {m.download}
-      </button>
+      {#if verdict.kind !== 'unusable'}
+        <button
+          type="button"
+          class="button primary"
+          disabled={!accepted || checking}
+          onclick={confirm}
+        >
+          {m.download}
+        </button>
+      {/if}
     </div>
   </div>
 </div>
+
+{#snippet licence()}
+  {#if tooLargeUnquantized(file) && availableMemory !== null}
+    <p class="danger">
+      {m.tooLargeUnquantized(
+        formatBytes(file.memoryNeeded, locale),
+        formatBytes(availableMemory, locale),
+      )}
+    </p>
+  {/if}
+  {#each warningTexts(verdict) as warning (warning)}
+    <p>{warning}</p>
+  {/each}
+  {#if checking}
+    <p class="checking" role="status">
+      <span class="spinner" aria-hidden="true"></span>
+      {m.checkingFile}
+    </p>
+  {:else if verdict.kind === 'not_judged'}
+    <p>{m.notJudgedExplanation[file.format]}</p>
+  {/if}
+
+  {#if model.licence !== null}
+    <p>
+      <strong>{m.licenceIs(model.licence)}</strong> —
+      <button type="button" class="link" onclick={() => onOpenLink(model.pageUrl)}>
+        {m.readLicence}
+      </button>
+      <span aria-hidden="true">↗</span>
+    </p>
+  {:else}
+    <p>
+      {m.noLicenceDeclared}
+      <button type="button" class="link" onclick={() => onOpenLink(model.pageUrl)}>
+        {m.readPage}
+      </button>
+      <span aria-hidden="true">↗</span>
+    </p>
+  {/if}
+  <p>{m.notCovered}</p>
+
+  <label class="accept">
+    <input type="checkbox" bind:checked={accepted} />
+    <span>{model.licence === null ? m.acceptNoLicence : m.accept(model.licence)}</span>
+  </label>
+{/snippet}
 
 <style>
   .backdrop {
@@ -200,8 +236,10 @@
     font-weight: 500;
   }
 
-  .warning {
-    color: var(--warning);
+  .checking {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
   }
 
   .accept {

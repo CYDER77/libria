@@ -9,13 +9,15 @@
 //!
 //! No Hugging Face, reqwest or tokio type leaves this crate: callers only
 //! see [`HubClient`], [`HubOptions`], [`HubCatalog`], [`HubDownloader`],
-//! [`HubError`] and the ports' own types.
+//! [`HubError`], [`RepositoryDetails`] and the ports' own types.
 
 mod catalog;
 mod client;
 mod downloader;
+mod facts;
 mod failure;
 mod hasher;
+mod header;
 mod privacy;
 mod runtime;
 mod saved_hash;
@@ -23,4 +25,5 @@ mod saved_hash;
 pub use catalog::HubCatalog;
 pub use client::{HubClient, HubError, HubOptions};
 pub use downloader::HubDownloader;
+pub use facts::RepositoryDetails;
 pub use privacy::PRIVATE_ENVIRONMENT;

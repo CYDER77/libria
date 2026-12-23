@@ -10,11 +10,17 @@
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
-use libria_domain::{DownloadProgress, LocalModel, ModelFormat, RemoteFile, RemotePackage};
+use libria_domain::{
+    Candidate, DownloadProgress, FileHeader, LocalModel, ModelFormat, Reason, RemoteFile,
+    RemotePackage, Verdict,
+};
 
+use super::judge_repository::FileJudge;
 use crate::ApplicationError;
 use crate::downloads::{DownloadJob, DownloadKey, DownloadQueue, Ended, FinishedDownload, Stop};
-use crate::ports::{Clock, DownloadError, DownloadOutcome, ModelDownloader, ModelLibrary};
+use crate::ports::{
+    Clock, DownloadError, DownloadListener, DownloadOutcome, ModelDownloader, ModelLibrary,
+};
 
 /// Use case: the user asks to download the model `package`, from a
 /// repository published under `licence` (as the catalogue's search gave
@@ -52,6 +58,9 @@ pub(crate) fn bytes_on_disk(downloader: &dyn ModelDownloader, package: &RemotePa
 /// - Paused, it keeps what arrived; cancelled, it deletes every file of
 ///   the model. It stops after the piece being written once asked, and
 ///   does not start when asked before.
+/// - A GGUF file is judged by `judge` as soon as its header has arrived:
+///   when it cannot be run, the download stops there and every file of the
+///   model is deleted ([`ApplicationError::Unusable`]).
 /// - Cut by a failure, it keeps what arrived, which the next attempt
 ///   continues.
 /// - Each file, once complete, has its checksum compared with the
@@ -60,10 +69,11 @@ pub(crate) fn bytes_on_disk(downloader: &dyn ModelDownloader, package: &RemotePa
 ///   checked, are kept.
 pub fn run_download(
     downloader: &mut dyn ModelDownloader,
+    judge: &FileJudge<'_>,
     job: DownloadJob,
     on_progress: &mut dyn FnMut(DownloadProgress),
 ) -> FinishedDownload {
-    let ended = transfer(downloader, &job, on_progress);
+    let ended = transfer(downloader, judge, &job, on_progress);
     FinishedDownload {
         id: job.id,
         package: job.package,
@@ -76,12 +86,13 @@ pub fn run_download(
 /// turn came; deletes what arrived when it is cancelled.
 fn transfer(
     downloader: &mut dyn ModelDownloader,
+    judge: &FileJudge<'_>,
     job: &DownloadJob,
     on_progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<Ended, ApplicationError> {
     let fetched = match job.signal.stop() {
         Some(_) => Ok(None),
-        None => fetch(downloader, job, on_progress),
+        None => fetch(downloader, judge, job, on_progress),
     };
     // Cancelled while it failed: what the user asked for wins.
     if job.signal.stop() == Some(Stop::Cancel) {
@@ -100,28 +111,29 @@ fn transfer(
 /// was stopped.
 fn fetch(
     downloader: &mut dyn ModelDownloader,
+    judge: &FileJudge<'_>,
     job: &DownloadJob,
     on_progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<Option<PathBuf>, ApplicationError> {
     check_disk_space(downloader, &job.package)?;
-    let total = job.package.package.size_bytes();
     let mut files_before = 0;
     let mut main_path = None;
     for file in job.package.files() {
-        let mut report = |progress: DownloadProgress| {
-            // A file's progress never exceeds its size, so the sum never
-            // exceeds the model's.
-            if let Ok(whole) =
-                DownloadProgress::new(files_before + progress.downloaded_bytes(), total)
-            {
-                on_progress(whole);
-            }
-            match job.signal.stop() {
-                Some(_) => ControlFlow::Break(()),
-                None => ControlFlow::Continue(()),
-            }
+        let mut watch = FileWatch {
+            job,
+            judge,
+            on_progress: &mut *on_progress,
+            files_before,
+            file_bytes: file.file.size_bytes(),
+            is_main: main_path.is_none(),
+            refusal: None,
         };
-        let path = match downloader.download(&file, &mut report)? {
+        let outcome = downloader.download(&file, &mut watch);
+        if let Some(reason) = watch.refusal {
+            discard_all(downloader, &job.package)?;
+            return Err(ApplicationError::Unusable(reason));
+        }
+        let path = match outcome? {
             DownloadOutcome::Cancelled => return Ok(None),
             DownloadOutcome::Complete(downloaded) => {
                 if downloaded.checksum != *file.file.checksum() {
@@ -137,6 +149,56 @@ fn fetch(
     // A package always holds a file, so the main one was downloaded.
     let main_path = main_path.ok_or(ApplicationError::TransferStopped)?;
     Ok(Some(model_path(job.package.package.format(), &main_path)))
+}
+
+/// Follows one file of a model as it arrives: reports the progress of the
+/// whole model, and stops the file when the user asks or when its header
+/// shows it cannot be run.
+struct FileWatch<'a> {
+    job: &'a DownloadJob,
+    judge: &'a FileJudge<'a>,
+    on_progress: &'a mut dyn FnMut(DownloadProgress),
+    /// The bytes of the model's files before this one.
+    files_before: u64,
+    file_bytes: u64,
+    /// Whether it is the model's main file, whose header speaks for the
+    /// whole model.
+    is_main: bool,
+    /// Why it cannot be run, once its header has shown it.
+    refusal: Option<Reason>,
+}
+
+impl DownloadListener for FileWatch<'_> {
+    fn on_progress(&mut self, progress: DownloadProgress) -> ControlFlow<()> {
+        let total = self.job.package.package.size_bytes();
+        // A file's progress never exceeds its size, so the sum never exceeds
+        // the model's.
+        if let Ok(whole) =
+            DownloadProgress::new(self.files_before + progress.downloaded_bytes(), total)
+        {
+            (self.on_progress)(whole);
+        }
+        match self.job.signal.stop() {
+            Some(_) => ControlFlow::Break(()),
+            None => ControlFlow::Continue(()),
+        }
+    }
+
+    fn on_header(&mut self, header: &FileHeader) -> ControlFlow<()> {
+        self.refusal = if self.is_main {
+            let candidate = Candidate::of_package(&self.job.package.package);
+            match self.judge.verdict(&candidate, header, self.file_bytes) {
+                Verdict::Unusable(reason) => Some(reason),
+                _ => None,
+            }
+        } else {
+            self.judge.part_refusal(header, self.file_bytes)
+        };
+        match self.refusal {
+            Some(_) => ControlFlow::Break(()),
+            None => ControlFlow::Continue(()),
+        }
+    }
 }
 
 /// Where a downloaded model is, from where its main file was written: the
@@ -183,7 +245,8 @@ pub(crate) fn discard_all(
 /// Use case, last step: records how the download ended in `queue`. A
 /// complete model enters the library with its licence, added at the time
 /// the download ended, and is given back; it leaves the queue. A download
-/// paused or failed stays in the queue, to be resumed.
+/// paused or failed stays in the queue, to be resumed; one stopped because
+/// its model cannot be run stays there to say why, until it is removed.
 ///
 /// A download the user cancelled after its transfer last looked at its
 /// signal ended as if no cancel had come: paused, failed or even
@@ -252,13 +315,18 @@ pub fn cancel_download(
 #[cfg(test)]
 mod tests {
     use libria_domain::{
-        GitBlobSha1, ModelFile, ModelFormat, ModelPackage, RepositoryId, Sha256, Timestamp,
+        FileHeader, GitBlobSha1, HeaderFacts, ModelFile, ModelFormat, ModelPackage, RepositoryId,
+        Sha256, Timestamp,
     };
 
     use super::*;
     use crate::downloads::DownloadState;
-    use crate::fakes::{FakeClock, FakeModelDownloader, FakeModelLibrary};
-    use crate::ports::{DownloadError, LibraryError};
+    use crate::fakes::{
+        FakeClock, FakeDownloadList, FakeEngineDescription, FakeModelDownloader, FakeModelLibrary,
+        FakeSystemMemory, gguf_abilities, gguf_chat_header,
+    };
+    use crate::ports::{DownloadError, DownloadList, LibraryError};
+    use crate::use_cases::keep_downloads;
 
     /// The licence of the repository the model comes from.
     fn licence() -> Option<String> {
@@ -336,6 +404,20 @@ mod tests {
         requested_package(downloader, remote_file())
     }
 
+    /// Runs `job` for the engine of [`gguf_abilities`], on a machine of
+    /// 10,000 bytes of memory.
+    fn run(
+        downloader: &mut FakeModelDownloader,
+        job: DownloadJob,
+        on_progress: &mut dyn FnMut(DownloadProgress),
+    ) -> FinishedDownload {
+        let judge = FileJudge {
+            engine: &FakeEngineDescription::new(gguf_abilities()),
+            memory: &FakeSystemMemory::with_available(10_000),
+        };
+        run_download(downloader, &judge, job, on_progress)
+    }
+
     /// Starts the next download of `queue` and runs it; gives how it ended
     /// and the downloaded byte counts it reported.
     fn run_next(
@@ -344,7 +426,7 @@ mod tests {
     ) -> (FinishedDownload, Vec<u64>) {
         let job = queue.start_next().unwrap();
         let mut reported = Vec::new();
-        let finished = run_download(downloader, job, &mut |progress| {
+        let finished = run(downloader, job, &mut |progress| {
             reported.push(progress.downloaded_bytes());
         });
         (finished, reported)
@@ -594,7 +676,7 @@ mod tests {
         let job = queue.start_next().unwrap();
         let id = job.id();
 
-        let finished = run_download(&mut downloader, job, &mut |progress| {
+        let finished = run(&mut downloader, job, &mut |progress| {
             queue.report_progress(id, progress);
             if progress.downloaded_bytes() == 2_000 {
                 queue.pause(&key());
@@ -623,7 +705,7 @@ mod tests {
         let mut library = FakeModelLibrary::default();
         let mut queue = requested(&downloader);
         let job = queue.start_next().unwrap();
-        let paused = run_download(&mut downloader, job, &mut |progress| {
+        let paused = run(&mut downloader, job, &mut |progress| {
             if progress.downloaded_bytes() == 2_000 {
                 queue.pause(&key());
             }
@@ -654,7 +736,7 @@ mod tests {
         let mut library = FakeModelLibrary::default();
         let mut queue = requested_package(&downloader, package.clone());
         let job = queue.start_next().unwrap();
-        let paused = run_download(&mut downloader, job, &mut |progress| {
+        let paused = run(&mut downloader, job, &mut |progress| {
             if progress.downloaded_bytes() == 4_500 {
                 queue.pause(&DownloadKey::of(&package));
             }
@@ -689,7 +771,7 @@ mod tests {
         let mut queue = requested(&downloader);
         let job = queue.start_next().unwrap();
 
-        let finished = run_download(&mut downloader, job, &mut |progress| {
+        let finished = run(&mut downloader, job, &mut |progress| {
             if progress.downloaded_bytes() == 2_000 {
                 queue.cancel(&key());
             }
@@ -717,7 +799,7 @@ mod tests {
         let mut queue = requested_package(&downloader, package.clone());
         let job = queue.start_next().unwrap();
 
-        let finished = run_download(&mut downloader, job, &mut |progress| {
+        let finished = run(&mut downloader, job, &mut |progress| {
             if progress.downloaded_bytes() == 4_500 {
                 queue.cancel(&DownloadKey::of(&package));
             }
@@ -744,7 +826,7 @@ mod tests {
         let job = queue.start_next().unwrap();
         queue.pause(&key());
 
-        let finished = run_download(&mut downloader, job, &mut |_| {});
+        let finished = run(&mut downloader, job, &mut |_| {});
         finish_download(
             &mut queue,
             &mut downloader,
@@ -769,7 +851,7 @@ mod tests {
         let job = queue.start_next().unwrap();
         queue.cancel(&key());
 
-        let finished = run_download(&mut downloader, job, &mut |_| {});
+        let finished = run(&mut downloader, job, &mut |_| {});
         finish_download(
             &mut queue,
             &mut downloader,
@@ -902,7 +984,7 @@ mod tests {
         let mut library = FakeModelLibrary::default();
         let mut queue = requested(&downloader);
         let job = queue.start_next().unwrap();
-        let paused = run_download(&mut downloader, job, &mut |progress| {
+        let paused = run(&mut downloader, job, &mut |progress| {
             if progress.downloaded_bytes() == 2_000 {
                 queue.pause(&key());
             }
@@ -966,7 +1048,7 @@ mod tests {
         let mut library = FakeModelLibrary::default();
         let mut queue = requested(&downloader);
         let job = queue.start_next().unwrap();
-        let paused = run_download(&mut downloader, job, &mut |progress| {
+        let paused = run(&mut downloader, job, &mut |progress| {
             if progress.downloaded_bytes() == 2_000 {
                 queue.pause(&key());
             }
@@ -979,5 +1061,185 @@ mod tests {
         assert_eq!(finished, Err(ApplicationError::Download(failure)));
         assert_eq!(queue.downloads().count(), 0);
         assert!(!queue.is_downloading());
+    }
+
+    /// The GGUF file of [`remote_file`].
+    fn gguf_file() -> RemoteFile {
+        file_of(&remote_file(), "qwen2.5-0.5b-instruct-q4_k_m.gguf")
+    }
+
+    /// A header whose weights hold a type of numbers no engine knows.
+    fn exotic_header() -> FileHeader {
+        FileHeader::Read(HeaderFacts {
+            tensor_types: vec![145],
+            ..gguf_chat_header()
+        })
+    }
+
+    fn unusable(reason: Reason) -> DownloadState {
+        DownloadState::Failed(ApplicationError::Unusable(reason))
+    }
+
+    fn unknown_type() -> DownloadState {
+        unusable(Reason::UnknownTensorType("145".to_owned()))
+    }
+
+    #[test]
+    fn a_file_whose_header_shows_it_cannot_be_run_is_stopped_and_deleted() {
+        let mut downloader = downloader().serving_header(&gguf_file(), exotic_header());
+        let mut library = FakeModelLibrary::default();
+        let mut queue = requested(&downloader);
+
+        let (finished, reported) = run_next(&mut queue, &mut downloader);
+        let added = finish_download(
+            &mut queue,
+            &mut downloader,
+            &mut library,
+            &clock(),
+            finished,
+        );
+
+        assert_eq!(added, Ok(None));
+        assert_eq!(only_state(&queue), unknown_type());
+        assert!(
+            reported.len() <= 1,
+            "went on after its header: {reported:?}"
+        );
+        assert_eq!(on_disk(&downloader, &remote_file()), [0]);
+        let progress = queue.downloads().next().unwrap().progress();
+        assert_eq!(progress.downloaded_bytes(), 0);
+        assert!(library_models(&library).is_empty());
+        assert!(!queue.is_downloading());
+    }
+
+    #[test]
+    fn a_file_that_is_no_gguf_file_is_stopped_as_damaged() {
+        let mut downloader = downloader().serving_header(&gguf_file(), FileHeader::Damaged);
+        let mut queue = requested(&downloader);
+
+        download_next(
+            &mut queue,
+            &mut downloader,
+            &mut FakeModelLibrary::default(),
+        );
+
+        assert_eq!(only_state(&queue), unusable(Reason::DamagedFile));
+    }
+
+    #[test]
+    fn a_file_whose_header_proves_nothing_against_it_is_downloaded_whole() {
+        let odd_template = HeaderFacts {
+            // The engine takes too long to try it: nothing is proven.
+            chat_template: Some(libria_domain::ChatTemplate::new("messages, slowly")),
+            ..gguf_chat_header()
+        };
+        for header in [gguf_chat_header(), odd_template] {
+            let mut downloader =
+                downloader().serving_header(&gguf_file(), FileHeader::Read(header));
+            let mut queue = requested(&downloader);
+
+            let added = download_next(
+                &mut queue,
+                &mut downloader,
+                &mut FakeModelLibrary::default(),
+            );
+
+            assert!(added.is_some());
+        }
+    }
+
+    #[test]
+    fn a_partial_file_whose_header_shows_it_cannot_be_run_is_deleted_as_it_resumes() {
+        // Left by a version that did not check.
+        let mut downloader = downloader()
+            .with_partial_file(&gguf_file(), 3_000)
+            .serving_header(&gguf_file(), exotic_header());
+        let mut queue = requested(&downloader);
+
+        let (finished, reported) = run_next(&mut queue, &mut downloader);
+
+        assert_eq!(reported, []);
+        assert_eq!(
+            finished.error(),
+            Some(&ApplicationError::Unusable(Reason::UnknownTensorType(
+                "145".to_owned()
+            )))
+        );
+        assert_eq!(on_disk(&downloader, &remote_file()), [0]);
+    }
+
+    #[test]
+    fn a_download_stopped_at_its_header_is_neither_resumed_nor_kept_only_removed() {
+        let mut downloader = downloader().serving_header(&gguf_file(), exotic_header());
+        let mut list = FakeDownloadList::default();
+        let mut queue = requested(&downloader);
+        keep_downloads(&mut queue, &mut list).unwrap();
+        assert_eq!(list.load().unwrap().len(), 1);
+
+        download_next(
+            &mut queue,
+            &mut downloader,
+            &mut FakeModelLibrary::default(),
+        );
+        keep_downloads(&mut queue, &mut list).unwrap();
+        queue.resume(&key());
+        request_download(&mut queue, &downloader, remote_file(), licence());
+
+        assert_eq!(only_state(&queue), unknown_type());
+        assert!(queue.start_next().is_none());
+        assert_eq!(list.load().unwrap(), []);
+        cancel_download(&mut queue, &mut downloader, &key()).unwrap();
+        assert_eq!(queue.downloads().count(), 0);
+    }
+
+    #[test]
+    fn a_download_cancelled_as_its_header_is_refused_is_cancelled() {
+        let mut downloader = downloader().serving_header(&gguf_file(), exotic_header());
+        let mut queue = requested(&downloader);
+        let job = queue.start_next().unwrap();
+        let finished = run(&mut downloader, job, &mut |_| {});
+        cancel_download(&mut queue, &mut downloader, &key()).unwrap();
+
+        let added = finish_download(
+            &mut queue,
+            &mut downloader,
+            &mut FakeModelLibrary::default(),
+            &clock(),
+            finished,
+        );
+
+        assert_eq!(added, Ok(None));
+        assert_eq!(queue.downloads().count(), 0);
+    }
+
+    #[test]
+    fn a_refused_file_that_cannot_be_deleted_can_be_tried_again() {
+        let failure = DownloadError::Storage("read-only".to_owned());
+        let mut downloader = downloader()
+            .serving_header(&gguf_file(), exotic_header())
+            .refusing_to_discard_with(failure.clone());
+        let mut queue = requested(&downloader);
+
+        let (finished, _) = run_next(&mut queue, &mut downloader);
+
+        assert_eq!(finished.error(), Some(&ApplicationError::Download(failure)));
+    }
+
+    #[test]
+    fn a_model_larger_than_the_machine_s_memory_is_stopped_at_its_header() {
+        // 4,000 bytes of weights fit in 10,000, not with a conversation.
+        let hungry = HeaderFacts {
+            bytes_per_token: 100,
+            ..gguf_chat_header()
+        };
+        let mut downloader = downloader().serving_header(&gguf_file(), FileHeader::Read(hungry));
+        let mut queue = requested(&downloader);
+
+        let (finished, _) = run_next(&mut queue, &mut downloader);
+
+        assert!(matches!(
+            finished.error(),
+            Some(ApplicationError::Unusable(Reason::TooLarge(Some(_))))
+        ));
     }
 }

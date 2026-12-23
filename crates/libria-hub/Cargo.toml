@@ -9,6 +9,9 @@ publish.workspace = true
 [dependencies]
 libria-application.workspace = true
 libria-domain.workspace = true
+# Reads the header of a GGUF file from its first bytes, asked of the hub or
+# arriving with a download.
+libria-gguf.workspace = true
 # Free space of the disk models are downloaded to, which the standard
 # library does not give. Only that function is used, so no feature.
 fs4 = { version = "1.1.0", default-features = false }
@@ -44,6 +47,8 @@ tracing = "0.1.44"
 [dev-dependencies]
 # The contract suites of `ModelCatalog` and `ModelDownloader`.
 libria-application = { workspace = true, features = ["test-support"] }
+# Small made-up GGUF files.
+libria-gguf = { workspace = true, features = ["test-support"] }
 # A fresh models folder per test, removed afterwards.
 tempfile = "3.27.0"
 

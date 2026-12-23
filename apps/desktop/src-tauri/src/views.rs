@@ -9,17 +9,16 @@ use libria_application::ports::{
     CatalogError, ConversationSummary, DownloadError, InferenceError, LibraryError, Page,
 };
 use libria_application::queue::{GenerationState, StateChange};
-use libria_application::use_cases::{FileChoice, RepositoryFiles};
+use libria_application::use_cases::{FileChoice, FoundModels, RepositoryFiles};
 use libria_domain::{
-    Checksum, Conversation, ConversationId, GitBlobSha1, LocalModel, MemoryFit, Message, ModelFile,
-    ModelFormat, ModelOrigin, ModelPackage, Reason, RemoteModel, RemotePackage, RepositoryId, Role,
-    Sha256,
+    Checksum, Conversation, ConversationId, GitBlobSha1, Judgement, LocalModel, MemoryFit,
+    MemoryShortage, Message, ModelFile, ModelFormat, ModelOrigin, ModelPackage, Reason,
+    RemoteModel, RemotePackage, RepositoryId, Role, Sha256, Verdict, Warning,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::ErrorCode;
-use crate::catalogue::KnownArchitectures;
 use crate::error_code::code_of;
 
 /// The name of the event that tells the frontend a conversation changed
@@ -133,39 +132,70 @@ pub struct RemoteModelView {
     pub downloads: u64,
     /// Whether its publisher asks users to accept terms first.
     pub gated: bool,
-    /// The formats it offers models in.
-    pub formats: Vec<FormatView>,
-    /// The architecture of its model in each format it offers whose
-    /// architecture the catalogue names, in the order of `formats`.
-    pub architectures: Vec<ArchitectureView>,
+    /// What it offers in each format it has models in, never empty.
+    pub offers: Vec<OfferView>,
     /// Its page on the catalogue's site, where its licence can be read.
     pub page_url: String,
 }
 
-/// The architecture of a repository's model in one format, and what this
-/// version of LibrIA can do with it.
+/// What a repository offers in one format.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ArchitectureView {
-    /// The format of the files it is the architecture of.
+pub struct OfferView {
+    /// The format.
     pub format: FormatView,
-    /// Its name, as those files or their configuration give it ("qwen2").
-    pub name: String,
-    /// What LibrIA can do with it.
-    pub support: SupportView,
+    /// The architecture of its models in this format, when the catalogue
+    /// names it ("qwen2").
+    pub architecture: Option<String>,
+    /// Whether LibrIA can run the best of them, as far as the search tells.
+    pub verdict: VerdictView,
 }
 
-/// What this version of LibrIA can do with a model of some architecture,
-/// sent in snake_case.
+/// Whether LibrIA can run a model, sent as `{"kind": "usable" |
+/// "unusable" | "not_judged", …}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum VerdictView {
+    /// It should load and chat.
+    Usable {
+        /// What the user should know first, if anything.
+        warnings: Vec<WarningView>,
+    },
+    /// It cannot be run.
+    Unusable {
+        /// Why.
+        reason: ReasonView,
+    },
+    /// The catalogue does not say enough to tell.
+    NotJudged,
+}
+
+/// What the user should know before running a usable model, sent in
+/// snake_case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SupportView {
-    /// The engine of its format runs it: LibrIA can chat with it.
-    Supported,
-    /// No engine of this version runs it; a later one may.
-    Unsupported,
-    /// The engine knows it, but it does not chat: an embedding model, a
-    /// voice, an image encoder, a draft for another model...
-    NotChat,
+pub enum WarningView {
+    /// Its weights are so compressed that it may answer poorly.
+    CoarseQuantization,
+    /// It reasons before it answers.
+    ReasoningModel,
+    /// The memory free now is short for it.
+    TightMemory,
+}
+
+/// Why LibrIA cannot run a model of the catalogue: its code, and what the
+/// message needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReasonView {
+    /// The reason's code, which the page translates: the one a load or an
+    /// import refused for this reason gives.
+    pub code: ErrorCode,
+    /// What the reason names, if anything (see [`ModelFailureView::name`]).
+    pub name: Option<String>,
+    /// For too little memory: the least the model needs, in bytes.
+    pub needed_bytes: Option<u64>,
+    /// For too little memory: the bytes the computer has in all.
+    pub available_bytes: Option<u64>,
 }
 
 /// One page of a search, and the cursor that asks for the next one.
@@ -186,6 +216,24 @@ pub struct RepositoryFilesView {
     pub available_memory: Option<u64>,
     /// The models, smallest first.
     pub files: Vec<FileChoiceView>,
+    /// What looks like a model and cannot be downloaded as one, smallest
+    /// first.
+    pub set_aside: Vec<SetAsideView>,
+}
+
+/// A file of a repository that looks like a model and that LibrIA cannot
+/// download as one: a companion file, a split model, an incomplete one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetAsideView {
+    /// The path of the file, or of the first of them, in the repository.
+    pub name: String,
+    /// Its format.
+    pub format: FormatView,
+    /// The size of its weights, in bytes.
+    pub size_bytes: u64,
+    /// Why it is set aside.
+    pub reason: ReasonView,
 }
 
 /// One model of a repository, with what helps the user choose it: a GGUF
@@ -206,6 +254,8 @@ pub struct FileChoiceView {
     /// Whether its weights are kept unquantized, at 16 or 32 bits each, as
     /// a safetensors model's are: the largest a model can be.
     pub unquantized: bool,
+    /// Whether LibrIA can run it.
+    pub verdict: VerdictView,
     /// Whether it is likely to fit in memory, or `None` when the system did
     /// not say how much there is.
     pub memory_fit: Option<MemoryFitView>,
@@ -284,10 +334,12 @@ pub struct DownloadView {
     pub state: DownloadStateView,
     /// Why it stopped, when it failed.
     pub failure: Option<FailureView>,
+    /// Why its model cannot be run, when it was refused.
+    pub refusal: Option<ReasonView>,
 }
 
 /// Where a download stands, sent as `"queued"`, `"downloading"`,
-/// `"paused"` or `"failed"`.
+/// `"paused"`, `"failed"` or `"refused"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DownloadStateView {
@@ -297,8 +349,11 @@ pub enum DownloadStateView {
     Downloading,
     /// The user paused it.
     Paused,
-    /// It stopped on an error.
+    /// It stopped on an error, and may be tried again.
     Failed,
+    /// Its first bytes showed a model LibrIA cannot run: it stopped for
+    /// good, and nothing of it is kept.
+    Refused,
 }
 
 /// Why a download failed: its code, and the numbers some messages need.
@@ -331,6 +386,15 @@ fn name_in(reason: &Reason) -> Option<&str> {
         | Reason::UnsupportedChatTemplate
         | Reason::Gated
         | Reason::TooLarge(_) => None,
+    }
+}
+
+/// The memory missing by `reason`, when it is for too little memory and
+/// says how much.
+fn shortage_in(reason: &Reason) -> Option<MemoryShortage> {
+    match reason {
+        Reason::TooLarge(shortage) => *shortage,
+        _ => None,
     }
 }
 
@@ -521,32 +585,30 @@ impl From<&ModelOrigin> for ModelOriginView {
 }
 
 impl RemoteModelView {
-    /// The view of `model`, whose page is at `page_url`, saying what
-    /// LibrIA can do with its architectures by the `known` ones.
-    pub fn new(model: &RemoteModel, page_url: String, known: &KnownArchitectures) -> Self {
+    /// The view of `model`, whose page is at `page_url`, with what is
+    /// `found` of its models in each format.
+    fn new(
+        model: &RemoteModel,
+        page_url: String,
+        found: impl Fn(&RemoteModel, ModelFormat) -> FoundModels,
+    ) -> Self {
         Self {
             repository: model.repository.as_str().to_owned(),
             author: model.author().to_owned(),
             name: model.repository.name().to_owned(),
             licence: model.licence.clone(),
             downloads: model.downloads,
-            gated: model.gated,
-            formats: model
+            gated: model.facts.gated,
+            offers: model
                 .formats
                 .iter()
-                .copied()
-                .map(FormatView::from)
-                .collect(),
-            architectures: model
-                .formats
-                .iter()
-                .filter_map(|&format| {
-                    let name = model.architecture(format)?;
-                    Some(ArchitectureView {
+                .map(|&format| {
+                    let found = found(model, format);
+                    OfferView {
                         format: format.into(),
-                        name: name.to_owned(),
-                        support: known.support(format, name),
-                    })
+                        architecture: found.architecture.as_deref().map(short_line),
+                        verdict: VerdictView::from(&found.verdict),
+                    }
                 })
                 .collect(),
             page_url,
@@ -556,20 +618,59 @@ impl RemoteModelView {
 
 impl SearchPageView {
     /// The view of `page`, each repository's page address given by
-    /// `page_url`, and what LibrIA can do with each architecture by the
-    /// `known` ones.
+    /// `page_url`, and what is known of its models in a format, whether
+    /// LibrIA can run them included, by `found`.
     pub fn new(
         page: Page<RemoteModel>,
         page_url: impl Fn(&RepositoryId) -> String,
-        known: &KnownArchitectures,
+        found: impl Fn(&RemoteModel, ModelFormat) -> FoundModels,
     ) -> Self {
         Self {
             models: page
                 .items
                 .iter()
-                .map(|model| RemoteModelView::new(model, page_url(&model.repository), known))
+                .map(|model| RemoteModelView::new(model, page_url(&model.repository), &found))
                 .collect(),
             next: page.next.map(|cursor| cursor.as_str().to_owned()),
+        }
+    }
+}
+
+impl From<&Verdict> for VerdictView {
+    fn from(verdict: &Verdict) -> Self {
+        match verdict {
+            Verdict::Usable => Self::Usable {
+                warnings: Vec::new(),
+            },
+            Verdict::UsableWithWarnings(warnings) => Self::Usable {
+                warnings: warnings.iter().copied().map(WarningView::from).collect(),
+            },
+            Verdict::Unusable(reason) => Self::Unusable {
+                reason: reason.into(),
+            },
+            Verdict::NotJudged(_) => Self::NotJudged,
+        }
+    }
+}
+
+impl From<Warning> for WarningView {
+    fn from(warning: Warning) -> Self {
+        match warning {
+            Warning::CoarseQuantization => Self::CoarseQuantization,
+            Warning::ReasoningModel => Self::ReasoningModel,
+            Warning::TightMemory => Self::TightMemory,
+        }
+    }
+}
+
+impl From<&Reason> for ReasonView {
+    fn from(reason: &Reason) -> Self {
+        let shortage = shortage_in(reason);
+        Self {
+            code: reason.clone().into(),
+            name: name_in(reason).map(short_line),
+            needed_bytes: shortage.map(|shortage| shortage.needed_bytes),
+            available_bytes: shortage.map(|shortage| shortage.available_bytes),
         }
     }
 }
@@ -579,7 +680,29 @@ impl From<&RepositoryFiles> for RepositoryFilesView {
         Self {
             available_memory: files.available_memory,
             files: files.files.iter().map(FileChoiceView::from).collect(),
+            set_aside: files
+                .set_aside
+                .iter()
+                .filter_map(SetAsideView::of)
+                .collect(),
         }
+    }
+}
+
+impl SetAsideView {
+    /// The view of `judgement`; `None` unless it is unusable, as everything
+    /// set aside is.
+    fn of(judgement: &Judgement) -> Option<Self> {
+        let Verdict::Unusable(reason) = &judgement.verdict else {
+            return None;
+        };
+        let candidate = &judgement.candidate;
+        Some(Self {
+            name: candidate.name().to_owned(),
+            format: candidate.format().into(),
+            size_bytes: candidate.weights_bytes(),
+            reason: reason.into(),
+        })
     }
 }
 
@@ -594,6 +717,7 @@ impl From<&FileChoice> for FileChoiceView {
                 .quantization()
                 .map(|quantization| quantization.label().to_owned()),
             unquantized: package.is_unquantized(),
+            verdict: (&choice.verdict).into(),
             memory_fit: choice.memory_fit.map(MemoryFitView::from),
             memory_needed: choice.memory_needed,
             partial_bytes: choice.partial_bytes,
@@ -657,13 +781,14 @@ impl From<MemoryFit> for MemoryFitView {
 
 impl From<&Download> for DownloadView {
     fn from(download: &Download) -> Self {
-        let (state, failure) = match download.state() {
-            DownloadState::Queued => (DownloadStateView::Queued, None),
-            DownloadState::Downloading => (DownloadStateView::Downloading, None),
-            DownloadState::Paused => (DownloadStateView::Paused, None),
-            DownloadState::Failed(error) => {
-                (DownloadStateView::Failed, Some(FailureView::from(error)))
+        let (state, failure, refusal) = match download.state() {
+            DownloadState::Queued => (DownloadStateView::Queued, None, None),
+            DownloadState::Downloading => (DownloadStateView::Downloading, None, None),
+            DownloadState::Paused => (DownloadStateView::Paused, None, None),
+            DownloadState::Failed(ApplicationError::Unusable(reason)) => {
+                (DownloadStateView::Refused, None, Some(reason.into()))
             }
+            DownloadState::Failed(error) => (DownloadStateView::Failed, Some(error.into()), None),
         };
         let progress = download.progress();
         let package = download.package();
@@ -677,6 +802,7 @@ impl From<&Download> for DownloadView {
             licence: download.licence().map(str::to_owned),
             state,
             failure,
+            refusal,
         }
     }
 }
@@ -748,10 +874,7 @@ impl From<&ApplicationError> for ModelFailureView {
             | ApplicationError::Library(LibraryError::Unusable(reason)) => Some(reason),
             _ => None,
         };
-        let shortage = match reason {
-            Some(Reason::TooLarge(shortage)) => *shortage,
-            _ => None,
-        };
+        let shortage = reason.and_then(shortage_in);
         let details = match error {
             ApplicationError::Inference(error) => error.details(),
             _ => None,
@@ -867,18 +990,24 @@ mod tests {
     use std::time::Duration;
 
     use libria_application::downloads::{DownloadKey, DownloadQueue};
-    use libria_application::fakes::FakeModelDownloader;
+    use libria_application::fakes::{
+        FakeClock, FakeEngineDescription, FakeModelDownloader, FakeModelLibrary, FakeSystemMemory,
+        gguf_abilities, gguf_chat_header,
+    };
     use libria_application::ports::{
         DownloadError, InferenceError, LibraryError, Page, PageCursor,
     };
-    use libria_application::use_cases::{self, FileChoice, RepositoryFiles};
+    use libria_application::use_cases::{
+        self, FileChoice, FileJudge, FoundModels, RepositoryFiles,
+    };
     use libria_domain::{
-        GitBlobSha1, LocalModel, MemoryFit, MemoryShortage, ModelFile, ModelFormat, ModelPackage,
-        Reason, RemoteFile, RemoteModel, RemotePackage, RepositoryId, Sha256, Timestamp, Title,
+        Candidate, FileHeader, GitBlobSha1, HeaderFacts, Judgement, LocalModel, MemoryFit,
+        MemoryShortage, MissingFact, ModelFile, ModelFormat, ModelPackage, Reason, RemoteFile,
+        RemoteModel, RemotePackage, RepositoryFacts, RepositoryId, Sha256, Timestamp, Title,
+        Warning,
     };
 
     use super::*;
-    use crate::catalogue::tests::known_architectures;
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -989,17 +1118,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_search_result_crosses_with_its_author_name_licence_downloads_gating_and_page() {
-        let model = RemoteModel {
-            repository: RepositoryId::new("bartowski/Llama-3.2-3B-Instruct-GGUF").unwrap(),
+    /// What a search found of `repository`, a GGUF file and a safetensors
+    /// model.
+    fn found(repository: &str) -> RemoteModel {
+        RemoteModel {
+            repository: RepositoryId::new(repository).unwrap(),
             licence: Some("llama3.2".to_owned()),
             downloads: 120_000,
-            gated: true,
-            formats: vec![ModelFormat::Gguf],
-            safetensors_architecture: None,
-            gguf_architecture: None,
-        };
+            formats: vec![ModelFormat::Gguf, ModelFormat::Safetensors],
+            file_names: Vec::new(),
+            facts: RepositoryFacts::default(),
+        }
+    }
+
+    #[test]
+    fn a_search_result_crosses_with_what_it_offers_in_each_format_and_its_verdict() {
+        let mut model = found("bartowski/Llama-3.2-3B-Instruct-GGUF");
+        model.facts.gguf.architecture = Some("llama".to_owned());
+        model.facts.gated = true;
         let page = Page {
             items: vec![model],
             next: Some(PageCursor::new("20")),
@@ -1008,7 +1144,13 @@ mod tests {
         let view = SearchPageView::new(
             page,
             |repository| format!("https://hub.example/{}", repository.as_str()),
-            &known_architectures(),
+            |model, format| FoundModels {
+                architecture: model.architecture(format).map(str::to_owned),
+                verdict: match format {
+                    ModelFormat::Gguf => Verdict::Usable,
+                    ModelFormat::Safetensors => Verdict::Unusable(Reason::Gated),
+                },
+            },
         );
 
         assert_eq!(
@@ -1021,66 +1163,30 @@ mod tests {
                     "licence": "llama3.2",
                     "downloads": 120_000,
                     "gated": true,
-                    "formats": ["gguf"],
-                    "architectures": [],
+                    "offers": [
+                        {
+                            "format": "gguf",
+                            "architecture": "llama",
+                            "verdict": { "kind": "usable", "warnings": [] },
+                        },
+                        {
+                            "format": "safetensors",
+                            "architecture": null,
+                            "verdict": {
+                                "kind": "unusable",
+                                "reason": {
+                                    "code": "access_denied",
+                                    "name": null,
+                                    "neededBytes": null,
+                                    "availableBytes": null,
+                                },
+                            },
+                        },
+                    ],
                     "pageUrl": "https://hub.example/bartowski/Llama-3.2-3B-Instruct-GGUF",
                 }],
                 "next": "20",
             })
-        );
-    }
-
-    #[test]
-    fn a_search_result_says_what_libria_can_do_with_each_format_s_architecture() {
-        let model = |id: &str, gguf: &str, safetensors: &str| RemoteModel {
-            repository: RepositoryId::new(id).unwrap(),
-            licence: None,
-            downloads: 0,
-            gated: false,
-            formats: vec![ModelFormat::Gguf, ModelFormat::Safetensors],
-            safetensors_architecture: Some(safetensors.to_owned()),
-            gguf_architecture: Some(gguf.to_owned()),
-        };
-        let page = Page {
-            items: vec![
-                model("Qwen/Qwen2.5", "qwen2", "qwen2"),
-                model("state/Mamba", "mamba", "mamba"),
-                model("nomic/Embed", "bert", "nomic_bert"),
-            ],
-            next: None,
-        };
-
-        let json = serde_json::to_value(SearchPageView::new(
-            page,
-            |_| String::new(),
-            &known_architectures(),
-        ))
-        .unwrap();
-
-        assert_eq!(
-            json["models"][0]["formats"],
-            serde_json::json!(["gguf", "safetensors"])
-        );
-        assert_eq!(
-            json["models"][0]["architectures"],
-            serde_json::json!([
-                { "format": "gguf", "name": "qwen2", "support": "supported" },
-                { "format": "safetensors", "name": "qwen2", "support": "supported" },
-            ])
-        );
-        assert_eq!(
-            json["models"][1]["architectures"],
-            serde_json::json!([
-                { "format": "gguf", "name": "mamba", "support": "unsupported" },
-                { "format": "safetensors", "name": "mamba", "support": "unsupported" },
-            ])
-        );
-        assert_eq!(
-            json["models"][2]["architectures"],
-            serde_json::json!([
-                { "format": "gguf", "name": "bert", "support": "not_chat" },
-                { "format": "safetensors", "name": "nomic_bert", "support": "unsupported" },
-            ])
         );
     }
 
@@ -1091,14 +1197,77 @@ mod tests {
             next: None,
         };
 
-        let json = serde_json::to_value(SearchPageView::new(
+        let view = SearchPageView::new(
             page,
             |_| String::new(),
-            &known_architectures(),
-        ))
-        .unwrap();
+            |_, _| FoundModels {
+                architecture: None,
+                verdict: Verdict::Usable,
+            },
+        );
 
-        assert_eq!(json, serde_json::json!({ "models": [], "next": null }));
+        assert_eq!(
+            serde_json::to_value(view).unwrap(),
+            serde_json::json!({ "models": [], "next": null })
+        );
+    }
+
+    #[test]
+    fn each_verdict_crosses_as_its_kind_with_what_the_page_says_of_it() {
+        let shortage = MemoryShortage {
+            needed_bytes: 48_000,
+            available_bytes: 16_000,
+        };
+        let cases = [
+            (
+                Verdict::Usable,
+                serde_json::json!({ "kind": "usable", "warnings": [] }),
+            ),
+            (
+                Verdict::UsableWithWarnings(vec![
+                    Warning::CoarseQuantization,
+                    Warning::ReasoningModel,
+                    Warning::TightMemory,
+                ]),
+                serde_json::json!({
+                    "kind": "usable",
+                    "warnings": ["coarse_quantization", "reasoning_model", "tight_memory"],
+                }),
+            ),
+            (
+                Verdict::Unusable(Reason::TooLarge(Some(shortage))),
+                serde_json::json!({
+                    "kind": "unusable",
+                    "reason": {
+                        "code": "not_enough_memory",
+                        "name": null,
+                        "neededBytes": 48_000,
+                        "availableBytes": 16_000,
+                    },
+                }),
+            ),
+            (
+                Verdict::Unusable(Reason::UnknownArchitecture("lfm3".to_owned())),
+                serde_json::json!({
+                    "kind": "unusable",
+                    "reason": {
+                        "code": "unsupported_architecture",
+                        "name": "lfm3",
+                        "neededBytes": null,
+                        "availableBytes": null,
+                    },
+                }),
+            ),
+            (
+                Verdict::NotJudged(vec![MissingFact::TensorTypes]),
+                serde_json::json!({ "kind": "not_judged" }),
+            ),
+        ];
+
+        for (verdict, json) in cases {
+            let view = VerdictView::from(&verdict);
+            assert_eq!(serde_json::to_value(view).unwrap(), json, "{verdict:?}");
+        }
     }
 
     /// The choice of the GGUF file `name`, of `size_bytes`.
@@ -1106,6 +1275,7 @@ mod tests {
         let file = ModelFile::new(name, size_bytes, some_sha256()).unwrap();
         FileChoice {
             package: ModelPackage::new(ModelFormat::Gguf, vec![file]).unwrap(),
+            verdict: Verdict::Usable,
             memory_fit: fit,
             memory_needed: size_bytes + size_bytes / 5,
             partial_bytes: 0,
@@ -1123,6 +1293,16 @@ mod tests {
                 first,
                 gguf_choice("model-F16.gguf", 14 * GIB, Some(MemoryFit::Tight)),
             ],
+            set_aside: vec![Judgement {
+                candidate: Candidate::in_repository(&[ModelFile::new(
+                    "mmproj-F16.gguf",
+                    GIB,
+                    some_sha256(),
+                )
+                .unwrap()])
+                .remove(0),
+                verdict: Verdict::Unusable(Reason::CompanionFile),
+            }],
         };
 
         let json = serde_json::to_value(RepositoryFilesView::from(&files)).unwrap();
@@ -1138,6 +1318,7 @@ mod tests {
                         "sizeBytes": 4 * GIB,
                         "quantization": "Q4_K_M",
                         "unquantized": false,
+                        "verdict": { "kind": "usable", "warnings": [] },
                         "memoryFit": "fits",
                         "memoryNeeded": 4 * GIB + 4 * GIB / 5,
                         "partialBytes": 1_000,
@@ -1153,6 +1334,7 @@ mod tests {
                         "sizeBytes": 14 * GIB,
                         "quantization": "F16",
                         "unquantized": true,
+                        "verdict": { "kind": "usable", "warnings": [] },
                         "memoryFit": "tight",
                         "memoryNeeded": 14 * GIB + 14 * GIB / 5,
                         "partialBytes": 0,
@@ -1163,6 +1345,17 @@ mod tests {
                         }],
                     },
                 ],
+                "setAside": [{
+                    "name": "mmproj-F16.gguf",
+                    "format": "gguf",
+                    "sizeBytes": GIB,
+                    "reason": {
+                        "code": "companion_file",
+                        "name": null,
+                        "neededBytes": null,
+                        "availableBytes": null,
+                    },
+                }],
             })
         );
     }
@@ -1171,6 +1364,7 @@ mod tests {
     fn a_safetensors_model_crosses_as_one_unquantized_choice_with_each_of_its_files() {
         let choice = FileChoice {
             package: safetensors().package,
+            verdict: Verdict::Usable,
             memory_fit: Some(MemoryFit::TooLarge),
             memory_needed: 3 * GIB + 3 * GIB / 5,
             partial_bytes: 0,
@@ -1247,6 +1441,7 @@ mod tests {
                 "licence": "apache-2.0",
                 "state": "queued",
                 "failure": null,
+                "refusal": null,
             })]
         );
     }
@@ -1261,6 +1456,45 @@ mod tests {
 
         assert_eq!(downloading[0]["state"], "downloading");
         assert_eq!(paused[0]["state"], "paused");
+    }
+
+    #[test]
+    fn a_download_stopped_because_its_model_cannot_be_run_crosses_as_refused_with_the_reason() {
+        let file = remote_file().files().next().unwrap();
+        let unreadable = FileHeader::Read(HeaderFacts {
+            tensor_types: vec![142],
+            ..gguf_chat_header()
+        });
+        let mut downloader = FakeModelDownloader::default().serving_header(&file, unreadable);
+        let views = download_views(|queue| {
+            let job = queue.start_next().unwrap();
+            let judge = FileJudge {
+                engine: &FakeEngineDescription::new(gguf_abilities()),
+                memory: &FakeSystemMemory::unknown(),
+            };
+            let finished = use_cases::run_download(&mut downloader, &judge, job, &mut |_| {});
+            use_cases::finish_download(
+                queue,
+                &mut downloader,
+                &mut FakeModelLibrary::default(),
+                &FakeClock::default(),
+                finished,
+            )
+            .unwrap();
+        });
+
+        assert_eq!(views[0]["state"], "refused");
+        assert_eq!(views[0]["failure"], serde_json::Value::Null);
+        assert_eq!(views[0]["downloadedBytes"], 0);
+        assert_eq!(
+            views[0]["refusal"],
+            serde_json::json!({
+                "code": "unsupported_quantization",
+                "name": "142",
+                "neededBytes": null,
+                "availableBytes": null,
+            })
+        );
     }
 
     #[test]
@@ -1457,6 +1691,7 @@ mod tests {
     fn a_download_request_for_a_safetensors_model_names_each_of_its_files() {
         let choice = FileChoiceView::from(&FileChoice {
             package: safetensors().package,
+            verdict: Verdict::Usable,
             memory_fit: None,
             memory_needed: 0,
             partial_bytes: 0,

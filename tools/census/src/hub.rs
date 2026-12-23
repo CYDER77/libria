@@ -8,17 +8,19 @@ use std::time::Duration;
 use libria_application::ApplicationError;
 use libria_application::ports::{CatalogError, ModelCatalog, PageRequest};
 use libria_application::use_cases::search_models;
-use libria_domain::{Checksum, GitBlobSha1, ModelFile, ModelFormat, RepositoryId, Sha256};
-use libria_hub::{HubCatalog, HubClient, HubOptions};
+use libria_domain::{
+    Checksum, FileHeader, GitBlobSha1, ModelFile, ModelFormat, RemoteFile, RepositoryId, Sha256,
+};
+use libria_hub::{HubCatalog, HubClient, HubOptions, RepositoryDetails};
 use reqwest::StatusCode;
 use reqwest::blocking::{Client, Response};
 use reqwest::header::RETRY_AFTER;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::cache::Cache;
 use crate::error::CensusError;
-use crate::survey::{Answers, Listed};
+use crate::kept_header;
+use crate::survey::{Answers, Details, Listed};
 
 /// The hub's address.
 const ENDPOINT: &str = "https://huggingface.co";
@@ -27,8 +29,8 @@ const ENDPOINT: &str = "https://huggingface.co";
 /// about who runs it.
 const USER_AGENT: &str = concat!("libria-census/", env!("CARGO_PKG_VERSION"));
 
-/// The details of a repository the census asks for.
-const DETAILS: [&str; 5] = ["gguf", "config", "safetensors", "gated", "downloads"];
+/// What the census asks of a repository besides what the catalogue reads.
+const DOWNLOADS: &str = "downloads";
 
 /// How many times a request is tried before the census gives up on it.
 const TRIES: u32 = 6;
@@ -170,11 +172,12 @@ impl Answers for Hub {
         decode_files(text.as_deref().unwrap_or("[]"))
     }
 
-    fn details(&self, repository: &RepositoryId) -> Result<Value, CensusError> {
+    fn details(&self, repository: &RepositoryId) -> Result<Details, CensusError> {
         let folder = folder_of(repository);
         let text = self.cache.get(&[&folder, "details.json"], || {
-            let expand: Vec<String> = DETAILS
+            let expand: Vec<String> = RepositoryDetails::FIELDS
                 .iter()
+                .chain([&DOWNLOADS])
                 .map(|field| format!("expand={field}"))
                 .collect();
             let url = format!(
@@ -189,19 +192,14 @@ impl Answers for Hub {
         from_json(text.as_deref(), "details.json")
     }
 
-    fn file_text(
-        &self,
-        repository: &RepositoryId,
-        path: &str,
-    ) -> Result<Option<String>, CensusError> {
-        let folder = folder_of(repository);
-        let name = format!("{path}.json");
-        self.cache.get(&[&folder, &name], || {
-            self.text_at(&format!(
-                "{ENDPOINT}/{}/resolve/main/{path}",
-                repository.as_str()
-            ))
-        })
+    fn header(&self, file: &RemoteFile) -> Result<Option<FileHeader>, CensusError> {
+        let folder = folder_of(&file.repository);
+        let text = self.cache.get(&[&folder, &header_name(&file.file)], || {
+            retrying(|| self.catalog.read_header(file))?
+                .map(|header| kept_header::encode(&header))
+                .transpose()
+        })?;
+        text.as_deref().map(kept_header::decode).transpose()
     }
 }
 
@@ -267,6 +265,16 @@ fn decode_files(text: &str) -> Result<Vec<ModelFile>, CensusError> {
 /// as Hugging Face's own cache names it.
 fn folder_of(repository: &RepositoryId) -> String {
     format!("{}--{}", repository.owner(), repository.name())
+}
+
+/// The name the header of `file` is kept under, in its repository's folder:
+/// that of its content, so that a file changed since is asked for again.
+fn header_name(file: &ModelFile) -> String {
+    let content = match file.checksum() {
+        Checksum::Sha256(sha256) => sha256.as_hex(),
+        Checksum::GitBlobSha1(blob) => blob.as_hex(),
+    };
+    format!("header-{content}.json")
 }
 
 /// How a format is named in a file name.
@@ -389,6 +397,20 @@ mod tests {
     #[test]
     fn a_file_kept_without_a_checksum_is_refused() {
         assert!(decode_files(r#"[{"name":"model.gguf","size":1}]"#).is_err());
+    }
+
+    #[test]
+    fn a_header_is_kept_under_the_checksum_of_its_file() {
+        let file = |digit: &str| {
+            let sha256 = Sha256::from_hex(&digit.repeat(32)).unwrap();
+            ModelFile::new("Q4_K_M/model-Q4_K_M.gguf", 4_000_000_000, sha256).unwrap()
+        };
+
+        assert_eq!(
+            header_name(&file("ab")),
+            format!("header-{}.json", "ab".repeat(32))
+        );
+        assert_ne!(header_name(&file("ab")), header_name(&file("cd")));
     }
 
     #[test]

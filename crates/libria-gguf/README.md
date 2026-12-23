@@ -38,6 +38,7 @@ is where its last tensor starts: a file cut inside that tensor cannot be told.
 
 - `libria-store`, for a file to import.
 - `libria-llama-server`, for a file to load.
+- `libria-hub`, for a file still on the hub, or being downloaded.
 
 ## Tests
 

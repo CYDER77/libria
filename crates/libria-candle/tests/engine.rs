@@ -344,6 +344,10 @@ fn a_model_loads_when_the_system_does_not_say_how_much_memory_it_has_to_spare() 
 struct SharedMemory(Arc<AtomicU64>);
 
 impl SystemMemory for SharedMemory {
+    fn total_bytes(&self) -> Option<u64> {
+        self.available_bytes()
+    }
+
     fn available_bytes(&self) -> Option<u64> {
         Some(self.0.load(Ordering::SeqCst))
     }

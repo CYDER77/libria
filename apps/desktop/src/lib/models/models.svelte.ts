@@ -8,23 +8,25 @@
 // is then read again. The page only adds what the worker does not measure:
 // each download's speed.
 
-import { SvelteSet } from 'svelte/reactivity'
+import { SvelteMap, SvelteSet } from 'svelte/reactivity'
 
 import {
   failureOf,
+  type DownloadRequest,
   type DownloadView,
   type ErrorCode,
   type Failure,
   type FileChoice,
   type LocalModelView,
   type RemoteModelView,
+  type Verdict,
 } from '../api'
 import type { Backend } from '../backend'
 import { RateMeter, remainingSeconds } from './rate'
 
 /**
  * Where a file of the catalogue stands on this computer: in the library,
- * being downloaded (or waiting, paused, failed), partly downloaded by an
+ * being downloaded (or waiting, paused, failed, refused), partly downloaded by an
  * earlier run of the app, or not there at all.
  */
 export type FileStatus =
@@ -44,6 +46,16 @@ function keyOf(repository: string, file: string): string {
   return `${repository}/${file}`
 }
 
+/** What the worker is asked to check or to download: `file` of `model`, every file it is made of. */
+function requestOf(model: RemoteModelView, file: FileChoice): DownloadRequest {
+  return {
+    repository: model.repository,
+    format: file.format,
+    files: file.files,
+    licence: model.licence,
+  }
+}
+
 /** The library and the downloads, as the models screens see them. */
 export class ModelsSession {
   #backend: Backend
@@ -58,6 +70,13 @@ export class ModelsSession {
    * files were listed: cancelled, or complete then removed.
    */
   #discarded = new SvelteSet<string>()
+  /**
+   * The verdict on each file whose own first bytes were read since the app
+   * started, before a download or during one: it outdoes the listing's.
+   */
+  #verdicts = new SvelteMap<string, Verdict>()
+  /** The files being checked. */
+  #checking = new SvelteSet<string>()
   #error = $state<Failure | null>(null)
   #stopListening: (() => void)[] = []
   #disposed = false
@@ -94,7 +113,7 @@ export class ModelsSession {
     if (running !== undefined) {
       return { kind: 'progress', fraction: fractionOf(running.downloadedBytes, running.sizeBytes) }
     }
-    if (this.#downloads.some(({ state }) => state === 'failed')) {
+    if (this.#downloads.some(({ state }) => state === 'failed' || state === 'refused')) {
       return { kind: 'failed' }
     }
     return null
@@ -139,6 +158,12 @@ export class ModelsSession {
     const speeds: Record<string, number | null> = {}
     const meters = new Map<string, RateMeter>()
     for (const download of downloads) {
+      if (download.refusal !== null) {
+        this.#verdicts.set(keyOf(download.repository, download.file), {
+          kind: 'unusable',
+          reason: download.refusal,
+        })
+      }
       // A download that does not run has no speed; once it runs again, its
       // speed is measured afresh.
       if (download.state === 'downloading') {
@@ -199,14 +224,41 @@ export class ModelsSession {
    * whose licence the user has accepted.
    */
   async download(model: RemoteModelView, file: FileChoice): Promise<void> {
-    await this.#act(() =>
-      this.#backend.startDownload({
-        repository: model.repository,
-        format: file.format,
-        files: file.files,
-        licence: model.licence,
-      }),
-    )
+    await this.#act(() => this.#backend.startDownload(requestOf(model, file)))
+  }
+
+  /**
+   * Has the first bytes of the model `file` of `model` read, before the user
+   * downloads it, unless its verdict is known already. A check that fails
+   * is no error to show: the download will check the file.
+   */
+  async check(model: RemoteModelView, file: FileChoice): Promise<void> {
+    const key = keyOf(model.repository, file.name)
+    if (
+      file.verdict.kind !== 'not_judged' ||
+      this.#verdicts.has(key) ||
+      this.#checking.has(key)
+    ) {
+      return
+    }
+    this.#checking.add(key)
+    try {
+      this.#verdicts.set(key, await this.#backend.checkModelFile(requestOf(model, file)))
+    } catch (rejection) {
+      console.warn('a file could not be checked before its download', rejection)
+    } finally {
+      this.#checking.delete(key)
+    }
+  }
+
+  /** Whether the first bytes of `file` of `repository` are being read. */
+  isChecking(repository: string, file: FileChoice): boolean {
+    return this.#checking.has(keyOf(repository, file.name))
+  }
+
+  /** Whether LibrIA can run `file` of `repository`, by its own first bytes once they were read. */
+  verdictOf(repository: string, file: FileChoice): Verdict {
+    return this.#verdicts.get(keyOf(repository, file.name)) ?? file.verdict
   }
 
   /** Pauses `download`, keeping what arrived. */

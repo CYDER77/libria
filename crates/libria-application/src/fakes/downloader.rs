@@ -1,17 +1,19 @@
-use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use libria_domain::{Checksum, DownloadProgress, RemoteFile, Timestamp};
+use libria_domain::{Checksum, DownloadProgress, FileHeader, RemoteFile, Timestamp};
 
-use crate::ports::{DownloadError, DownloadOutcome, DownloadedFile, ModelDownloader};
+use crate::ports::{
+    DownloadError, DownloadListener, DownloadOutcome, DownloadedFile, ModelDownloader,
+};
 
 /// A downloader that pretends to fetch files, in steps of a set number of
 /// bytes, and keeps count of the bytes each file has on disk, so use cases
 /// can be tested without a network or a disk. It can be told how much
 /// space is free, that a file is already partly there, that the content
-/// served is damaged, that the connection drops, or that files cannot be
-/// deleted.
+/// served is damaged, what header a file has, that the connection drops, or
+/// that files cannot be deleted. It tells the header of a file, when it was
+/// given one, with the first bytes it has of it.
 ///
 /// Files are written in `/downloads/<repository>/<file name>`, with a
 /// `.part` extension while partial. It has no clock: what it writes is
@@ -33,6 +35,7 @@ struct State {
     step_bytes: u64,
     on_disk: Vec<OnDisk>,
     served_checksums: Vec<(RemoteFile, Checksum)>,
+    headers: Vec<(RemoteFile, FileHeader)>,
     connection_drop: Option<(u64, DownloadError)>,
     discard_failure: Option<DownloadError>,
     download_calls: Vec<DownloadCall>,
@@ -65,6 +68,7 @@ impl Default for FakeModelDownloader {
                 step_bytes: 1024 * 1024,
                 on_disk: Vec::new(),
                 served_checksums: Vec::new(),
+                headers: Vec::new(),
                 connection_drop: None,
                 discard_failure: None,
                 download_calls: Vec::new(),
@@ -111,6 +115,12 @@ impl FakeModelDownloader {
         self.lock()
             .served_checksums
             .push((file.clone(), checksum.into()));
+        self
+    }
+
+    /// The same downloader, where the first bytes of `file` are `header`.
+    pub fn serving_header(self, file: &RemoteFile, header: FileHeader) -> Self {
+        self.lock().headers.push((file.clone(), header));
         self
     }
 
@@ -172,6 +182,14 @@ impl State {
         });
     }
 
+    /// The header it serves for `file`, if it was given one.
+    fn header_of(&self, file: &RemoteFile) -> Option<FileHeader> {
+        self.headers
+            .iter()
+            .find(|(served, _)| served == file)
+            .map(|(_, header)| header.clone())
+    }
+
     /// The checksum of the content it serves for `file`: the catalogue's,
     /// unless told otherwise.
     fn served_checksum(&self, file: &RemoteFile) -> Checksum {
@@ -197,10 +215,10 @@ impl ModelDownloader for FakeModelDownloader {
     fn download(
         &mut self,
         file: &RemoteFile,
-        on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
+        listener: &mut dyn DownloadListener,
     ) -> Result<DownloadOutcome, DownloadError> {
         let total = file.file.size_bytes();
-        let (mut written, step_bytes, connection_drop) = {
+        let (mut written, step_bytes, connection_drop, mut header) = {
             let mut state = self.lock();
             // A file left complete is checked again rather than fetched.
             let written = state.bytes_on_disk(file).min(total);
@@ -208,15 +226,26 @@ impl ModelDownloader for FakeModelDownloader {
                 file: file.clone(),
                 from_byte: written,
             });
-            (written, state.step_bytes, state.connection_drop.take())
+            (
+                written,
+                state.step_bytes,
+                state.connection_drop.take(),
+                state.header_of(file),
+            )
         };
         let stop_at = connection_drop
             .as_ref()
             .map_or(total, |(at_byte, _)| (*at_byte).min(total));
+        if written > 0
+            && let Some(header) = header.take()
+            && listener.on_header(&header).is_break()
+        {
+            return Ok(DownloadOutcome::Cancelled);
+        }
         if written == total {
             let progress = DownloadProgress::new(total, total)
                 .map_err(|error| DownloadError::Storage(error.to_string()))?;
-            if on_progress(progress).is_break() {
+            if listener.on_progress(progress).is_break() {
                 return Ok(DownloadOutcome::Cancelled);
             }
         }
@@ -227,7 +256,12 @@ impl ModelDownloader for FakeModelDownloader {
             let progress = DownloadProgress::new(written, total)
                 .map_err(|error| DownloadError::Storage(error.to_string()))?;
             // Called without the lock, so that it may use a clone.
-            if on_progress(progress).is_break() {
+            if let Some(header) = header.take()
+                && listener.on_header(&header).is_break()
+            {
+                return Ok(DownloadOutcome::Cancelled);
+            }
+            if listener.on_progress(progress).is_break() {
                 return Ok(DownloadOutcome::Cancelled);
             }
         }
@@ -270,21 +304,34 @@ impl ModelDownloader for FakeModelDownloader {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::ControlFlow;
+
     use libria_domain::{ModelFile, RepositoryId, Sha256};
 
     use super::*;
 
     // The rules every downloader follows, the Hugging Face one included.
     mod contract {
+        use libria_domain::FileHeader;
+
         use crate::contract::model_downloader::ServedFile;
         use crate::fakes::FakeModelDownloader;
         use crate::ports::DownloadError;
 
         /// A fake downloader serving `files`, 16 KiB at a time. It has no
         /// content to serve: the checksum it gives is the catalogue's, of
-        /// whichever kind, which the contract makes the content's.
+        /// whichever kind, which the contract makes the content's. Nor does
+        /// it read it: a GGUF file of the contract holds no GGUF header.
         fn serving(files: Vec<ServedFile>) -> FakeModelDownloader {
-            let downloader = FakeModelDownloader::default().in_steps_of(16 * 1024);
+            let downloader = files
+                .iter()
+                .filter(|served| served.file.file.name().ends_with(".gguf"))
+                .fold(
+                    FakeModelDownloader::default().in_steps_of(16 * 1024),
+                    |downloader, served| {
+                        downloader.serving_header(&served.file, FileHeader::Damaged)
+                    },
+                );
             let drop = files.iter().find_map(|served| served.connection_drops_at);
             match drop {
                 Some(at_byte) => downloader.dropping_connection_at(
@@ -313,7 +360,7 @@ mod tests {
     fn download(downloader: &mut FakeModelDownloader) -> Vec<u64> {
         let mut reported = Vec::new();
         downloader
-            .download(&remote_file(), &mut |progress| {
+            .download(&remote_file(), &mut |progress: DownloadProgress| {
                 reported.push(progress.downloaded_bytes());
                 ControlFlow::Continue(())
             })

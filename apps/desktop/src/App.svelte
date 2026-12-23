@@ -113,6 +113,16 @@
     }
   }
 
+  /**
+   * Asks to accept the licence of `model` before downloading `file`, whose
+   * first bytes are read meanwhile when nothing tells whether LibrIA can
+   * run it.
+   */
+  function askDownload(model: RemoteModelView, file: FileChoice): void {
+    confirming = { model, file }
+    void models.check(model, file)
+  }
+
   function confirmDownload(): void {
     const choice = confirming
     confirming = null
@@ -200,7 +210,7 @@
         onBack={() => (screen = 'chat')}
         onUse={useModel}
         onRemove={(model) => (removing = model)}
-        onDownload={(model, file) => (confirming = { model, file })}
+        onDownload={askDownload}
         onOpenLink={(url) => backend.openLink(url)}
         onCopy={(text) => backend.copyText(text)}
       />
@@ -297,6 +307,8 @@
     <LicenceDialog
       model={confirming.model}
       file={confirming.file}
+      verdict={models.verdictOf(confirming.model.repository, confirming.file)}
+      checking={models.isChecking(confirming.model.repository, confirming.file)}
       availableMemory={catalogue.opened?.availableMemory ?? null}
       onConfirm={confirmDownload}
       onCancel={() => (confirming = null)}

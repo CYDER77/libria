@@ -23,11 +23,11 @@ use libria_application::downloads::{
     DownloadId, DownloadJob, DownloadKey, DownloadQueue, FinishedDownload,
 };
 use libria_application::ports::{
-    Clock, ConversationRepository, DownloadList, IdGenerator, InferenceEngine, ModelDownloader,
-    ModelLibrary, ReplyListener,
+    Clock, ConversationRepository, DownloadList, EngineDescription, IdGenerator, InferenceEngine,
+    ModelDownloader, ModelLibrary, ReplyListener, SystemMemory,
 };
 use libria_application::queue::{GenerationQueue, StateChange};
-use libria_application::use_cases::{self, ReplyJob, WrittenReply};
+use libria_application::use_cases::{self, FileJudge, ReplyJob, WrittenReply};
 use libria_domain::{
     ConversationId, DownloadProgress, EngineAbilities, GenerationParams, LocalModel, RemotePackage,
 };
@@ -203,9 +203,12 @@ impl ReplyListener for Waiter {
 pub struct WorkerPorts {
     /// Loads models and writes replies.
     pub engine: Box<dyn InferenceEngine + Send>,
-    /// What the engine of GGUF models can run: a file to import that holds
-    /// something else is refused.
-    pub gguf_engine: EngineAbilities,
+    /// What the engine of GGUF models can run: a file to import or to
+    /// download that holds something else is refused.
+    pub gguf_engine: Box<dyn EngineDescription + Send>,
+    /// How much memory the computer has: a file to download that needs more
+    /// is refused.
+    pub memory: Box<dyn SystemMemory + Send>,
     /// Keeps the conversations.
     pub repository: Box<dyn ConversationRepository + Send>,
     /// Keeps the list of model files.
@@ -256,6 +259,7 @@ impl ChatWorker {
         let WorkerPorts {
             engine,
             gguf_engine,
+            memory,
             repository,
             library,
             clock,
@@ -264,6 +268,7 @@ impl ChatWorker {
             downloads,
             download_list,
         } = ports;
+        let abilities = gguf_engine.abilities();
         let (requests, inbox) = mpsc::channel();
         let (jobs, engine_inbox) = mpsc::channel();
         let reports = requests.clone();
@@ -274,11 +279,17 @@ impl ChatWorker {
         let reports = requests.clone();
         thread::Builder::new()
             .name("libria-download".to_owned())
-            .spawn(move || run_transfers(transfers, transfer_inbox, reports))?;
+            .spawn(move || {
+                let judge = FileJudge {
+                    engine: gguf_engine.as_ref(),
+                    memory: memory.as_ref(),
+                };
+                run_transfers(transfers, judge, transfer_inbox, reports);
+            })?;
         let coordinator = Coordinator {
             repository,
             library,
-            gguf_engine,
+            gguf_engine: abilities,
             clock,
             ids,
             queue: GenerationQueue::new(),
@@ -801,9 +812,11 @@ impl Coordinator {
 /// The transfer thread: runs each download in turn and reports its
 /// progress and its end to the coordinator. A panic stops only the
 /// download it happens in, which fails: each download starts again from
-/// what is on disk, so the thread goes on with the next one.
+/// what is on disk, so the thread goes on with the next one. `judge` tells,
+/// from a file's first bytes, whether it is worth going on.
 fn run_transfers(
     mut downloader: Box<dyn ModelDownloader + Send>,
+    judge: FileJudge<'_>,
     jobs: Receiver<DownloadJob>,
     coordinator: Sender<Request>,
 ) {
@@ -819,7 +832,7 @@ fn run_transfers(
         // `Err`. `AssertUnwindSafe` vouches that nothing half-changed is
         // used afterwards: the next download reads the disk again.
         let finished = panic::catch_unwind(AssertUnwindSafe(|| {
-            use_cases::run_download(downloader.as_mut(), job, &mut |progress| {
+            use_cases::run_download(downloader.as_mut(), &judge, job, &mut |progress| {
                 if let Some(due) = pacer.offer(progress, Instant::now()) {
                     report(due);
                 }
@@ -892,17 +905,19 @@ mod tests {
 
     use libria_application::downloads::DownloadKey;
     use libria_application::fakes::{
-        FakeClock, FakeConversationRepository, FakeDownloadList, FakeEngine, FakeIdGenerator,
-        FakeModelDownloader, FakeModelLibrary, gguf_abilities, gguf_chat_header,
+        FakeClock, FakeConversationRepository, FakeDownloadList, FakeEngine, FakeEngineDescription,
+        FakeIdGenerator, FakeModelDownloader, FakeModelLibrary, FakeSystemMemory, gguf_abilities,
+        gguf_chat_header,
     };
     use libria_application::ports::{
-        DownloadError, DownloadList, DownloadOutcome, InferenceError, ModelLibrary,
-        RepositoryError, SavedDownload,
+        DownloadError, DownloadList, DownloadListener, DownloadOutcome, InferenceError,
+        ModelLibrary, RepositoryError, SavedDownload,
     };
     use libria_application::queue::GenerationState;
     use libria_domain::{
-        DownloadProgress, GenerationParams, HeaderFacts, MemoryShortage, Message, ModelDescriptor,
-        ModelFile, ModelFormat, ModelPackage, Reason, RemoteFile, RepositoryId, Sha256, Timestamp,
+        DownloadProgress, FileHeader, GenerationParams, HeaderFacts, MemoryShortage, Message,
+        ModelDescriptor, ModelFile, ModelFormat, ModelPackage, Reason, RemoteFile, RepositoryId,
+        Sha256, Timestamp,
     };
     use libria_store::{SqliteConversationRepository, SqliteModelLibrary};
     use tempfile::TempDir;
@@ -986,7 +1001,8 @@ mod tests {
     ) -> WorkerPorts {
         WorkerPorts {
             engine: Box::new(engine),
-            gguf_engine: gguf_abilities(),
+            gguf_engine: Box::new(FakeEngineDescription::new(gguf_abilities())),
+            memory: Box::new(FakeSystemMemory::with_available(16_000_000_000)),
             repository: Box::new(repository),
             library: Box::new(library),
             clock: Box::new(FakeClock::default()),
@@ -2048,18 +2064,19 @@ mod tests {
         fn download(
             &mut self,
             file: &RemoteFile,
-            on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
+            listener: &mut dyn DownloadListener,
         ) -> Result<DownloadOutcome, DownloadError> {
             let gate = Arc::clone(&self.gate);
             let waiting = self.waiting.clone();
-            self.inner.download(file, &mut |progress| {
-                // Fails only once the test no longer listens.
-                let _ = waiting.send(progress.downloaded_bytes());
-                // A gate left shut for too long ends the wait: the test has
-                // failed, and should not hang.
-                let _ = gate.lock().unwrap().recv_timeout(TIME_LIMIT);
-                on_progress(progress)
-            })
+            self.inner
+                .download(file, &mut |progress: DownloadProgress| {
+                    // Fails only once the test no longer listens.
+                    let _ = waiting.send(progress.downloaded_bytes());
+                    // A gate left shut for too long ends the wait: the test has
+                    // failed, and should not hang.
+                    let _ = gate.lock().unwrap().recv_timeout(TIME_LIMIT);
+                    listener.on_progress(progress)
+                })
         }
 
         fn discard(&mut self, file: &RemoteFile) -> Result<(), DownloadError> {
@@ -2094,12 +2111,12 @@ mod tests {
         fn download(
             &mut self,
             file: &RemoteFile,
-            on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
+            listener: &mut dyn DownloadListener,
         ) -> Result<DownloadOutcome, DownloadError> {
             if !self.panicked.swap(true, Ordering::SeqCst) {
                 panic!("a bug in the downloader");
             }
-            self.inner.download(file, on_progress)
+            self.inner.download(file, listener)
         }
 
         fn discard(&mut self, file: &RemoteFile) -> Result<(), DownloadError> {
@@ -2357,6 +2374,66 @@ mod tests {
         assert_eq!(failure.code, ErrorCode::NotEnoughDiskSpace);
         assert_eq!(failure.needed_bytes, Some(4_000));
         assert_eq!(failure.available_bytes, Some(1_000));
+    }
+
+    #[test]
+    fn a_download_whose_first_bytes_show_a_model_libria_cannot_run_is_refused_and_not_kept() {
+        let unreadable = FileHeader::Read(HeaderFacts {
+            tensor_types: vec![142],
+            ..gguf_chat_header()
+        });
+        let downloader = fake_downloader().serving_header(&remote_file(), unreadable);
+        let list = FakeDownloadList::default();
+        let (worker, heard) = downloading_worker_keeping(downloader.clone(), list.clone());
+
+        start_download(&worker);
+
+        let refused = wait_for_downloads(&heard, |list| {
+            only(list, DownloadStateView::Refused, Some(0))
+        });
+        let reason = refused[0].refusal.clone().unwrap();
+        assert_eq!(reason.code, ErrorCode::UnsupportedQuantization);
+        assert_eq!(reason.name.as_deref(), Some("142"));
+        assert_eq!(downloader.bytes_on_disk(&remote_file()), Ok(0));
+        eventually(|| list.load() == Ok(vec![]));
+        worker.cancel_download(key()).unwrap();
+        assert_eq!(worker.list_downloads(), Ok(vec![]));
+    }
+
+    #[test]
+    fn a_download_larger_than_the_memory_of_the_computer_is_refused() {
+        let header = FileHeader::Read(gguf_chat_header());
+        let downloader = fake_downloader().serving_header(&remote_file(), header);
+        let (downloads_sender, downloads) = mpsc::channel();
+        let ports = WorkerPorts {
+            memory: Box::new(FakeSystemMemory::with_available(2_000)),
+            ..ports_downloading_with(
+                FakeEngine::replying(&["Hi"]),
+                FakeConversationRepository::default(),
+                library(),
+                downloader,
+            )
+        };
+        let events = WorkerEvents {
+            on_downloads: Box::new(move |list| {
+                let _ = downloads_sender.send(list);
+            }),
+            ..WorkerEvents::default()
+        };
+        let worker = ChatWorker::spawn(ports, events).unwrap();
+        let heard = Heard {
+            downloads,
+            library: mpsc::channel().1,
+        };
+
+        start_download(&worker);
+
+        let refused = wait_for_downloads(&heard, |list| {
+            only(list, DownloadStateView::Refused, Some(0))
+        });
+        let reason = refused[0].refusal.clone().unwrap();
+        assert_eq!(reason.code, ErrorCode::NotEnoughMemory);
+        assert_eq!(reason.available_bytes, Some(2_000));
     }
 
     #[test]

@@ -12,19 +12,6 @@ Most models downloaded by 2026-12-03 did not work: the
 gives each reason, and the [prompts](#prompts) section has a task
 prompt for each item, in the suggested order.
 
-- **Read a GGUF file's header from the hub before downloading it.**
-  Discover lists only the repositories that write text, and marks one
-  by the architecture the hub read in its files (`gguf.architecture`).
-  But the hub names no architecture for some chat models (3 of the 200
-  most downloaded GGUF repositories on 2026-12-04), which are not
-  marked; an embedding model of a chat architecture passes for a chat
-  model (`Qwen/Qwen3-Embedding-0.6B-GGUF`: `qwen3`, no task); and a
-  file of a known architecture can still fail: a vision projector, a
-  tensor type ggml does not know, missing layers (diagnosis, points 1, 2
-  and 6). Approach: HTTP range requests on each file's first megabytes,
-  read by `libria-gguf`, whose entry point takes what has arrived and says
-  how many more bytes it needs; `HeaderFacts::refusal` then gives the
-  reason, as for an import.
 - **Tell the model's reasoning from its answer.** Reasoning models
   (Qwen3.8, Ornith, Inkling 2) write their thinking before the answer.
   Today it is shown, stored and sent back as part of the answer, uses
@@ -36,7 +23,9 @@ prompt for each item, in the suggested order.
   the chat screen folds the reasoning away; later turns send back only the
   answer.
 - **Flag coarse quantizations.** The file list gives each file its size
-  and its fit in memory, but nothing says how much the model loses:
+  and its fit in memory, and since task 4b.6 warns about those of 2 bits
+  or less, but does not say how much a model loses, nor which file to
+  choose:
   the 1-bit Qwen3.8-27B `UD-IQ1_S`, laid out with its own template,
   answers a simple question but may reason at length without ever
   answering (ADR 0002), where the 2-bit `UD-Q2_K_XL` answers well.
@@ -45,9 +34,12 @@ prompt for each item, in the suggested order.
   the finest that fits in memory.
 - **Download models split into several files.** Large models are
   published as parts named `…-00001-of-00003.gguf`, which llama.cpp
-  loads from the first part once all are side by side. The catalogue's
-  file list leaves the parts out (`ModelFile::is_split_part`), since one
-  part alone cannot be loaded. Approach: list a split model as one
+  loads from the first part once all are side by side. The file list shows
+  such a model greyed, "split into several files"
+  (`CandidateForm::Split`), since one part alone cannot be loaded. The
+  check made while downloading already reads each part's header
+  (`FileJudge::part_refusal`), but no real download has several GGUF files
+  yet. Approach: list a split model as one
   choice, its size the sum of its parts, download every part, and add
   the first one to the library once all are complete. In the four
   Qwen3.8-Flash-Next repositories every quantization is split, so the
@@ -129,8 +121,8 @@ them; the spike that backs it is on the `spike/safetensors` branch
 (`spikes/candle-chat`).
 
 - **Support more architectures in safetensors.** `libria-candle` runs
-  `qwen2` only (`SUPPORTED_ARCHITECTURES`); the catalogue marks the
-  others "not supported yet" and the engine refuses them at load. Add
+  `qwen2` only (`SUPPORTED_ARCHITECTURES`); the catalogue greys the
+  others with their architecture, and the engine refuses them at load. Add
   one family at a time, each with a real-model test. LoRA adapters
   (milestone 6) are merged at load time, as the spike does.
 - **Count F32 weights at F16 in the memory fit.** The file list
@@ -190,6 +182,9 @@ a simple question, its own template being used. Since task 4b.5 the files
 of point 6 are refused with their reason too, before the server starts:
 the "Gyro" ones for their tensor types, the table of embeddings as a
 companion file, and a model that cannot fit with the memory it needs.
+Since task 4b.6 the files refused are no longer downloaded: Discover greys
+those the hub tells enough of, and the first megabytes of the others stop
+their download.
 Point 4 stands.
 
 1. **Vision projectors offered as models.** Six `mmproj-….gguf` files

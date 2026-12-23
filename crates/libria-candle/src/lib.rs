@@ -17,10 +17,14 @@
 //! use libria_candle::{CandleEngine, CandleSettings};
 //! use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat, Role};
 //!
-//! /// A computer with 16 GB of memory to spare.
+//! /// A computer with 32 GB of memory, half of it to spare.
 //! struct Memory;
 //!
 //! impl SystemMemory for Memory {
+//!     fn total_bytes(&self) -> Option<u64> {
+//!         Some(32_000_000_000)
+//!     }
+//!
 //!     fn available_bytes(&self) -> Option<u64> {
 //!         Some(16_000_000_000)
 //!     }

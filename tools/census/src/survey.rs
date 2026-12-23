@@ -2,13 +2,16 @@
 //! the hub, judged by the engine of each format.
 
 use libria_application::ports::{EngineDescription, SystemMemory};
-use libria_application::use_cases::judge_repository;
-use libria_domain::{Judgement, ModelFile, ModelFormat, RepositoryId};
-use serde_json::Value;
+use libria_application::use_cases::{FileJudge, judge_repository};
+use libria_domain::{
+    Candidate, CandidateForm, FileHeader, Judgement, ModelFile, ModelFormat, RemoteFile,
+    RepositoryFacts, RepositoryId,
+};
+use libria_hub::RepositoryDetails;
+use serde::Deserialize;
 
-use crate::census::{List, Row, Unread};
+use crate::census::{HeaderRead, List, Row, Unread};
 use crate::error::CensusError;
-use crate::facts::{TemplateFile, downloads, gguf_facts, is_gated, safetensors_facts};
 use crate::watchlist::Watched;
 
 /// What the census asks the hub. The real hub keeps its answers on disk
@@ -25,17 +28,12 @@ pub(crate) trait Answers {
     /// The files of `repository`.
     fn files(&self, repository: &RepositoryId) -> Result<Vec<ModelFile>, CensusError>;
 
-    /// The details of `repository`: its GGUF summary, its configuration,
-    /// its tensor types, whether it is gated, its downloads.
-    fn details(&self, repository: &RepositoryId) -> Result<Value, CensusError>;
+    /// The details of `repository`.
+    fn details(&self, repository: &RepositoryId) -> Result<Details, CensusError>;
 
-    /// The text of the file at `path` in `repository`, or `None` when the
-    /// hub does not give it.
-    fn file_text(
-        &self,
-        repository: &RepositoryId,
-        path: &str,
-    ) -> Result<Option<String>, CensusError>;
+    /// The header of `file`, a GGUF file, a few megabytes read at its
+    /// start; `None` when it is longer than the app reads.
+    fn header(&self, file: &RemoteFile) -> Result<Option<FileHeader>, CensusError>;
 }
 
 /// A repository as a list of the most downloaded gives it.
@@ -49,6 +47,29 @@ pub(crate) struct Listed {
     pub downloads: u64,
 }
 
+/// What the hub says of a repository when asked for it by name.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct Details {
+    /// How many times its files were downloaded, as the hub counts.
+    #[serde(default)]
+    pub downloads: u64,
+    /// What it says of its models, as the catalogue reads it.
+    #[serde(flatten)]
+    pub models: RepositoryDetails,
+}
+
+/// How far a census goes.
+///
+/// The fields are public because it is plain data: no rule links them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Extent {
+    /// How many of the most downloaded repositories of each format to
+    /// judge.
+    pub top: usize,
+    /// Whether to read the header of each GGUF repository's best file.
+    pub deep: bool,
+}
+
 /// What judges the models: the engine of each format, and the memory.
 pub(crate) struct Judges<'a> {
     /// The engine of GGUF models.
@@ -59,17 +80,14 @@ pub(crate) struct Judges<'a> {
     pub memory: &'a dyn SystemMemory,
 }
 
-/// The template file of a safetensors model, at the repository's root.
-const TEMPLATE_FILE: &str = "chat_template.jinja";
-
-/// Judges the `top` most downloaded repositories of each format, then
+/// Judges the `extent.top` most downloaded repositories of each format, then
 /// those of `watchlist` in each format they hold, and gives each one's
 /// row, and the repositories whose facts could not be read. Only a list
 /// of the most downloaded that cannot be read stops the census.
 pub(crate) fn survey(
     answers: &dyn Answers,
     judges: &Judges<'_>,
-    top: usize,
+    extent: Extent,
     watchlist: &[Watched],
 ) -> Result<(Vec<Row>, Vec<Unread>), CensusError> {
     let mut rows = Vec::new();
@@ -78,7 +96,7 @@ pub(crate) fn survey(
         (List::TopGguf, ModelFormat::Gguf),
         (List::TopSafetensors, ModelFormat::Safetensors),
     ] {
-        let listed = answers.most_downloaded(format, top)?;
+        let listed = answers.most_downloaded(format, extent.top)?;
         for (place, entry) in listed.iter().enumerate() {
             let placing = Placing {
                 list,
@@ -93,7 +111,14 @@ pub(crate) fn survey(
                 listed.len(),
                 entry.repository.as_str()
             );
-            match judge_in_formats(answers, judges, &entry.repository, &placing, &[format]) {
+            match judge_in_formats(
+                answers,
+                judges,
+                extent.deep,
+                &entry.repository,
+                &placing,
+                &[format],
+            ) {
                 Ok(judged) => rows.extend(judged),
                 Err(error) => unread.push(unread_of(&placing, &entry.repository, &error)),
             }
@@ -108,7 +133,14 @@ pub(crate) fn survey(
         };
         tracing::info!("watchlist: {}", watched.repository.as_str());
         let formats = [ModelFormat::Gguf, ModelFormat::Safetensors];
-        match judge_in_formats(answers, judges, &watched.repository, &placing, &formats) {
+        match judge_in_formats(
+            answers,
+            judges,
+            extent.deep,
+            &watched.repository,
+            &placing,
+            &formats,
+        ) {
             Ok(judged) if judged.is_empty() => unread.push(unread_of(
                 &placing,
                 &watched.repository,
@@ -131,85 +163,133 @@ struct Placing {
     why: Option<String>,
 }
 
-/// The row of `repository` in each of `formats` it holds a file of.
+/// The row of `repository` in each of `formats` it holds a file of, its
+/// best GGUF file judged by its header when the census is `deep`.
 fn judge_in_formats(
     answers: &dyn Answers,
     judges: &Judges<'_>,
+    deep: bool,
     repository: &RepositoryId,
     placing: &Placing,
     formats: &[ModelFormat],
 ) -> Result<Vec<Row>, CensusError> {
     let files = answers.files(repository)?;
     let details = answers.details(repository)?;
-    let held: Vec<ModelFormat> = libria_domain::Candidate::in_repository(&files)
-        .iter()
-        .map(libria_domain::Candidate::format)
-        .collect();
+    let names: Vec<String> = files.iter().map(|file| file.name().to_owned()).collect();
+    let facts = details.models.facts(&names);
+    let candidates = Candidate::in_repository(&files);
     let mut rows = Vec::new();
     for &format in formats {
         // A repository of a list is judged in its format even without a
         // file of it: its row then says the files are missing.
-        if formats.len() > 1 && !held.contains(&format) {
+        let held = candidates.iter().any(|found| found.format() == format);
+        if formats.len() > 1 && !held {
             continue;
         }
-        let (architecture, best) = judge_in(answers, judges, repository, &files, &details, format)?;
+        let mut found = judge_in(judges, &files, &candidates, &facts, format);
+        if deep && !facts.gated {
+            found = read_deeper(answers, judges, repository, &files, found)?;
+        }
         rows.push(Row {
             list: placing.list,
             rank: placing.rank,
             repository: repository.clone(),
-            downloads: placing.downloads.unwrap_or_else(|| downloads(&details)),
+            downloads: placing.downloads.unwrap_or(details.downloads),
             format,
-            architecture,
-            gated: is_gated(&details),
-            best,
+            architecture: found.architecture,
+            gated: facts.gated,
+            best: found.best,
+            header: found.header,
             why: placing.why.clone(),
         });
     }
     Ok(rows)
 }
 
-/// The architecture the facts give `repository` in `format`, and the
-/// judgement of its best model in that format.
+/// What the census finds of a repository in one format.
+struct Found {
+    /// The architecture of its models, when it is known.
+    architecture: Option<String>,
+    /// The judgement of its best model, if it holds any.
+    best: Option<Judgement>,
+    /// What became of the header of that model's file.
+    header: HeaderRead,
+}
+
+/// What `facts`, the hub's word alone, say of a repository in `format`,
+/// among the `candidates` its `files` hold.
 fn judge_in(
+    judges: &Judges<'_>,
+    files: &[ModelFile],
+    candidates: &[Candidate],
+    facts: &RepositoryFacts,
+    format: ModelFormat,
+) -> Found {
+    let engine = match format {
+        ModelFormat::Gguf => judges.gguf,
+        ModelFormat::Safetensors => judges.safetensors,
+    };
+    let of_models = facts
+        .of(format)
+        .of_models_among(candidates, &engine.abilities());
+    let judgements = judge_repository(engine, judges.memory, files, facts);
+    Found {
+        architecture: of_models.architecture,
+        best: Judgement::best(&judgements).cloned(),
+        header: HeaderRead::NotAsked,
+    }
+}
+
+/// `found` once the header of the best model's file is read, as the app
+/// reads it before and during a download: its word replaces the hub's. The
+/// same as `found` when the model has no such header, or when its files
+/// alone already refuse it: a companion, a split model.
+fn read_deeper(
     answers: &dyn Answers,
     judges: &Judges<'_>,
     repository: &RepositoryId,
     files: &[ModelFile],
-    details: &Value,
-    format: ModelFormat,
-) -> Result<(Option<String>, Option<Judgement>), CensusError> {
-    let (engine, facts) = match format {
-        ModelFormat::Gguf => (judges.gguf, gguf_facts(details, files)),
-        ModelFormat::Safetensors => {
-            let template_file = template_file(answers, repository, files, details)?;
-            (
-                judges.safetensors,
-                safetensors_facts(details, template_file),
-            )
-        }
+    found: Found,
+) -> Result<Found, CensusError> {
+    let Some(best) = found.best.as_ref().filter(|best| {
+        best.candidate.format() == ModelFormat::Gguf
+            && best.candidate.form() == CandidateForm::Model
+    }) else {
+        return Ok(found);
     };
-    let judgements = judge_repository(engine, judges.memory, files, &facts);
-    Ok((facts.architecture, Judgement::best(&judgements).cloned()))
-}
-
-/// What becomes of a safetensors repository's own template file: the hub
-/// gives a gated repository's files to an account only, so it is not
-/// asked for one.
-fn template_file(
-    answers: &dyn Answers,
-    repository: &RepositoryId,
-    files: &[ModelFile],
-    details: &Value,
-) -> Result<TemplateFile, CensusError> {
-    if !files.iter().any(|file| file.name() == TEMPLATE_FILE) {
-        return Ok(TemplateFile::NotThere);
-    }
-    if is_gated(details) {
-        return Ok(TemplateFile::Unreadable);
-    }
-    Ok(match answers.file_text(repository, TEMPLATE_FILE)? {
-        Some(text) => TemplateFile::Read(text),
-        None => TemplateFile::Unreadable,
+    let Some(file) = files
+        .iter()
+        .find(|file| file.name() == best.candidate.name())
+    else {
+        return Ok(found);
+    };
+    let remote = RemoteFile {
+        repository: repository.clone(),
+        file: file.clone(),
+    };
+    let Some(header) = answers.header(&remote)? else {
+        return Ok(Found {
+            header: HeaderRead::TooLong,
+            ..found
+        });
+    };
+    let judge = FileJudge {
+        engine: judges.gguf,
+        memory: judges.memory,
+    };
+    let verdict = judge.verdict(&best.candidate, &header, file.size_bytes());
+    Ok(Found {
+        architecture: match &header {
+            FileHeader::Read(facts) => facts.architecture.clone(),
+            FileHeader::Damaged => None,
+        },
+        best: Some(Judgement {
+            candidate: best.candidate.clone(),
+            verdict,
+        }),
+        header: HeaderRead::Read {
+            hub_verdict: best.verdict.clone(),
+        },
     })
 }
 
@@ -232,9 +312,9 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::HashMap;
 
-    use libria_application::fakes::{FakeEngineDescription, FakeSystemMemory};
-    use libria_domain::{EngineAbilities, MissingFact, Reason, Sha256, Verdict};
-    use serde_json::json;
+    use libria_application::fakes::{FakeEngineDescription, FakeSystemMemory, gguf_chat_header};
+    use libria_domain::{EngineAbilities, HeaderFacts, MissingFact, Reason, Sha256, Verdict};
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -243,14 +323,14 @@ mod tests {
         "{% for message in messages %}<|im_start|>{{ message.content }}{% endfor %}";
 
     /// A hub that knows the repositories a test gives it, and tells which
-    /// files were asked.
+    /// headers were asked.
     #[derive(Default)]
     struct FakeHub {
         lists: HashMap<&'static str, Vec<Listed>>,
         files: HashMap<String, Vec<ModelFile>>,
         details: HashMap<String, Value>,
-        texts: HashMap<(String, String), String>,
-        texts_asked: RefCell<Vec<String>>,
+        headers: HashMap<String, Option<FileHeader>>,
+        headers_asked: RefCell<Vec<String>>,
     }
 
     impl FakeHub {
@@ -272,10 +352,13 @@ mod tests {
             self.lists.insert(key(format), listed);
             self
         }
+    }
 
-        fn with_text(mut self, id: &str, path: &str, text: &str) -> Self {
-            self.texts
-                .insert((id.to_owned(), path.to_owned()), text.to_owned());
+    impl FakeHub {
+        /// The hub whose repository `id` has `header` in its file `name`;
+        /// `None` for one too long to read.
+        fn with_header(mut self, id: &str, name: &str, header: Option<FileHeader>) -> Self {
+            self.headers.insert(format!("{id}/{name}"), header);
             self
         }
     }
@@ -311,25 +394,22 @@ mod tests {
                 .ok_or_else(|| not_found(repository))
         }
 
-        fn details(&self, repository: &RepositoryId) -> Result<Value, CensusError> {
-            self.details
+        fn details(&self, repository: &RepositoryId) -> Result<Details, CensusError> {
+            let details = self
+                .details
                 .get(repository.as_str())
                 .cloned()
-                .ok_or_else(|| not_found(repository))
+                .ok_or_else(|| not_found(repository))?;
+            Ok(serde_json::from_value(details).unwrap())
         }
 
-        fn file_text(
-            &self,
-            repository: &RepositoryId,
-            path: &str,
-        ) -> Result<Option<String>, CensusError> {
-            self.texts_asked
-                .borrow_mut()
-                .push(format!("{}/{path}", repository.as_str()));
-            Ok(self
-                .texts
-                .get(&(repository.as_str().to_owned(), path.to_owned()))
-                .cloned())
+        fn header(&self, file: &RemoteFile) -> Result<Option<FileHeader>, CensusError> {
+            let place = format!("{}/{}", file.repository.as_str(), file.file.name());
+            self.headers_asked.borrow_mut().push(place.clone());
+            self.headers
+                .get(&place)
+                .cloned()
+                .ok_or_else(|| not_found(&file.repository))
         }
     }
 
@@ -344,7 +424,7 @@ mod tests {
 
     fn engine(format: ModelFormat, architectures: &[&str]) -> FakeEngineDescription {
         FakeEngineDescription::new(EngineAbilities {
-            tensor_type_numbers: Vec::new(),
+            tensor_type_numbers: vec![0, 12],
             format,
             engine: "fake".to_owned(),
             chat_architectures: architectures
@@ -352,7 +432,7 @@ mod tests {
                 .map(|name| (*name).to_owned())
                 .collect(),
             not_chat_architectures: Vec::new(),
-            tensor_types: vec!["BF16".to_owned()],
+            tensor_types: vec!["BF16".to_owned(), "Q4_K".to_owned()],
             quantization_methods: Vec::new(),
         })
     }
@@ -383,7 +463,7 @@ mod tests {
             file("tokenizer_config.json", 7_000),
         ];
         if with_template_file {
-            files.push(file(TEMPLATE_FILE, 2_000));
+            files.push(file("chat_template.jinja", 2_000));
         }
         files
     }
@@ -401,6 +481,18 @@ mod tests {
     }
 
     fn run(hub: &FakeHub, top: usize, watchlist: &[Watched]) -> (Vec<Row>, Vec<Unread>) {
+        run_to(hub, Extent { top, deep: false }, watchlist)
+    }
+
+    fn run_deep(hub: &FakeHub) -> (Vec<Row>, Vec<Unread>) {
+        let extent = Extent {
+            top: 200,
+            deep: true,
+        };
+        run_to(hub, extent, &[])
+    }
+
+    fn run_to(hub: &FakeHub, extent: Extent, watchlist: &[Watched]) -> (Vec<Row>, Vec<Unread>) {
         let gguf = engine(ModelFormat::Gguf, &["qwen2", "llama"]);
         let safetensors = engine(ModelFormat::Safetensors, &["qwen2"]);
         let memory = FakeSystemMemory::with_available(16 * GIB);
@@ -409,7 +501,7 @@ mod tests {
             safetensors: &safetensors,
             memory: &memory,
         };
-        survey(hub, &judges, top, watchlist).unwrap()
+        survey(hub, &judges, extent, watchlist).unwrap()
     }
 
     fn summary(rows: &[Row]) -> Vec<(List, usize, &str, ModelFormat, Verdict)> {
@@ -510,7 +602,11 @@ mod tests {
             memory: &memory,
         };
 
-        assert!(survey(&FakeHub::default(), &judges, 10, &[]).is_err());
+        let extent = Extent {
+            top: 10,
+            deep: false,
+        };
+        assert!(survey(&FakeHub::default(), &judges, extent, &[]).is_err());
     }
 
     #[test]
@@ -565,48 +661,179 @@ mod tests {
     }
 
     #[test]
-    fn a_template_file_is_read_unless_the_repository_is_gated() {
+    fn a_template_file_is_read_with_the_details_or_is_not_known() {
+        let mut open = safetensors_details(false, None);
+        open["config"]["chat_template_jinja"] = json!(CHATML);
         let hub = FakeHub::default()
-            .with(
-                "Open/Model",
-                safetensors_files(true),
-                safetensors_details(false, None),
-            )
+            .with("Open/Model", safetensors_files(true), open)
             .with(
                 "Gated/Model",
                 safetensors_files(true),
                 safetensors_details(true, None),
             )
-            .with_text("Open/Model", TEMPLATE_FILE, CHATML)
+            .with(
+                "Odd/Model",
+                safetensors_files(true),
+                safetensors_details(false, Some(CHATML)),
+            )
             .listing(ModelFormat::Gguf, &[])
-            .listing(ModelFormat::Safetensors, &["Open/Model", "Gated/Model"]);
+            .listing(
+                ModelFormat::Safetensors,
+                &["Open/Model", "Gated/Model", "Odd/Model"],
+            );
 
         let (rows, _) = run(&hub, 200, &[]);
 
         assert_eq!(rows[0].verdict(), Verdict::Usable);
         assert_eq!(rows[1].verdict(), Verdict::Unusable(Reason::Gated));
         assert_eq!(
-            *hub.texts_asked.borrow(),
-            [format!("Open/Model/{TEMPLATE_FILE}")]
+            rows[2].verdict(),
+            Verdict::NotJudged(vec![MissingFact::ChatTemplate])
         );
     }
 
     #[test]
-    fn a_template_file_the_hub_does_not_give_is_not_known() {
+    fn a_repository_the_hub_counts_no_download_of_has_none() {
+        let details: Details = serde_json::from_value(json!({ "gated": false })).unwrap();
+
+        assert_eq!(details.downloads, 0);
+    }
+    /// A hub whose one GGUF repository says it is a "qwen2" model, and
+    /// whose best file has `header`.
+    fn hub_with_header(header: Option<FileHeader>) -> FakeHub {
+        let (files, details) = gguf_repository("qwen2");
+        FakeHub::default()
+            .with("Qwen/Qwen-GGUF", files, details)
+            .with_header("Qwen/Qwen-GGUF", "model-Q4_K_M.gguf", header)
+            .listing(ModelFormat::Gguf, &["Qwen/Qwen-GGUF"])
+            .listing(ModelFormat::Safetensors, &[])
+    }
+
+    #[test]
+    fn a_deep_census_judges_the_best_file_by_its_header() {
+        let hub = hub_with_header(Some(FileHeader::Read(HeaderFacts {
+            architecture: Some("llama".to_owned()),
+            tensor_types: vec![0, 142],
+            ..gguf_chat_header()
+        })));
+
+        let (rows, unread) = run_deep(&hub);
+
+        assert!(unread.is_empty());
+        assert_eq!(
+            rows[0].verdict(),
+            Verdict::Unusable(Reason::UnknownTensorType("142".to_owned()))
+        );
+        assert_eq!(
+            rows[0].header,
+            HeaderRead::Read {
+                hub_verdict: Verdict::Usable
+            }
+        );
+        assert_eq!(rows[0].architecture.as_deref(), Some("llama"));
+    }
+
+    #[test]
+    fn a_header_judges_what_the_hub_does_not_describe() {
+        let (files, mut details) = gguf_repository("qwen2");
+        details["gguf"] = Value::Null;
         let hub = FakeHub::default()
+            .with("Someone/Silent-GGUF", files, details)
+            .with_header(
+                "Someone/Silent-GGUF",
+                "model-Q4_K_M.gguf",
+                Some(FileHeader::Read(gguf_chat_header())),
+            )
+            .listing(ModelFormat::Gguf, &["Someone/Silent-GGUF"])
+            .listing(ModelFormat::Safetensors, &[]);
+
+        let (rows, _) = run_deep(&hub);
+
+        assert_eq!(rows[0].verdict(), Verdict::Usable);
+        assert_eq!(rows[0].architecture.as_deref(), Some("qwen2"));
+    }
+
+    #[test]
+    fn a_header_too_long_to_read_leaves_the_hub_s_word() {
+        let (rows, _) = run_deep(&hub_with_header(None));
+
+        assert_eq!(rows[0].verdict(), Verdict::Usable);
+        assert_eq!(rows[0].header, HeaderRead::TooLong);
+        assert_eq!(rows[0].architecture.as_deref(), Some("qwen2"));
+    }
+
+    #[test]
+    fn a_repository_whose_header_cannot_be_read_is_left_out_and_named() {
+        let mut hub = hub_with_header(None);
+        hub.headers.clear();
+
+        let (rows, unread) = run_deep(&hub);
+
+        assert!(rows.is_empty());
+        assert_eq!(unread[0].repository.as_str(), "Qwen/Qwen-GGUF");
+    }
+
+    #[test]
+    fn a_deep_census_reads_one_header_and_only_where_it_may_tell_something() {
+        let (_, details) = gguf_repository("qwen2");
+        let mut gated = details.clone();
+        gated["gated"] = json!("auto");
+        let hub = hub_with_header(Some(FileHeader::Read(gguf_chat_header())))
             .with(
-                "Open/Model",
-                safetensors_files(true),
+                "Someone/Split-GGUF",
+                vec![
+                    file("model-00001-of-00002.gguf", GIB),
+                    file("model-00002-of-00002.gguf", GIB),
+                ],
+                details.clone(),
+            )
+            .with(
+                "Someone/Projector-GGUF",
+                vec![file("mmproj-F16.gguf", GIB)],
+                details.clone(),
+            )
+            .with(
+                "Someone/Gated-GGUF",
+                vec![file("model-Q4_K_M.gguf", GIB)],
+                gated,
+            )
+            .with(
+                "Qwen/Qwen2.5",
+                safetensors_files(false),
                 safetensors_details(false, Some(CHATML)),
             )
-            .listing(ModelFormat::Gguf, &[])
-            .listing(ModelFormat::Safetensors, &["Open/Model"]);
+            .listing(
+                ModelFormat::Gguf,
+                &[
+                    "Qwen/Qwen-GGUF",
+                    "Someone/Split-GGUF",
+                    "Someone/Projector-GGUF",
+                    "Someone/Gated-GGUF",
+                ],
+            )
+            .listing(ModelFormat::Safetensors, &["Qwen/Qwen2.5"]);
+
+        let (rows, unread) = run_deep(&hub);
+
+        assert_eq!((rows.len(), unread.len()), (5, 0));
+        assert_eq!(
+            *hub.headers_asked.borrow(),
+            ["Qwen/Qwen-GGUF/model-Q4_K_M.gguf"]
+        );
+        assert!(
+            rows[1..]
+                .iter()
+                .all(|row| row.header == HeaderRead::NotAsked)
+        );
+    }
+
+    #[test]
+    fn no_header_is_read_unless_asked_for() {
+        let hub = hub_with_header(Some(FileHeader::Damaged));
 
         let (rows, _) = run(&hub, 200, &[]);
 
-        assert_eq!(
-            rows[0].verdict(),
-            Verdict::NotJudged(vec![MissingFact::ChatTemplate])
-        );
+        assert_eq!(rows[0].verdict(), Verdict::Usable);
+        assert!(hub.headers_asked.borrow().is_empty());
     }
 }

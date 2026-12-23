@@ -1,6 +1,6 @@
 use crate::{
-    Candidate, CandidateForm, MemoryFit, MemoryShortage, MissingFact, ModelFormat, Quantization,
-    Reason, Verdict, Warning, estimate_memory_fit,
+    Candidate, CandidateForm, HeaderFacts, MemoryFit, MemoryShortage, MissingFact, ModelFormat,
+    Quantization, Reason, Verdict, Warning, estimate_memory_fit,
 };
 
 /// What the engine of one format can run, as plain data its adapter
@@ -79,15 +79,20 @@ pub struct ModelFacts {
     /// Its chat template, as the engine judged it.
     pub chat_template: TemplateFact,
     /// The types of numbers its weights hold. Not known for a GGUF model
-    /// until its header is read; when not known, nothing is checked.
+    /// until its header is read: its name's quantization then stands for
+    /// them (see [`Quantization::is_known_to`]).
     pub tensor_types: Option<Vec<String>>,
     /// The method its safetensors weights are compressed by, if they are.
     pub quantization_method: Option<String>,
     /// Whether its repository asks users to accept terms or to be
     /// approved before downloading.
     pub gated: bool,
-    /// The memory of the machine that would run it, in bytes. When not
-    /// known, its size is not checked.
+    /// The whole memory of the machine that would run it, in bytes: a model
+    /// larger than that never runs there. When not known, its size is not
+    /// checked.
+    pub total_memory: Option<u64>,
+    /// The memory the machine has to spare now, in bytes. It changes with
+    /// the programs that run, so a lack of it is only a warning.
     pub available_memory: Option<u64>,
 }
 
@@ -125,6 +130,43 @@ pub fn judge(facts: &ModelFacts, engine: &EngineAbilities) -> Verdict {
         Verdict::Usable
     } else {
         Verdict::UsableWithWarnings(warnings)
+    }
+}
+
+/// The verdict of [`judge`] once the header of the model's file is read:
+/// `header`, of a file of `file_bytes` bytes. What the header says replaces
+/// what the catalogue said, which reads one file of each repository, perhaps
+/// another. The rest of `facts` stands, the chat template included: it is
+/// the header's, as the engine judged it.
+///
+/// A model whose files alone tell it cannot be run (a companion, a split
+/// model) is refused for that, without looking at the header.
+pub fn judge_header(
+    facts: &ModelFacts,
+    header: &HeaderFacts,
+    file_bytes: u64,
+    engine: &EngineAbilities,
+) -> Verdict {
+    if let Outcome::Fails(reason) = files(facts, engine) {
+        return Verdict::Unusable(reason);
+    }
+    if let Some(reason) = header.refusal(engine, file_bytes) {
+        return Verdict::Unusable(reason);
+    }
+    let read = ModelFacts {
+        architecture: header.architecture.clone(),
+        // The header gives their numbers, which `refusal` checked.
+        tensor_types: Some(Vec::new()),
+        ..facts.clone()
+    };
+    let verdict = judge(&read, engine);
+    let shortage = facts
+        .total_memory
+        .and_then(|total| header.memory_shortage(facts.candidate.weights_bytes(), total));
+    match (verdict, shortage) {
+        (Verdict::Unusable(reason), _) => Verdict::Unusable(reason),
+        (_, Some(shortage)) => Verdict::Unusable(Reason::TooLarge(Some(shortage))),
+        (verdict, None) => verdict,
     }
 }
 
@@ -172,13 +214,23 @@ fn quantization_method(facts: &ModelFacts, engine: &EngineAbilities) -> Outcome 
     }
 }
 
-/// Whether the engine knows every type of number of the weights, when
-/// they are known.
+/// Whether the engine knows every type of number of the weights. When they
+/// are not known, a GGUF file's quantization stands for them if the engine
+/// knows it; safetensors weights pass, being of a few plain types.
 fn tensor_types(facts: &ModelFacts, engine: &EngineAbilities) -> Outcome {
-    let unknown = facts
-        .tensor_types
+    let Some(tensor_types) = &facts.tensor_types else {
+        let named_right = facts
+            .candidate
+            .quantization()
+            .is_some_and(|quantization| quantization.is_known_to(&engine.tensor_types));
+        return if named_right || facts.candidate.format() == ModelFormat::Safetensors {
+            Outcome::Passes
+        } else {
+            Outcome::NotKnown(MissingFact::TensorTypes)
+        };
+    };
+    let unknown = tensor_types
         .iter()
-        .flatten()
         .find(|tensor_type| !engine.tensor_types.contains(tensor_type));
     match unknown {
         Some(tensor_type) => Outcome::Fails(Reason::UnknownTensorType(tensor_type.clone())),
@@ -205,12 +257,14 @@ fn access(facts: &ModelFacts, _: &EngineAbilities) -> Outcome {
     }
 }
 
-/// Whether the model's weights fit in the machine's memory, when known.
+/// Whether the model's weights fit in the machine's whole memory, when
+/// known.
 fn memory(facts: &ModelFacts, _: &EngineAbilities) -> Outcome {
-    match (memory_fit(facts), facts.available_memory) {
-        (Some(MemoryFit::TooLarge), Some(available_bytes)) => {
+    let needed_bytes = facts.candidate.weights_bytes();
+    match facts.total_memory {
+        Some(available_bytes) if needed_bytes > available_bytes => {
             Outcome::Fails(Reason::TooLarge(Some(MemoryShortage {
-                needed_bytes: facts.candidate.weights_bytes(),
+                needed_bytes,
                 available_bytes,
             })))
         }
@@ -218,7 +272,7 @@ fn memory(facts: &ModelFacts, _: &EngineAbilities) -> Outcome {
     }
 }
 
-/// How the model's weights fit in the machine's memory, when known.
+/// How the model's weights fit in the memory to spare, when known.
 fn memory_fit(facts: &ModelFacts) -> Option<MemoryFit> {
     facts
         .available_memory
@@ -236,7 +290,7 @@ fn warnings(facts: &ModelFacts) -> Vec<Warning> {
         facts.chat_template,
         TemplateFact::Accepted { reasoning: true }
     );
-    let tight = memory_fit(facts) == Some(MemoryFit::Tight);
+    let tight = memory_fit(facts).is_some_and(|fit| fit != MemoryFit::Fits);
     [
         (coarse, Warning::CoarseQuantization),
         (reasoning, Warning::ReasoningModel),
@@ -250,7 +304,7 @@ fn warnings(facts: &ModelFacts) -> Vec<Warning> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ModelFile, Sha256};
+    use crate::{ChatTemplate, ModelFile, Sha256};
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -278,7 +332,7 @@ mod tests {
             engine: "llama.cpp".to_owned(),
             chat_architectures: strings(&["qwen2", "llama", "qwen35"]),
             not_chat_architectures: strings(&["bert", "clip"]),
-            tensor_types: strings(&["F16", "Q4_K", "Q6_K"]),
+            tensor_types: strings(&["F16", "Q4_K", "Q6_K", "IQ1_S"]),
             tensor_type_numbers: Vec::new(),
             quantization_methods: Vec::new(),
         }
@@ -305,6 +359,7 @@ mod tests {
             tensor_types: None,
             quantization_method: None,
             gated: false,
+            total_memory: Some(16 * GIB),
             available_memory: Some(16 * GIB),
         }
     }
@@ -473,12 +528,14 @@ mod tests {
     }
 
     #[test]
-    fn a_model_larger_than_the_memory_is_unusable() {
+    fn a_model_larger_than_the_machine_s_whole_memory_is_unusable() {
         let large = ModelFacts {
-            available_memory: Some(3 * GIB),
+            total_memory: Some(3 * GIB),
+            available_memory: Some(2 * GIB),
             ..qwen()
         };
         let unknown_memory = ModelFacts {
+            total_memory: None,
             available_memory: None,
             ..qwen()
         };
@@ -487,10 +544,181 @@ mod tests {
             judge(&large, &llama()),
             Verdict::Unusable(Reason::TooLarge(Some(MemoryShortage {
                 needed_bytes: large.candidate.weights_bytes(),
-                available_bytes: large.available_memory.unwrap(),
+                available_bytes: large.total_memory.unwrap(),
             })))
         );
         assert_eq!(judge(&unknown_memory, &llama()), Verdict::Usable);
+    }
+
+    #[test]
+    fn a_model_larger_than_the_memory_free_now_only_comes_with_a_warning() {
+        // Closing other programs may be all it takes.
+        let busy_machine = ModelFacts {
+            available_memory: Some(GIB),
+            ..qwen()
+        };
+
+        assert_eq!(
+            judge(&busy_machine, &llama()),
+            Verdict::UsableWithWarnings(vec![Warning::TightMemory])
+        );
+    }
+
+    #[test]
+    fn a_gguf_file_whose_name_tells_no_type_the_engine_reads_is_not_judged() {
+        for name in [
+            "qwen2.5-7b-instruct.gguf",
+            "Qwen3.8-Flash-Next-Gyro-TQ3_0.gguf",
+        ] {
+            let unnamed = ModelFacts {
+                candidate: candidate(name, 4 * GIB),
+                ..qwen()
+            };
+            let read = ModelFacts {
+                tensor_types: Some(strings(&["Q4_K"])),
+                ..unnamed.clone()
+            };
+
+            assert_eq!(
+                judge(&unnamed, &llama()),
+                Verdict::NotJudged(vec![MissingFact::TensorTypes]),
+                "{name}"
+            );
+            assert_eq!(judge(&read, &llama()), Verdict::Usable, "{name}");
+        }
+    }
+
+    /// What the header of [`qwen`]'s file says.
+    fn qwen_header() -> HeaderFacts {
+        HeaderFacts {
+            form: CandidateForm::Model,
+            architecture: Some("qwen2".to_owned()),
+            holds_layers: true,
+            tensor_types: vec![12],
+            least_file_bytes: 1_000,
+            bytes_per_token: 0,
+            chat_template: None,
+        }
+    }
+
+    /// The verdict on `facts` once the header of their file says `header`.
+    fn once_read(facts: &ModelFacts, header: HeaderFacts) -> Verdict {
+        let engine = EngineAbilities {
+            tensor_type_numbers: vec![12],
+            ..llama()
+        };
+        let header = HeaderFacts {
+            chat_template: Some(ChatTemplate::new("{{ messages }}")),
+            ..header
+        };
+        judge_header(facts, &header, facts.candidate.weights_bytes(), &engine)
+    }
+
+    #[test]
+    fn a_header_tells_what_was_not_known() {
+        let unknown = ModelFacts {
+            candidate: candidate("some-model.gguf", 4 * GIB),
+            architecture: None,
+            ..qwen()
+        };
+
+        assert_eq!(once_read(&unknown, qwen_header()), Verdict::Usable);
+    }
+
+    #[test]
+    fn a_header_that_speaks_against_the_model_is_believed_over_the_catalogue() {
+        let exotic = HeaderFacts {
+            tensor_types: vec![12, 142],
+            ..qwen_header()
+        };
+        let projector = HeaderFacts {
+            form: CandidateForm::Companion,
+            ..qwen_header()
+        };
+
+        assert_eq!(
+            once_read(&qwen(), exotic),
+            Verdict::Unusable(Reason::UnknownTensorType("142".to_owned()))
+        );
+        assert_eq!(
+            once_read(&qwen(), projector),
+            Verdict::Unusable(Reason::CompanionFile)
+        );
+    }
+
+    #[test]
+    fn a_header_is_believed_over_an_architecture_the_catalogue_mistook() {
+        // The hub reads one file of the repository, which may be another.
+        let mistaken = ModelFacts {
+            architecture: Some("strata-ple".to_owned()),
+            ..qwen()
+        };
+
+        assert_eq!(once_read(&mistaken, qwen_header()), Verdict::Usable);
+    }
+
+    #[test]
+    fn what_a_header_does_not_tell_is_still_checked_once_it_is_read() {
+        let refused = ModelFacts {
+            chat_template: TemplateFact::Refused,
+            ..qwen()
+        };
+        let gated = ModelFacts {
+            gated: true,
+            ..qwen()
+        };
+        let not_tried = ModelFacts {
+            chat_template: TemplateFact::Unknown,
+            ..qwen()
+        };
+
+        assert_eq!(
+            once_read(&refused, qwen_header()),
+            Verdict::Unusable(Reason::UnsupportedChatTemplate)
+        );
+        assert_eq!(
+            once_read(&gated, qwen_header()),
+            Verdict::Unusable(Reason::Gated)
+        );
+        assert_eq!(
+            once_read(&not_tried, qwen_header()),
+            Verdict::NotJudged(vec![MissingFact::ChatTemplate])
+        );
+    }
+
+    #[test]
+    fn once_its_header_is_read_a_model_must_leave_room_for_a_conversation() {
+        // 4 GiB of weights on 4 GiB of memory, and something per token.
+        let barely = ModelFacts {
+            total_memory: Some(4 * GIB),
+            available_memory: Some(4 * GIB),
+            ..qwen()
+        };
+        let header = HeaderFacts {
+            bytes_per_token: 1_024,
+            ..qwen_header()
+        };
+
+        assert_eq!(
+            once_read(&barely, header),
+            Verdict::Unusable(Reason::TooLarge(Some(MemoryShortage {
+                needed_bytes: 4 * GIB + 512 * 1_024,
+                available_bytes: 4 * GIB,
+            })))
+        );
+    }
+
+    #[test]
+    fn a_split_model_is_one_whatever_its_first_part_s_header_says() {
+        let split = ModelFacts {
+            candidate: candidate("qwen-Q4_K_M-00001-of-00002.gguf", GIB),
+            ..qwen()
+        };
+
+        assert_eq!(
+            once_read(&split, qwen_header()),
+            Verdict::Unusable(Reason::SplitModel)
+        );
     }
 
     #[test]
@@ -504,7 +732,7 @@ mod tests {
         };
         let gated_and_large = ModelFacts {
             gated: true,
-            available_memory: Some(GIB),
+            total_memory: Some(GIB),
             ..qwen()
         };
 

@@ -9,16 +9,17 @@
 
 mod support;
 
-use std::ops::ControlFlow;
 use std::path::PathBuf;
 
 use libria_application::contract::model_catalog::CatalogContent;
 use libria_application::contract::model_downloader::ServedFile;
 use libria_application::ports::{
-    CatalogError, DownloadError, DownloadOutcome, ModelCatalog, ModelDownloader, Page, PageRequest,
+    CatalogError, DownloadError, DownloadListener, DownloadOutcome, ModelCatalog, ModelDownloader,
+    Page, PageRequest,
 };
 use libria_domain::{
-    DownloadProgress, ModelFile, ModelFormat, RemoteFile, RemoteModel, RepositoryId, Timestamp,
+    FileHeader, ModelFile, ModelFormat, RemoteFile, RemoteModel, RepositoryFacts, RepositoryId,
+    Timestamp,
 };
 use libria_hub::{HubCatalog, HubClient, HubDownloader};
 use support::FakeHub;
@@ -53,6 +54,14 @@ impl ModelCatalog for ServedCatalog {
     fn list_files(&self, repository: &RepositoryId) -> Result<Vec<ModelFile>, CatalogError> {
         self.catalog.list_files(repository)
     }
+
+    fn facts(&self, repository: &RepositoryId) -> Result<RepositoryFacts, CatalogError> {
+        self.catalog.facts(repository)
+    }
+
+    fn read_header(&self, file: &RemoteFile) -> Result<Option<FileHeader>, CatalogError> {
+        self.catalog.read_header(file)
+    }
 }
 
 /// The Hugging Face downloader, fetching the files of a rule from a fake
@@ -86,9 +95,9 @@ impl ModelDownloader for ServedDownloader {
     fn download(
         &mut self,
         file: &RemoteFile,
-        on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
+        listener: &mut dyn DownloadListener,
     ) -> Result<DownloadOutcome, DownloadError> {
-        self.downloader.download(file, on_progress)
+        self.downloader.download(file, listener)
     }
 
     fn discard(&mut self, file: &RemoteFile) -> Result<(), DownloadError> {

@@ -6,7 +6,8 @@ The LibrIA model catalogue adapter. It implements the `ModelCatalog` and
 [`hf-hub`](https://crates.io/crates/hf-hub) crate (version 1). No type of
 hf-hub, reqwest or tokio appears in its public API: callers only see
 `HubClient`, `HubOptions`, `HubCatalog`, `HubDownloader`, `HubError`,
-`PRIVATE_ENVIRONMENT` and the ports' own types.
+`PRIVATE_ENVIRONMENT`, `RepositoryDetails` (what the hub says of a
+repository, for the census) and the ports' own types.
 
 The desktop app searches with `HubCatalog`, downloads with
 `HubDownloader` on a thread of its own, and deletes abandoned partial
@@ -30,9 +31,23 @@ repository's page, where the user reads its licence.
   repositories of other tasks are left out here, and the search reads on
   through the hub's pages until its page is full. Each result comes with
   its formats, licence (read from the `license:` tag), download count,
-  gated status and the architecture of each format: the one the hub read
-  in its GGUF files (`gguf.architecture`), and the `model_type` of its
-  `config.json` for its safetensors model.
+  file names, and the facts its models are judged by: gated status and, for
+  each format, the architecture, the chat template and the types of the
+  weights. For GGUF they are what the hub read in one of the repository's
+  files (`gguf`), whose size it gives (`totalFileSize`); it does not give
+  that file's tensor types. For safetensors they come from its
+  configuration (`config`: `model_type`, `quantization_config`, the
+  tokenizer's `chat_template`, and `chat_template_jinja`, the text of
+  `chat_template.jinja`) and from `safetensors.parameters`.
+- **The facts of one repository** are the same, asked of
+  `GET /api/models/{id}` with the same fields.
+- **Reading a GGUF file's header** asks for its first mebibyte (an HTTP
+  `Range` request), then for twice as many bytes, or as many as
+  `libria-gguf` says it needs, until the header is whole: 32 MiB at most,
+  past which the header is given up (`None`). The bytes already received
+  are not asked again, and nothing is written to disk. The longest header
+  seen on the hub on 2026-12-23 took 15.8 MB; most chat models' take 5 to
+  13 MB.
 - **Listing a repository's files** gives every file, folders included,
   with its size and its checksum: the SHA-256 the hub publishes for a
   file stored with Git LFS (model weights), the Git blob id for a small
@@ -44,6 +59,10 @@ repository's page, where the user reads its licence.
   caller chooses `models_dir`. While incomplete, the file is
   `<file>.part`, renamed once every byte is there. The progress is
   reported after each piece received; returning `Break` stops at once.
+  A GGUF file's header is told as soon as the bytes on disk hold it, those
+  of an earlier download included, without another request; bytes that
+  are no GGUF header make a damaged one. A header that cannot be read back
+  from the disk is only logged: the model is checked again before it loads.
   While nothing arrives (the hub is slow or silent), the progress is
   asked again every quarter second, so a pause or a cancel never waits
   for the network. The next download asks the hub only for the missing
@@ -119,7 +138,8 @@ repository's page, where the user reads its licence.
   gives it only through its `expand` parameter, which hf-hub does not
   send. So `search` asks `GET /api/models` itself, with the same HTTP
   client, the fields it reads named one by one (`expand=downloads`,
-  `tags`, `gated`, `pipeline_tag`, `config`, `gguf`), and follows the
+  `tags`, `pipeline_tag`, `siblings` for the file names, `gated`, `gguf`,
+  `config`, `safetensors`), and follows the
   hub's pages through their `Link` header, as the file listing does. Not
   retried, unlike hf-hub's requests; the wait the hub asks for when it
   refuses too many requests (`Retry-After`) now reaches the app. To
@@ -202,7 +222,8 @@ repository's page, where the user reads its licence.
   that neither a search nor a download sends an `Authorization` header.
 
 `just test-hub` runs `tests/real_hub.rs` against huggingface.co (network
-needed): search with the GGUF architecture, file listing, a download
+needed): search with the GGUF architecture, the facts of a repository with
+its chat template, a file's header, file listing, a download
 cancelled, resumed and checked, and a missing file, all on
 `ggml-org/tiny-llamas`, whose `stories260K.gguf` weighs about 1 MB; a
 safetensors search and a small file kept in Git, on

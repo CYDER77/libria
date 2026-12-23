@@ -85,7 +85,7 @@ describe('errorMessage', () => {
     expect(errorMessage(failureOf('engine_failure'))).toBe(en.errors.engine_failure)
   })
 
-  it.each(['not_enough_memory', 'missing_model_file', 'damaged_file', 'offline'] as const)(
+  it.each(['not_enough_memory', 'missing_model_file', 'split_model', 'damaged_file', 'offline'] as const)(
     'gives the message of %s when nothing more is known',
     (code) => {
       expect(errorMessage(failureOf(code))).toBe(en.errors[code])

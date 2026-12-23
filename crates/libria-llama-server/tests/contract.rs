@@ -93,7 +93,7 @@ mod description {
             self.0.abilities()
         }
 
-        fn accepts_chat_template(&self, template: &ChatTemplate) -> bool {
+        fn accepts_chat_template(&self, template: &ChatTemplate) -> Option<bool> {
             self.0.accepts_chat_template(template)
         }
     }
@@ -126,6 +126,7 @@ mod description {
                 tensor_types: None,
                 quantization_method: None,
                 gated: false,
+                total_memory: None,
                 available_memory: None,
             };
             judge(&facts, &abilities)
@@ -143,20 +144,43 @@ mod description {
     }
 
     #[test]
-    fn a_template_the_server_never_judges_is_not_accepted() {
+    fn a_template_the_server_never_judges_is_not_known() {
         let described = Described::new();
         let judged = std::time::Instant::now();
 
-        assert!(!described.accepts_chat_template(&ChatTemplate::new("{# hang #}")));
+        assert_eq!(
+            described.accepts_chat_template(&ChatTemplate::new("{# hang #}")),
+            None
+        );
 
         assert!(judged.elapsed() < std::time::Duration::from_secs(20));
     }
 
     #[test]
-    fn an_engine_not_installed_accepts_no_template() {
+    fn an_engine_not_installed_knows_nothing_of_a_template() {
         let described = Described::new();
         fs::remove_dir_all(described.1.engine_folder()).unwrap();
 
-        assert!(!described.accepts_chat_template(&ChatTemplate::new("{{ messages }}")));
+        assert_eq!(
+            described.accepts_chat_template(&ChatTemplate::new("{{ messages }}")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_template_is_judged_once_whichever_clone_is_asked() {
+        // A page of Discover has the same few templates again and again.
+        let described = Described::new();
+        let clone = described.0.clone();
+        let accepted = ChatTemplate::new("{{ messages }}");
+        let refused = ChatTemplate::new("{{ raise_exception('no') }}");
+        assert_eq!(described.accepts_chat_template(&accepted), Some(true));
+        assert_eq!(described.accepts_chat_template(&refused), Some(false));
+
+        // Judging again would need the engine.
+        fs::remove_dir_all(described.1.engine_folder()).unwrap();
+
+        assert_eq!(clone.accepts_chat_template(&accepted), Some(true));
+        assert_eq!(clone.accepts_chat_template(&refused), Some(false));
     }
 }

@@ -94,16 +94,22 @@ pub enum Warning {
     /// the answer for now, and which takes time and room in the
     /// conversation.
     ReasoningModel,
-    /// The weights fit in memory, but with little room left: the model may
-    /// be slow, or fail on a long conversation.
+    /// The weights leave little room in the memory to spare now, or do not
+    /// fit in it: the model may be slow, fail on a long conversation, or not
+    /// load until other programs are closed.
     TightMemory,
 }
 
 /// A fact a verdict needs that is not known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissingFact {
+    /// The files its repository holds.
+    Files,
     /// The model's architecture.
     Architecture,
+    /// The types of numbers a GGUF file's weights hold, which its name does
+    /// not tell either.
+    TensorTypes,
     /// Whether the model has a chat template, and which.
     ChatTemplate,
 }

@@ -33,11 +33,13 @@ pub fn gguf_chat_header() -> HeaderFacts {
 
 /// A description of an engine with the abilities a test gives it. It
 /// accepts a chat template that lays out the conversation, one that reads
-/// `messages`, unless the test told it to refuse that template.
+/// `messages`, unless the test told it to refuse that template; it cannot
+/// try one that says "slowly", nor any once told so.
 #[derive(Debug, Clone)]
 pub struct FakeEngineDescription {
     abilities: EngineAbilities,
     refused: Vec<String>,
+    tries_templates: bool,
 }
 
 impl FakeEngineDescription {
@@ -46,12 +48,19 @@ impl FakeEngineDescription {
         Self {
             abilities,
             refused: Vec::new(),
+            tries_templates: true,
         }
     }
 
     /// The same engine, refusing the template whose source is `source`.
     pub fn refusing(mut self, source: &str) -> Self {
         self.refused.push(source.to_owned());
+        self
+    }
+
+    /// The same engine, not installed: it cannot try any template.
+    pub fn unable_to_try_templates(mut self) -> Self {
+        self.tries_templates = false;
         self
     }
 }
@@ -61,9 +70,12 @@ impl EngineDescription for FakeEngineDescription {
         self.abilities.clone()
     }
 
-    fn accepts_chat_template(&self, template: &ChatTemplate) -> bool {
+    fn accepts_chat_template(&self, template: &ChatTemplate) -> Option<bool> {
         let source = template.source();
-        source.contains("messages") && !self.refused.iter().any(|refused| refused == source)
+        let tried = self.tries_templates && !source.contains("slowly");
+        tried.then(|| {
+            source.contains("messages") && !self.refused.iter().any(|refused| refused == source)
+        })
     }
 }
 
@@ -85,10 +97,14 @@ mod tests {
         let source = "{% for message in messages %}{{ message.content }}{% endfor %}";
         let description = FakeEngineDescription::new(gguf_abilities()).refusing(source);
 
-        assert!(!description.accepts_chat_template(&ChatTemplate::new(source)));
-        assert!(
+        assert_eq!(
+            description.accepts_chat_template(&ChatTemplate::new(source)),
+            Some(false)
+        );
+        assert_eq!(
             FakeEngineDescription::new(gguf_abilities())
-                .accepts_chat_template(&ChatTemplate::new(source))
+                .accepts_chat_template(&ChatTemplate::new(source)),
+            Some(true)
         );
     }
 }

@@ -4,7 +4,9 @@
   progress over all its files, its speed and the time it has left while it
   runs, or why it failed, and the buttons that pause, resume, retry or
   cancel it. Cancelling asks for no confirmation:
-  what is lost is only a download, which can be asked again.
+  what is lost is only a download, which can be asked again. One stopped at
+  its first bytes, its model being one LibrIA cannot run, has nothing on
+  disk: only why, and the button that takes it off the list.
 -->
 <script lang="ts">
   import type { DownloadView } from '../api'
@@ -12,6 +14,7 @@
   import { failureMessage } from '../models/failure'
   import { formatBytes, formatDuration, formatSpeed } from '../models/format'
   import { choiceName } from '../models/names'
+  import { reasonText } from '../models/verdict'
 
   interface Props {
     download: DownloadView
@@ -44,6 +47,24 @@
     <span class="repository">{download.repository}</span>
   </div>
 
+  {#if download.refusal !== null}
+    <div class="line">
+      <p class="failure">
+        <strong>{m.stopped}</strong>
+        {reasonText(download.refusal)}
+      </p>
+      <div class="buttons">
+        <button type="button" class="button" aria-label={m.removeNamed(name)} onclick={onCancel}>
+          {m.remove}
+        </button>
+      </div>
+    </div>
+  {:else}
+    {@render progress()}
+  {/if}
+</div>
+
+{#snippet progress()}
   <progress max={download.sizeBytes} value={download.downloadedBytes} aria-label={name}
   ></progress>
 
@@ -93,7 +114,7 @@
   {#if download.failure !== null}
     <p class="failure">{failureMessage(download.failure)}</p>
   {/if}
-</div>
+{/snippet}
 
 <style>
   .download {

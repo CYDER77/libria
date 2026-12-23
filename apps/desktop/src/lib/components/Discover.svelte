@@ -2,9 +2,10 @@
   The Discover tab: the field that searches Hugging Face as the user
   types, the format the repositories must offer, and the repositories
   found (the most downloaded ones while the field is empty), each with its
-  formats, its author, its downloads, its licence and its architecture,
-  marked when LibrIA cannot run it; or the repository opened, to choose
-  one of its models.
+  formats, its author, its downloads, its licence and its architecture. One
+  LibrIA cannot use is greyed, with the reason, and still opens; one nothing
+  is known of is marked. Or the repository opened, to choose one of its
+  models.
 -->
 <script lang="ts">
   import { onMount } from 'svelte'
@@ -14,7 +15,7 @@
   import type { CatalogueSearch } from '../models/catalogue.svelte'
   import { formatCount } from '../models/format'
   import type { ModelsSession } from '../models/models.svelte'
-  import { architectureNames, unusableArchitectures } from '../models/warnings'
+  import { architectureNames, offerProblems, repositoryStanding } from '../models/verdict'
   import RepositoryView from './RepositoryView.svelte'
 
   interface Props {
@@ -92,30 +93,22 @@
     {#if catalogue.results.length > 0}
       <ul class="results">
         {#each catalogue.results as model (model.repository)}
+          {@const standing = repositoryStanding(model)}
           <li>
-            <button type="button" class="result" onclick={() => catalogue.open(model)}>
+            <button
+              type="button"
+              class="result"
+              class:unusable={standing === 'unusable'}
+              onclick={() => catalogue.open(model)}
+            >
               <span class="title">
                 <span class="name">{model.repository}</span>
-                {#each model.formats as format (format)}
+                {#each model.offers as { format } (format)}
                   <span class="badge">{m.formats[format]}</span>
                 {/each}
-                {#if model.gated}
-                  <span class="badge warning" title={m.gatedHint}>{m.gated}</span>
+                {#if standing === 'not_judged'}
+                  <span class="badge" title={m.notJudgedHint}>{m.notJudged}</span>
                 {/if}
-                {#each unusableArchitectures(model) as architecture (architecture.format)}
-                  {#if architecture.support === 'not_chat'}
-                    <span class="badge danger" title={m.notChatHint}>
-                      {m.notChat(architecture.name)}
-                    </span>
-                  {:else}
-                    <span
-                      class="badge danger"
-                      title={m.architectureUnsupportedHint[architecture.format]}
-                    >
-                      {m.architectureUnsupported(architecture.name)}
-                    </span>
-                  {/if}
-                {/each}
               </span>
               <span class="meta">
                 <span>{m.by(model.author)}</span>
@@ -125,6 +118,9 @@
                   <span>· {name}</span>
                 {/each}
               </span>
+              {#each offerProblems(model) as problem (problem)}
+                <span class="reason">{problem}</span>
+              {/each}
             </button>
           </li>
         {/each}
@@ -265,6 +261,17 @@
     gap: 0 0.35rem;
     color: var(--text-muted);
     font-size: 0.8rem;
+  }
+
+  /* Greyed, and still legible: the reason is there to be read. */
+  .unusable .title {
+    opacity: 0.55;
+  }
+
+  .reason {
+    color: var(--text-muted);
+    font-size: 0.8rem;
+    font-style: italic;
   }
 
   .problem {

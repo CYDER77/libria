@@ -36,21 +36,28 @@ impl IdGenerator for RandomIds {
     }
 }
 
-/// Reads how much memory the computer has to spare, through the `sysinfo`
-/// crate, which knows how to ask Linux, macOS and Windows.
+/// Reads how much memory the computer has, through the `sysinfo` crate, which knows how to ask Linux, macOS and Windows.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MachineMemory;
 
 impl SystemMemory for MachineMemory {
-    fn available_bytes(&self) -> Option<u64> {
-        // A fresh reading each time: the port is asked rarely (when a
-        // repository's files are listed, and before a model loads), and
-        // reading only the RAM is quick.
-        let mut system = System::new();
-        system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
-        // 0 is what sysinfo gives when the system did not tell.
-        Some(system.available_memory()).filter(|&bytes| bytes > 0)
+    fn total_bytes(&self) -> Option<u64> {
+        read_memory(System::total_memory)
     }
+
+    fn available_bytes(&self) -> Option<u64> {
+        read_memory(System::available_memory)
+    }
+}
+
+/// What `read` finds in a fresh reading of the memory: the port is asked
+/// rarely (when a repository's files are listed, when a header is judged,
+/// before a model loads), and reading only the RAM is quick.
+fn read_memory(read: impl Fn(&System) -> u64) -> Option<u64> {
+    let mut system = System::new();
+    system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+    // 0 is what sysinfo gives when the system did not tell.
+    Some(read(&system)).filter(|&bytes| bytes > 0)
 }
 
 /// The engines that run the models on this computer, one per format:
@@ -202,6 +209,13 @@ mod tests {
         let available = MachineMemory.available_bytes();
 
         assert!(available.is_some_and(|bytes| bytes > 0), "{available:?}");
+    }
+
+    #[test]
+    fn the_machine_has_more_memory_in_all_than_to_spare() {
+        let total = MachineMemory.total_bytes();
+
+        assert!(total > MachineMemory.available_bytes(), "{total:?}");
     }
 
     #[test]

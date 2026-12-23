@@ -82,6 +82,10 @@ pub(crate) fn machine_memory() -> u64 {
 pub(crate) struct FixedMemory(pub u64);
 
 impl SystemMemory for FixedMemory {
+    fn total_bytes(&self) -> Option<u64> {
+        Some(self.0)
+    }
+
     fn available_bytes(&self) -> Option<u64> {
         Some(self.0)
     }
@@ -103,6 +107,7 @@ mod tests {
 
     #[test]
     fn a_fixed_memory_is_always_the_same() {
+        assert_eq!(FixedMemory(42).total_bytes(), Some(42));
         assert_eq!(FixedMemory(42).available_bytes(), Some(42));
     }
 }

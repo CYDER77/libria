@@ -3233,6 +3233,7 @@ dependencies = [
  "hf-hub",
  "libria-application",
  "libria-domain",
+ "libria-gguf",
  "reqwest",
  "serde",
  "serde_json",

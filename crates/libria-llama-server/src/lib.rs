@@ -22,6 +22,7 @@
 //! };
 //! # struct MachineMemory;
 //! # impl libria_application::ports::SystemMemory for MachineMemory {
+//! #     fn total_bytes(&self) -> Option<u64> { None }
 //! #     fn available_bytes(&self) -> Option<u64> { None }
 //! # }
 //! let settings = LlamaServerSettings::default();

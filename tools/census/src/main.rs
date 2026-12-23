@@ -7,8 +7,8 @@ mod cache;
 mod census;
 mod context;
 mod error;
-mod facts;
 mod hub;
+mod kept_header;
 mod options;
 mod report;
 mod survey;
@@ -29,7 +29,7 @@ use crate::context::{FixedMemory, commit, machine_memory, today};
 use crate::error::CensusError;
 use crate::hub::Hub;
 use crate::options::Options;
-use crate::survey::{Judges, survey};
+use crate::survey::{Extent, Judges, survey};
 
 /// What the log shows when RUST_LOG does not say: the census's progress.
 const DEFAULT_LOG: &str = "libria_census=info";
@@ -67,7 +67,11 @@ fn run() -> Result<(), CensusError> {
         safetensors: &candle,
         memory: &memory,
     };
-    let (rows, unread) = survey(&hub, &judges, options.top, &watchlist)?;
+    let extent = Extent {
+        top: options.top,
+        deep: options.deep,
+    };
+    let (rows, unread) = survey(&hub, &judges, extent, &watchlist)?;
     let census = Census {
         date: today(),
         commit: commit(),
@@ -75,6 +79,7 @@ fn run() -> Result<(), CensusError> {
         memory_bytes,
         memory_is_the_machine_s: options.memory_bytes.is_none(),
         top: options.top,
+        deep: options.deep,
         rows,
         unread,
     };
@@ -98,7 +103,7 @@ fn read(path: &Path) -> Result<String, CensusError> {
 /// Writes `census`'s report and table into `folder`, named after its day.
 fn write_out(census: &Census, folder: &Path) -> Result<(), CensusError> {
     fs::create_dir_all(folder).map_err(|error| CensusError::file(folder, &error))?;
-    let name = format!("census-{}", census.date);
+    let name = census.file_name();
     for (extension, text) in [
         ("md", report::markdown(census)),
         ("csv", report::csv(census)),

@@ -14,6 +14,7 @@
 //! off the queue; [`write_reply`], the only step that needs the engine, has
 //! it written; [`finish_reply`] saves it.
 
+mod check_remote_file;
 mod create_conversation;
 mod delete_conversation;
 mod discard_abandoned_downloads;
@@ -36,13 +37,16 @@ mod reply;
 mod search_models;
 mod submit_message;
 
+pub use check_remote_file::check_remote_file;
 pub use create_conversation::create_conversation;
 pub use delete_conversation::delete_conversation;
 pub use discard_abandoned_downloads::{ABANDONED_AFTER, discard_abandoned_downloads};
 pub use download::{cancel_download, finish_download, request_download, run_download};
 pub use find_local_model::find_local_model;
 pub use import_local_file::import_local_file;
-pub use judge_repository::{CatalogTemplate, RepositoryFacts, judge_repository};
+pub use judge_repository::{
+    EngineDescriptions, FileJudge, FoundModels, judge_found, judge_repository,
+};
 pub use keep_downloads::{keep_downloads, restore_downloads};
 pub use list_conversations::list_conversations;
 pub use list_local_models::list_local_models;

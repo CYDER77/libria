@@ -12,7 +12,7 @@ use crate::ports::{DownloadList, ModelDownloader, ModelLibrary, SavedDownload};
 /// Use case: keeps the downloads of `queue` in `list` when one was asked
 /// for or left the queue since the last call, so that closing the app
 /// does not lose them. Their progress needs no writing: the files on disk
-/// hold it.
+/// hold it. One stopped because its model cannot be run is not kept.
 pub fn keep_downloads(
     queue: &mut DownloadQueue,
     list: &mut dyn DownloadList,
@@ -22,6 +22,7 @@ pub fn keep_downloads(
     }
     let downloads: Vec<SavedDownload> = queue
         .downloads()
+        .filter(|download| !download.state().is_refused())
         .map(|download| SavedDownload {
             package: download.package().clone(),
             licence: download.licence().map(str::to_owned),

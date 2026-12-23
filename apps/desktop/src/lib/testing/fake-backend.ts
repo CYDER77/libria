@@ -21,11 +21,16 @@ import type {
   LocalModelView,
   MessageView,
   ModelFormat,
+  Offer,
   PackageFile,
+  Reason,
+  ReasonCode,
   RemoteModelView,
   RepositoryFiles,
   SearchPage,
+  SetAsideFile,
   StartupProblem,
+  Verdict,
 } from '../api'
 import type { Backend } from '../backend'
 
@@ -73,7 +78,33 @@ export function downloadedModel(
   }
 }
 
-/** A repository of the catalogue, published by its owner under Apache 2.0. */
+/** The verdict on a model LibrIA runs, with nothing to know first. */
+export const USABLE: Verdict = { kind: 'usable', warnings: [] }
+
+/** The verdict on a model of which nothing tells whether LibrIA runs it. */
+export const NOT_JUDGED: Verdict = { kind: 'not_judged' }
+
+/** Why a model cannot be run: `code`, and what goes with it. */
+export function reason(code: ReasonCode, more: Partial<Reason> = {}): Reason {
+  return { name: null, neededBytes: null, availableBytes: null, ...more, code }
+}
+
+/** The verdict on a model LibrIA cannot run, for the reason `code`. */
+export function unusable(code: ReasonCode, more: Partial<Reason> = {}): Verdict {
+  return { kind: 'unusable', reason: reason(code, more) }
+}
+
+/** What a repository offers in GGUF files of `architecture`, which LibrIA runs. */
+export function ggufOffer(architecture: string | null, verdict: Verdict = USABLE): Offer {
+  return { format: 'gguf', architecture, verdict }
+}
+
+/** What a repository offers as a safetensors model of `architecture`, which LibrIA runs. */
+export function safetensorsOffer(architecture: string | null, verdict: Verdict = USABLE): Offer {
+  return { format: 'safetensors', architecture, verdict }
+}
+
+/** A repository of the catalogue, published by its owner under Apache 2.0, that LibrIA runs. */
 export function remoteModel(
   repository: string,
   overrides: Partial<RemoteModelView> = {},
@@ -86,8 +117,7 @@ export function remoteModel(
     licence: 'apache-2.0',
     downloads: 1_000,
     gated: false,
-    formats: ['gguf'],
-    architectures: [],
+    offers: [ggufOffer(null)],
     pageUrl: `https://huggingface.co/${repository}`,
     ...overrides,
   }
@@ -99,8 +129,7 @@ export function safetensorsRepository(
   overrides: Partial<RemoteModelView> = {},
 ): RemoteModelView {
   return remoteModel(repository, {
-    formats: ['safetensors'],
-    architectures: [{ format: 'safetensors', name: 'qwen2', support: 'supported' }],
+    offers: [safetensorsOffer('qwen2')],
     ...overrides,
   })
 }
@@ -110,7 +139,7 @@ function lfsFile(name: string, sizeBytes: number): PackageFile {
   return { name, sizeBytes, checksum: { kind: 'sha256', hex: 'ab'.repeat(32) } }
 }
 
-/** A GGUF file of a repository, fitting in memory, never downloaded before. */
+/** A GGUF file LibrIA runs, fitting in memory, never downloaded before. */
 export function fileChoice(
   name: string,
   sizeBytes: number,
@@ -122,6 +151,7 @@ export function fileChoice(
     sizeBytes,
     quantization: null,
     unquantized: false,
+    verdict: USABLE,
     memoryFit: 'fits',
     memoryNeeded: Math.round(sizeBytes * 1.2),
     partialBytes: 0,
@@ -155,12 +185,18 @@ export function safetensorsChoice(
     sizeBytes: files.reduce((total, file) => total + file.sizeBytes, 0),
     quantization: null,
     unquantized: true,
+    verdict: USABLE,
     memoryFit: 'fits',
     memoryNeeded: Math.round(weightsBytes * 1.2),
     partialBytes: 0,
     files,
     ...overrides,
   }
+}
+
+/** A GGUF file that LibrIA cannot download as a model, for the reason `code`. */
+export function setAsideFile(name: string, sizeBytes: number, code: ReasonCode): SetAsideFile {
+  return { name, format: 'gguf', sizeBytes, reason: reason(code) }
 }
 
 /** Names a download in the records: "owner/name/file". */
@@ -171,14 +207,14 @@ function keyOf(repository: string, file: string): string {
 /** What a failure says when there is nothing more to say than its code. */
 const CODE_ONLY = { name: null, neededBytes: null, availableBytes: null, details: null }
 
-interface Pending {
-  resolve: () => void
+interface Pending<T = void> {
+  resolve: (answer: T) => void
   reject: (failure: ErrorCode | LoadFailure | Error) => void
 }
 
-function pending(): { promise: Promise<void>; control: Pending } {
-  let control: Pending = { resolve: () => {}, reject: () => {} }
-  const promise = new Promise<void>((resolve, reject) => {
+function pending<T = void>(): { promise: Promise<T>; control: Pending<T> } {
+  let control: Pending<T> = { resolve: () => {}, reject: () => {} }
+  const promise = new Promise<T>((resolve, reject) => {
     control = { resolve, reject }
   })
   return { promise, control }
@@ -269,7 +305,9 @@ export class FakeBackend implements Backend {
   filesFailure: ErrorCode | null = null
   /** The repository of each listing of files asked, oldest first. */
   readonly fileListings: string[] = []
-  /** The downloads not ended, in the order asked: the first one not paused or failed runs. */
+  /** Every file it was asked to check, oldest first. */
+  readonly checks: DownloadRequest[] = []
+  /** The downloads not ended, in the order asked: the first one waiting runs. */
   downloads: DownloadView[] = []
   /** Every download asked, oldest first. */
   readonly downloadRequests: DownloadRequest[] = []
@@ -281,6 +319,7 @@ export class FakeBackend implements Backend {
   readonly cancels: string[] = []
 
   #load: Pending | null = null
+  #check: Pending<Verdict> | null = null
   #replies: PendingReply[] = []
   #listeners = new Set<(change: GenerationStateChange) => void>()
   #downloadListeners = new Set<(downloads: DownloadView[]) => void>()
@@ -391,9 +430,9 @@ export class FakeBackend implements Backend {
       return Promise.reject(this.searchFailure)
     }
     const found = this.catalogue.filter(
-      ({ repository, formats }) =>
+      ({ repository, offers }) =>
         repository.toLowerCase().includes(text.toLowerCase()) &&
-        (format === null || formats.includes(format)),
+        (format === null || offers.some((offer) => offer.format === format)),
     )
     const start = after === null ? 0 : Number(after)
     const end = start + this.pageSize
@@ -413,6 +452,25 @@ export class FakeBackend implements Backend {
       return Promise.reject('repository_not_found')
     }
     return Promise.resolve(structuredClone(listed))
+  }
+
+  checkModelFile(file: DownloadRequest): Promise<Verdict> {
+    this.checks.push(file)
+    const { promise, control } = pending<Verdict>()
+    this.#check = control
+    return promise
+  }
+
+  /** Ends the pending check of a file with `verdict`. */
+  finishCheck(verdict: Verdict): void {
+    this.#check?.resolve(verdict)
+    this.#check = null
+  }
+
+  /** Ends the pending check of a file with `code`: nothing was learnt. */
+  failCheck(code: ErrorCode): void {
+    this.#check?.reject(code)
+    this.#check = null
   }
 
   listDownloads(): Promise<DownloadView[]> {
@@ -435,6 +493,7 @@ export class FakeBackend implements Backend {
         licence: file.licence,
         state: 'queued',
         failure: null,
+        refusal: null,
       })
     } else {
       known.state = 'queued'
@@ -517,6 +576,20 @@ export class FakeBackend implements Backend {
         retryAfterSeconds: null,
         ...failure,
       }
+      this.#moveOn()
+    }
+  }
+
+  /**
+   * Stops the download running for good: its first bytes showed a model
+   * LibrIA cannot run, for the reason `code`. The next one starts.
+   */
+  refuseDownload(code: ReasonCode, more: Partial<Reason> = {}): void {
+    const running = this.#running()
+    if (running !== undefined) {
+      running.state = 'refused'
+      running.downloadedBytes = 0
+      running.refusal = reason(code, more)
       this.#moveOn()
     }
   }

@@ -8,21 +8,24 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use futures::StreamExt;
 use hf_hub::repository::download::HFByteStream;
-use libria_application::ports::{DownloadError, DownloadOutcome, DownloadedFile, ModelDownloader};
+use libria_application::ports::{
+    DownloadError, DownloadListener, DownloadOutcome, DownloadedFile, ModelDownloader,
+};
 use libria_domain::{Checksum, DownloadProgress, RemoteFile, Timestamp};
 
 use crate::client::HubClient;
 use crate::failure::Failure;
 use crate::hasher::FileHasher;
+use crate::header::HeaderWatch;
 use crate::saved_hash;
 
 /// How often a download waiting for the hub (its answer, or the next piece
-/// of the file) asks `on_progress` again whether to go on: a pause or a
+/// of the file) asks `listener` again whether to go on: a pause or a
 /// cancel takes effect within this time, even when no byte comes.
 const ASK_EVERY: Duration = Duration::from_millis(250);
 
 /// How much of a file is read back at most between two questions to
-/// `on_progress`.
+/// `listener`.
 const READ_PIECE: usize = 1024 * 1024;
 
 /// How many bytes a download writes between two saves of their checksum:
@@ -65,14 +68,14 @@ impl HubDownloader {
     }
 
     /// Waits for `future` on the client's runtime and gives its output.
-    /// Meanwhile asks `on_progress` again, with `written` of `total`
+    /// Meanwhile asks `listener` again, with `written` of `total`
     /// bytes, every [`ASK_EVERY`]; gives `None`, dropping `future`, once it
     /// says to stop.
     fn wait_for<F: Future>(
         &self,
         future: F,
         (written, total): (u64, u64),
-        on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
+        listener: &mut dyn DownloadListener,
     ) -> Result<Option<F::Output>, DownloadError> {
         let mut future = pin!(future);
         loop {
@@ -82,19 +85,19 @@ impl HubDownloader {
                 .block_on(async { tokio::time::timeout(ASK_EVERY, future.as_mut()).await });
             match waited {
                 Ok(output) => return Ok(Some(output)),
-                Err(_) if report(on_progress, written, total)?.is_break() => return Ok(None),
+                Err(_) if report(listener, written, total)?.is_break() => return Ok(None),
                 Err(_) => {}
             }
         }
     }
 
     /// Asks the hub for the bytes of `file` from `start` to its end; gives
-    /// `None` when `on_progress` says to stop before the hub answers.
+    /// `None` when `listener` says to stop before the hub answers.
     fn request(
         &self,
         file: &RemoteFile,
         start: u64,
-        on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
+        listener: &mut dyn DownloadListener,
     ) -> Result<Option<(Option<u64>, HFByteStream)>, DownloadError> {
         let total = file.file.size_bytes();
         let repository = self
@@ -106,7 +109,7 @@ impl HubDownloader {
             .filename(file.file.name())
             .range(start..total)
             .send();
-        match self.wait_for(sending, (start, total), on_progress)? {
+        match self.wait_for(sending, (start, total), listener)? {
             Some(answer) => answer
                 .map(Some)
                 .map_err(|error| Failure::from_hf(&error).into()),
@@ -115,17 +118,19 @@ impl HubDownloader {
     }
 
     /// Downloads the bytes `partial` lacks, writing them as they come and
-    /// reporting the progress after each piece, and while none comes, until
-    /// the file is complete or `on_progress` says to stop.
+    /// reporting the progress after each piece, and while none comes, and
+    /// the file's header once it has arrived, until the file is complete or
+    /// `listener` says to stop.
     fn fetch(
         &self,
         file: &RemoteFile,
         partial: &mut PartialFile,
-        on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
+        header: &mut HeaderWatch,
+        listener: &mut dyn DownloadListener,
     ) -> Result<ControlFlow<()>, DownloadError> {
         let total = file.file.size_bytes();
         let start = partial.written;
-        let Some((length, mut stream)) = self.request(file, start, on_progress)? else {
+        let Some((length, mut stream)) = self.request(file, start, listener)? else {
             return Ok(ControlFlow::Break(()));
         };
         if start > 0 && length == Some(total) {
@@ -136,7 +141,7 @@ impl HubDownloader {
             partial.restart().map_err(storage)?;
         }
         loop {
-            let next = self.wait_for(stream.next(), (partial.written, total), on_progress)?;
+            let next = self.wait_for(stream.next(), (partial.written, total), listener)?;
             let Some(next) = next else {
                 return Ok(ControlFlow::Break(()));
             };
@@ -151,7 +156,9 @@ impl HubDownloader {
                 )));
             }
             partial.write(&bytes).map_err(storage)?;
-            if report(on_progress, partial.written, total)?.is_break() {
+            if tell_header(listener, header, &partial.path, partial.written).is_break()
+                || report(listener, partial.written, total)?.is_break()
+            {
                 return Ok(ControlFlow::Break(()));
             }
         }
@@ -192,21 +199,33 @@ impl ModelDownloader for HubDownloader {
     fn download(
         &mut self,
         file: &RemoteFile,
-        on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
+        listener: &mut dyn DownloadListener,
     ) -> Result<DownloadOutcome, DownloadError> {
         let final_path = self.final_path(file)?;
         let total = file.file.size_bytes();
         let expected = file.file.checksum();
+        let mut header = HeaderWatch::of(file.file.name(), total);
         if is_left_complete(&final_path, total).map_err(storage)? {
-            return check_left_complete(final_path, expected, total, on_progress);
+            if tell_header(listener, &mut header, &final_path, total).is_break() {
+                return Ok(DownloadOutcome::Cancelled);
+            }
+            return check_left_complete(final_path, expected, total, listener);
         }
-        let Some(mut partial) =
-            PartialFile::read_back(partial_path(&final_path), expected, total, on_progress)?
+        let partial_path = partial_path(&final_path);
+        // Before anything is asked of the hub, or gigabytes are read back.
+        // More bytes than the file has are not its start: they go below.
+        let kept = size_of(&partial_path)
+            .map(|kept| if kept > total { 0 } else { kept })
+            .map_err(storage)?;
+        if tell_header(listener, &mut header, &partial_path, kept).is_break() {
+            return Ok(DownloadOutcome::Cancelled);
+        }
+        let Some(mut partial) = PartialFile::read_back(partial_path, expected, total, listener)?
         else {
             return Ok(DownloadOutcome::Cancelled);
         };
         let flow = if partial.written < total {
-            let fetched = self.fetch(file, &mut partial, on_progress);
+            let fetched = self.fetch(file, &mut partial, &mut header, listener);
             if !matches!(fetched, Ok(ControlFlow::Continue(()))) {
                 // What arrived is kept for the next download, and so is
                 // its checksum.
@@ -216,7 +235,7 @@ impl ModelDownloader for HubDownloader {
         } else {
             // An earlier download got every byte but stopped before the
             // file was renamed.
-            report(on_progress, total, total)?
+            report(listener, total, total)?
         };
         if flow.is_break() {
             return Ok(DownloadOutcome::Cancelled);
@@ -231,7 +250,7 @@ impl ModelDownloader for HubDownloader {
                 file = file.file.name(),
                 "the checksum saved for the partial download did not match: reading the file back"
             );
-            return check_left_complete(final_path, expected, total, on_progress);
+            return check_left_complete(final_path, expected, total, listener);
         }
         Ok(DownloadOutcome::Complete(DownloadedFile {
             path: final_path,
@@ -329,14 +348,14 @@ struct PartialFile {
 impl PartialFile {
     /// The partial file at `path`, if an earlier download left one, read
     /// back for a checksum of the kind of `expected`; `None` when
-    /// `on_progress`, asked meanwhile with the bytes kept of the file's
+    /// `listener`, asked meanwhile with the bytes kept of the file's
     /// `total`, says to stop. More bytes than the file has cannot be its
     /// start: they are deleted.
     fn read_back(
         path: PathBuf,
         expected: &Checksum,
         total: u64,
-        on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
+        listener: &mut dyn DownloadListener,
     ) -> Result<Option<Self>, DownloadError> {
         let mut partial = Self {
             path,
@@ -363,7 +382,7 @@ impl PartialFile {
                     &mut partial.hasher,
                     partial.saved,
                     (kept, total),
-                    on_progress,
+                    listener,
                 )?;
                 let Some(read) = read else {
                     return Ok(None);
@@ -476,17 +495,17 @@ fn is_left_complete(final_path: &Path, total: u64) -> io::Result<bool> {
 
 /// Reads back the complete file at `final_path` for a checksum of the
 /// kind of `expected`, which costs no download; the caller compares the
-/// two. Reports all its `total` bytes once read, and asks `on_progress`
+/// two. Reports all its `total` bytes once read, and asks `listener`
 /// again meanwhile, stopping when it says so.
 fn check_left_complete(
     final_path: PathBuf,
     expected: &Checksum,
     total: u64,
-    on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
+    listener: &mut dyn DownloadListener,
 ) -> Result<DownloadOutcome, DownloadError> {
     let mut hasher = FileHasher::like(expected, total);
-    let read = hash_file(&final_path, &mut hasher, 0, (total, total), on_progress)?;
-    if read.is_none() || report(on_progress, total, total)?.is_break() {
+    let read = hash_file(&final_path, &mut hasher, 0, (total, total), listener)?;
+    if read.is_none() || report(listener, total, total)?.is_break() {
         return Ok(DownloadOutcome::Cancelled);
     }
     Ok(DownloadOutcome::Complete(DownloadedFile {
@@ -498,14 +517,14 @@ fn check_left_complete(
 /// Feeds `hasher` the bytes of the file at `path` from its byte `from` on,
 /// and gives how many bytes the file has. A file of gigabytes takes a
 /// while to read: after each piece read, while bytes remain, asks
-/// `on_progress` again, with `shown` (bytes written and total), and gives
+/// `listener` again, with `shown` (bytes written and total), and gives
 /// `None` once it says to stop.
 fn hash_file(
     path: &Path,
     hasher: &mut FileHasher,
     from: u64,
     shown: (u64, u64),
-    on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
+    listener: &mut dyn DownloadListener,
 ) -> Result<Option<u64>, DownloadError> {
     let mut file = File::open(path).map_err(storage)?;
     let size = file.metadata().map_err(storage)?.len();
@@ -519,7 +538,7 @@ fn hash_file(
         }
         hasher.update(buffer.get(..read).unwrap_or_default());
         position += read as u64;
-        if position < size && report(on_progress, shown.0, shown.1)?.is_break() {
+        if position < size && report(listener, shown.0, shown.1)?.is_break() {
             return Ok(None);
         }
     }
@@ -549,16 +568,30 @@ fn append_inside(base: &mut PathBuf, relative: &str) -> Result<(), DownloadError
     Ok(())
 }
 
-/// Hands `written` out of `total` bytes to `on_progress`, and gives its
+/// Tells `listener` the header of the file at `path`, the first time its
+/// `written` bytes hold it, and gives its answer.
+fn tell_header(
+    listener: &mut dyn DownloadListener,
+    header: &mut HeaderWatch,
+    path: &Path,
+    written: u64,
+) -> ControlFlow<()> {
+    match header.look(path, written) {
+        Some(header) => listener.on_header(&header),
+        None => ControlFlow::Continue(()),
+    }
+}
+
+/// Hands `written` out of `total` bytes to `listener`, and gives its
 /// answer.
 fn report(
-    on_progress: &mut dyn FnMut(DownloadProgress) -> ControlFlow<()>,
+    listener: &mut dyn DownloadListener,
     written: u64,
     total: u64,
 ) -> Result<ControlFlow<()>, DownloadError> {
     let progress = DownloadProgress::new(written, total)
         .map_err(|error| DownloadError::Storage(error.to_string()))?;
-    Ok(on_progress(progress))
+    Ok(listener.on_progress(progress))
 }
 
 /// The size of the file at `path`; 0 when there is none.

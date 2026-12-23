@@ -3,21 +3,28 @@
   page on Hugging Face, then its models, smallest first: each GGUF file,
   and the safetensors model as one choice named after the repository, made
   of all its files. Each with its format, its quantization, its size,
-  whether it fits in the free memory, a warning when it is unquantized and
-  too large, or of an architecture LibrIA cannot run, and what can be done
-  with it now: download it (after accepting the licence, which the App
-  asks), follow its download, resume what an earlier one left, or nothing,
-  being in My models already.
+  whether it fits in the free memory, what to know of it (that it reasons,
+  that nothing tells whether LibrIA can use it, that it is unquantized and
+  too large), and what can be done with it now: download it (after accepting
+  the licence, which the App asks), follow its download, resume what an
+  earlier one left, or nothing, being in My models already. Last, the files
+  LibrIA cannot use, greyed, each with its reason, folded when they are
+  many.
 -->
 <script lang="ts">
-  import type { FileChoice } from '../api'
+  import type { FileChoice, SetAsideFile } from '../api'
   import { i18n } from '../i18n'
   import type { OpenedRepository } from '../models/catalogue.svelte'
   import { failureMessage } from '../models/failure'
   import { formatBytes, formatPercent } from '../models/format'
   import type { ModelsSession } from '../models/models.svelte'
   import { choiceName } from '../models/names'
-  import { architectureNames, architectureWarning, tooLargeUnquantized } from '../models/warnings'
+  import {
+    architectureNames,
+    reasonText,
+    tooLargeUnquantized,
+    warningTexts,
+  } from '../models/verdict'
 
   interface Props {
     opened: OpenedRepository
@@ -36,9 +43,33 @@
   const m = $derived(i18n.m.models)
   const locale = $derived(i18n.locale)
   const model = $derived(opened.model)
-  const offersSafetensors = $derived(
-    opened.files?.some(({ format }) => format === 'safetensors') ?? false,
+
+  /** The most files LibrIA cannot use shown at once; more are folded. */
+  const MOST_UNFOLDED = 5
+
+  /** The models to choose among, usable as far as is known. */
+  const choices = $derived(
+    (opened.files ?? []).filter(
+      (file) => models.verdictOf(model.repository, file).kind !== 'unusable',
+    ),
   )
+  /** What LibrIA cannot use: what is no model to download, and the models judged so. */
+  const unusable = $derived(
+    [...opened.setAside, ...(opened.files ?? []).flatMap(refused)].sort(
+      (one, other) => one.sizeBytes - other.sizeBytes,
+    ),
+  )
+  const offersSafetensors = $derived(choices.some(({ format }) => format === 'safetensors'))
+
+  /** `file` with the reason why LibrIA cannot use it, if there is one. */
+  function refused(file: FileChoice): SetAsideFile[] {
+    const verdict = models.verdictOf(model.repository, file)
+    if (verdict.kind !== 'unusable') {
+      return []
+    }
+    const { format, sizeBytes } = file
+    return [{ name: choiceName(model.repository, file), format, sizeBytes, reason: verdict.reason }]
+  }
 </script>
 
 <div class="repository">
@@ -74,8 +105,8 @@
       <span class="spinner" aria-hidden="true"></span>
       {m.readingFiles}
     </p>
-  {:else if opened.files.length === 0}
-    <p class="muted">{m.noFiles}</p>
+  {:else if choices.length === 0}
+    <p class="muted">{unusable.length === 0 ? m.noFiles : m.noUsableFiles}</p>
   {:else}
     <p class="muted">
       {opened.availableMemory === null
@@ -86,10 +117,10 @@
       <p class="muted">{m.safetensorsSlower}</p>
     {/if}
     <ul class="files">
-      {#each opened.files as file (file.name)}
+      {#each choices as file (file.name)}
         {@const status = models.statusOf(model.repository, file)}
         {@const name = choiceName(model.repository, file)}
-        {@const cannotChat = architectureWarning(model, file, m)}
+        {@const verdict = models.verdictOf(model.repository, file)}
         <li class="file">
           <div class="about">
             <span class="name" class:folder={file.format === 'safetensors'}>{name}</span>
@@ -113,7 +144,13 @@
                   title={m.fitHint[file.memoryFit]}>{m.fit[file.memoryFit]}</span
                 >
               {/if}
+              {#if verdict.kind === 'not_judged'}
+                <span class="badge" title={m.notJudgedHint}>{m.notJudged}</span>
+              {/if}
             </p>
+            {#each warningTexts(verdict) as warning (warning)}
+              <p class="note">{warning}</p>
+            {/each}
           </div>
 
           <div class="action">
@@ -202,9 +239,6 @@
               )}
             </p>
           {/if}
-          {#if cannotChat !== null}
-            <p class="caution">{cannotChat}</p>
-          {/if}
 
           {#if status.kind === 'download' && status.download.failure !== null}
             <p class="failure">{failureMessage(status.download.failure)}</p>
@@ -212,6 +246,26 @@
         </li>
       {/each}
     </ul>
+  {/if}
+
+  {#if unusable.length > 0}
+    <details open={unusable.length <= MOST_UNFOLDED}>
+      <summary>{m.unusableFiles(unusable.length)}</summary>
+      <ul class="files">
+        {#each unusable as file (file.name)}
+          <li class="file">
+            <div class="about">
+              <span class="name" class:folder={file.format === 'safetensors'}>{file.name}</span>
+              <p class="facts">
+                <span class="badge">{m.formats[file.format]}</span>
+                <span>{formatBytes(file.sizeBytes, locale)}</span>
+              </p>
+            </div>
+            <p class="reason">{reasonText(file.reason)}</p>
+          </li>
+        {/each}
+      </ul>
+    </details>
   {/if}
 </div>
 
@@ -347,6 +401,35 @@
   .failed,
   .failure {
     color: var(--danger);
+    font-size: 0.85rem;
+  }
+
+  .note {
+    margin: 0.2rem 0 0;
+    color: var(--text-muted);
+    font-size: 0.8rem;
+  }
+
+  details {
+    margin-top: 0.75rem;
+  }
+
+  summary {
+    color: var(--text-muted);
+    font-size: 0.875rem;
+    cursor: pointer;
+  }
+
+  /* Greyed, and still legible: the reason is there to be read. */
+  details .about {
+    opacity: 0.55;
+  }
+
+  .reason {
+    flex: 1;
+    min-width: 12rem;
+    margin: 0;
+    color: var(--text-muted);
     font-size: 0.85rem;
   }
 

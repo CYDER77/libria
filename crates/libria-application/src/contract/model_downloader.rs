@@ -19,10 +19,13 @@ use std::ops::ControlFlow;
 use std::path::Path;
 
 use libria_domain::{
-    Checksum, DownloadProgress, GitBlobSha1, ModelFile, RemoteFile, RepositoryId, Sha256, Timestamp,
+    Checksum, DownloadProgress, FileHeader, GitBlobSha1, ModelFile, RemoteFile, RepositoryId,
+    Sha256, Timestamp,
 };
 
-use crate::ports::{DownloadError, DownloadOutcome, DownloadedFile, ModelDownloader};
+use crate::ports::{
+    DownloadError, DownloadListener, DownloadOutcome, DownloadedFile, ModelDownloader,
+};
 
 /// A file the catalogue serves to a downloader under contract, with its
 /// content.
@@ -77,6 +80,10 @@ macro_rules! model_downloader_contract {
             partial_files_written_after_the_cutoff_are_kept,
             complete_files_are_never_discarded_as_partial_ones,
             discarding_old_partial_files_when_there_are_none_is_not_an_error,
+            the_header_of_a_gguf_file_is_told_once_before_the_rest_arrives,
+            a_download_stopped_at_its_header_keeps_only_the_first_bytes,
+            the_header_is_told_again_from_the_bytes_on_disk,
+            only_a_gguf_file_has_a_header_told,
         );
     };
     (@rules $new_downloader:expr; $($rule:ident),+ $(,)?) => {
@@ -180,7 +187,7 @@ fn download_all(
     Vec<DownloadProgress>,
 ) {
     let mut reported = Vec::new();
-    let result = downloader.download(file, &mut |progress| {
+    let result = downloader.download(file, &mut |progress: DownloadProgress| {
         reported.push(progress);
         ControlFlow::Continue(())
     });
@@ -192,7 +199,7 @@ fn download_all(
 /// while waiting for the first bytes are let through.
 fn download_and_cancel(downloader: &mut impl ModelDownloader, file: &RemoteFile) -> u64 {
     let mut reported = None;
-    let result = downloader.download(file, &mut |progress| {
+    let result = downloader.download(file, &mut |progress: DownloadProgress| {
         if progress.downloaded_bytes() == 0 {
             return ControlFlow::Continue(());
         }
@@ -504,4 +511,97 @@ pub fn discarding_old_partial_files_when_there_are_none_is_not_an_error<D: Model
         downloader.discard_partials_written_before(far_future()),
         Ok(vec![])
     );
+}
+
+/// Notes what it hears of a file, in order, and stops it at its header when
+/// told to.
+#[derive(Default)]
+struct Heard {
+    /// The header, and the bytes last reported before it.
+    headers: Vec<(FileHeader, Option<u64>)>,
+    last_progress: Option<u64>,
+    stops_at_header: bool,
+}
+
+impl DownloadListener for Heard {
+    fn on_progress(&mut self, progress: DownloadProgress) -> ControlFlow<()> {
+        self.last_progress = Some(progress.downloaded_bytes());
+        ControlFlow::Continue(())
+    }
+
+    fn on_header(&mut self, header: &FileHeader) -> ControlFlow<()> {
+        self.headers.push((header.clone(), self.last_progress));
+        if self.stops_at_header {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+}
+
+/// The header of a GGUF file is told once, before the whole file has
+/// arrived. That of the contract's files is damaged: despite their name,
+/// their first bytes are not those of a GGUF file.
+pub fn the_header_of_a_gguf_file_is_told_once_before_the_rest_arrives<D: ModelDownloader>(
+    new_downloader: &impl Fn(Vec<ServedFile>) -> D,
+) {
+    let served = first_file();
+    let mut downloader = new_downloader(vec![served.clone()]);
+    let mut heard = Heard::default();
+
+    complete(downloader.download(&served.file, &mut heard));
+
+    assert_eq!(heard.headers.len(), 1, "{:?}", heard.headers);
+    let (header, reported_before) = &heard.headers[0];
+    assert_eq!(header, &FileHeader::Damaged);
+    assert!(reported_before.unwrap_or(0) < first_size());
+    assert_eq!(heard.last_progress, Some(first_size()));
+}
+
+/// A listener that stops the download at its header ends it as cancelled,
+/// long before the whole file has arrived.
+pub fn a_download_stopped_at_its_header_keeps_only_the_first_bytes<D: ModelDownloader>(
+    new_downloader: &impl Fn(Vec<ServedFile>) -> D,
+) {
+    let served = first_file();
+    let mut downloader = new_downloader(vec![served.clone()]);
+    let mut heard = Heard {
+        stops_at_header: true,
+        ..Heard::default()
+    };
+
+    let outcome = downloader.download(&served.file, &mut heard);
+
+    assert_eq!(outcome, Ok(DownloadOutcome::Cancelled));
+    assert!(downloader.bytes_on_disk(&served.file).unwrap() < first_size());
+}
+
+/// A download that continues tells the header again, from the bytes on
+/// disk: they may come from a version of the app that did not look at it.
+/// So does one whose file is complete already.
+pub fn the_header_is_told_again_from_the_bytes_on_disk<D: ModelDownloader>(
+    new_downloader: &impl Fn(Vec<ServedFile>) -> D,
+) {
+    let served = first_file();
+    let mut downloader = new_downloader(vec![served.clone()]);
+    download_and_cancel(&mut downloader, &served.file);
+
+    for _ in 0..2 {
+        let mut heard = Heard::default();
+        complete(downloader.download(&served.file, &mut heard));
+        assert_eq!(heard.headers.len(), 1, "{:?}", heard.headers);
+    }
+}
+
+/// A file in another format has no header to tell.
+pub fn only_a_gguf_file_has_a_header_told<D: ModelDownloader>(
+    new_downloader: &impl Fn(Vec<ServedFile>) -> D,
+) {
+    let served = config_file();
+    let mut downloader = new_downloader(vec![served.clone()]);
+    let mut heard = Heard::default();
+
+    complete(downloader.download(&served.file, &mut heard));
+
+    assert_eq!(heard.headers, []);
 }

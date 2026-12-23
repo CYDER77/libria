@@ -129,7 +129,8 @@ fn the_engine_is_installed_and_describes_itself_as_the_contract_says() {
 #[ignore = "needs the engine: run `just fetch-engine`, then `just test-model`"]
 fn templates_are_judged_by_what_they_do_not_by_the_formats_they_look_like() {
     let description = LlamaServerDescription::new(program());
-    let accepts = |source: &str| description.accepts_chat_template(&ChatTemplate::new(source));
+    let accepts =
+        |source: &str| description.accepts_chat_template(&ChatTemplate::new(source)) == Some(true);
 
     // The marks of Gemma 4, which llama.cpp's fixed list of layouts lacks.
     assert!(accepts(

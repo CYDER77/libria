@@ -1,4 +1,11 @@
-import type { ErrorCode, MemoryFit, ModelFormat, StartupProblemKind } from '../api'
+import type {
+  ErrorCode,
+  MemoryFit,
+  ModelFormat,
+  ModelWarning,
+  ReasonCode,
+  StartupProblemKind,
+} from '../api'
 
 /**
  * Every user-visible text of the UI, in English. This object is the
@@ -63,6 +70,7 @@ export const en = {
     queued: 'Waiting',
     paused: 'Paused',
     failed: 'Failed',
+    stopped: 'Stopped:',
     pause: 'Pause',
     pauseNamed: (file: string) => `Pause ${file}`,
     resume: 'Resume',
@@ -101,14 +109,36 @@ export const en = {
     gated: 'Restricted access',
     gatedHint: 'Its publisher asks users to accept terms on Hugging Face first.',
     architecture: (architecture: string) => `Architecture: ${architecture}`,
-    architectureUnsupported: (architecture: string) => `${architecture}: not supported yet`,
-    architectureUnsupportedHint: {
-      gguf: 'The llama.cpp built into this version of LibrIA does not know this architecture: a later version may.',
-      safetensors: 'This version of LibrIA cannot run this architecture in the safetensors format.',
-    } satisfies Record<ModelFormat, string>,
-    notChat: (architecture: string) => `${architecture}: not a chat model`,
-    notChatHint:
-      'LibrIA knows this kind of model but cannot chat with it: it is made for something else, such as search, speech, images or helping another model.',
+    notJudged: 'Not checked',
+    notJudgedHint:
+      'Hugging Face does not say enough to tell whether LibrIA can use it: LibrIA will check before or during the download.',
+    reasonIn: (format: string, reason: string) => `${format}: ${reason}`,
+    reasons: {
+      companion_file: 'A file that goes with a model, not a model',
+      split_model: 'Model split into several files',
+      incomplete_model: 'A file LibrIA must read is missing, or has an unusual name',
+      missing_model_file: 'A file LibrIA must read is missing, or has an unusual name',
+      damaged_file: 'Damaged file',
+      not_chat_model: 'Not a chat model',
+      unsupported_architecture: 'Architecture not supported',
+      unsupported_quantization: 'Weights in a form LibrIA cannot read',
+      missing_chat_template: 'No chat template: probably a base model',
+      unsupported_chat_template: 'Chat template not supported',
+      access_denied: 'Restricted access',
+      not_enough_memory: 'Too large for this computer',
+    } satisfies Record<ReasonCode, string>,
+    missingFileShort: (name: string) => `Incomplete model: ${name} is missing`,
+    unsupportedArchitectureShort: (name: string) => `Architecture ${name} not supported`,
+    unsupportedQuantizationShort: (name: string) =>
+      `Weights in a form LibrIA cannot read (type ${name})`,
+    tooLargeForComputer: (needed: string, total: string) =>
+      `Too large for this computer: it needs at least ${needed} of memory, and there is ${total} in all`,
+    // The memory to spare has its own badge (`fit`).
+    warnings: {
+      coarse_quantization:
+        'Heavily compressed (2 bits or less per weight): it may answer poorly.',
+      reasoning_model: 'Reasoning model: it thinks before it answers.',
+    } satisfies Record<Exclude<ModelWarning, 'tight_memory'>, string>,
     tryAgain: 'Try again',
     // A repository
     backToResults: 'Results',
@@ -123,14 +153,9 @@ export const en = {
       'A safetensors model runs about four times slower than the same model as a quantized GGUF file, and takes more memory.',
     tooLargeUnquantized: (needed: string, available: string) =>
       `Unquantized, this model needs about ${needed} of memory, and ${available} are free: it will most likely not load. Look for a quantized GGUF version of it, which is much smaller.`,
-    architectureWarning: {
-      gguf: (architecture: string) =>
-        `This version of LibrIA does not know the ${architecture} architecture: the GGUF file would download but not load.`,
-      safetensors: (architecture: string) =>
-        `This version of LibrIA cannot run the ${architecture} architecture in the safetensors format: the model would download but not load.`,
-    } satisfies Record<ModelFormat, (architecture: string) => string>,
-    notChatWarning: (architecture: string) =>
-      `A model of the ${architecture} architecture is not a chat model: LibrIA could not chat with it.`,
+    noUsableFiles: 'LibrIA can use no model of this repository.',
+    unusableFiles: (count: number) =>
+      count === 1 ? 'LibrIA cannot use this file (1)' : `LibrIA cannot use these files (${count})`,
     fit: {
       fits: 'Fits in memory',
       tight: 'Tight',
@@ -153,8 +178,13 @@ export const en = {
     readPage: 'Read the model page',
     notCovered:
       'LibrIA’s licence does not cover models: each has its own, set by its publisher, and it is up to you to respect it.',
-    gatedWarning:
-      'Restricted access: its publisher asks users to accept terms on Hugging Face, and LibrIA cannot use a Hugging Face account yet. The download will probably be refused.',
+    checkingFile: 'Checking the file…',
+    cannotUse: (file: string) => `LibrIA cannot use ${file}`,
+    notJudgedExplanation: {
+      gguf: 'Nothing tells yet whether LibrIA can use this file. It will check the first megabytes, and stop the download if the file cannot be used.',
+      safetensors:
+        'Hugging Face does not say enough to tell whether LibrIA can use this model: you will know when you load it.',
+    } satisfies Record<ModelFormat, string>,
     accept: (licence: string) => `I have read the licence ${licence} and agree to respect it.`,
     acceptNoLicence: 'I have read the model page and agree to respect its terms.',
   },
@@ -227,6 +257,8 @@ export const en = {
     unsupported_format: 'This is neither a GGUF file nor the folder of a safetensors model.',
     incomplete_model:
       'This file holds only part of a model and cannot chat on its own. Choose the model’s main file.',
+    split_model:
+      'This file is one part of a model split into several files, which LibrIA cannot put together yet. Choose a version of the model in a single file.',
     companion_file:
       'This file goes with a model (a vision projector, for example) and cannot chat on its own. Choose the model’s main file.',
     damaged_file: 'The model’s file is damaged or incomplete. Download it again.',

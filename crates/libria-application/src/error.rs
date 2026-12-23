@@ -1,4 +1,4 @@
-use libria_domain::DomainError;
+use libria_domain::{DomainError, Reason};
 
 use crate::ports::{
     CatalogError, DownloadError, DownloadListError, InferenceError, LibraryError, RepositoryError,
@@ -68,6 +68,11 @@ pub enum ApplicationError {
     /// file was damaged or changed on the way, so it was deleted.
     #[error("the downloaded file's checksum does not match the catalogue's")]
     ChecksumMismatch,
+    /// The first bytes of a model being downloaded show that LibrIA cannot
+    /// run it, for this reason: the download was stopped and what arrived
+    /// deleted. Asking again would end the same way.
+    #[error("the model being downloaded cannot be run: {0:?}")]
+    Unusable(Reason),
     /// The transfer of a download stopped without saying how it ended: a
     /// bug in the downloader. What arrived is kept, and the download can
     /// be tried again.

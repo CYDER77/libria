@@ -7,32 +7,42 @@ import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it } from 'vitest'
 
 import App from './App.svelte'
+import type { RepositoryFiles } from './lib/api'
 import { i18n } from './lib/i18n'
 import { en } from './lib/i18n/en'
+import { reasonText } from './lib/models/verdict'
 import {
   downloadedModel,
   FakeBackend,
   fileChoice,
+  ggufOffer,
   importedModel,
+  NOT_JUDGED,
+  reason,
   remoteModel,
   safetensorsChoice,
+  safetensorsOffer,
   safetensorsRepository,
+  setAsideFile,
+  unusable,
 } from './lib/testing/fake-backend'
 
 const QWEN = remoteModel('Qwen/Qwen2.5-0.5B-Instruct-GGUF', {
   downloads: 1_234_567,
-  architectures: [{ format: 'gguf', name: 'qwen2', support: 'supported' }],
+  offers: [ggufOffer('qwen2')],
 })
-/** GGUF models LibrIA cannot chat with: an architecture it does not know, an embedding model. */
+/** A GGUF model of an architecture LibrIA does not know. */
 const INKLING = remoteModel('unsloth/Inkling-2-Mini-GGUF', {
-  architectures: [{ format: 'gguf', name: 'inkling2_loop', support: 'unsupported' }],
+  offers: [
+    ggufOffer('inkling2_loop', unusable('unsupported_architecture', { name: 'inkling2_loop' })),
+  ],
 })
-const EMBEDDING = remoteModel('nomic-ai/nomic-embed-text-v1.5-GGUF', {
-  architectures: [{ format: 'gguf', name: 'nomic-bert', support: 'not_chat' }],
-})
+/** A GGUF model Hugging Face says too little of. */
+const UNREAD = remoteModel('someone/Unread-GGUF', { offers: [ggufOffer(null, NOT_JUDGED)] })
 const GATED = remoteModel('meta-llama/Llama-3.2-1B-Instruct-GGUF', {
   gated: true,
   licence: 'llama3.2',
+  offers: [ggufOffer('llama', unusable('access_denied'))],
 })
 const UNLICENSED = remoteModel('someone/Unlicensed-GGUF', { licence: null })
 const SMALL = fileChoice('qwen2.5-0.5b-instruct-q4_k_m.gguf', 400_000_000, {
@@ -49,10 +59,23 @@ const LARGE = fileChoice('qwen2.5-0.5b-instruct-f16.gguf', 1_300_000_000, {
   memoryFit: 'too_large',
   memoryNeeded: 1_600_000_000,
 })
+/** A file Hugging Face says too little of to tell whether LibrIA runs it. */
+const UNREAD_FILE = fileChoice('model-pq2_0.gguf', 500_000_000, {
+  quantization: 'PQ2_0',
+  verdict: NOT_JUDGED,
+})
+/** A file larger than all the memory of the computer. */
+const HUGE = fileChoice('qwen2.5-0.5b-instruct-bf16.gguf', 40_000_000_000, {
+  memoryFit: 'too_large',
+  verdict: unusable('not_enough_memory', {
+    neededBytes: 40_000_000_000,
+    availableBytes: 16_000_000_000,
+  }),
+})
 /** A safetensors model LibrIA runs, and one whose architecture it cannot run. */
 const QWEN_SAFETENSORS = safetensorsRepository('Qwen/Qwen2.5-1.5B-Instruct')
 const MAMBA = safetensorsRepository('state-spaces/mamba-130m-hf', {
-  architectures: [{ format: 'safetensors', name: 'mamba', support: 'unsupported' }],
+  offers: [safetensorsOffer('mamba', unusable('unsupported_architecture', { name: 'mamba' }))],
 })
 /** The name a safetensors model is shown by: its repository's. */
 const QWEN_SAFETENSORS_NAME = 'Qwen2.5-1.5B-Instruct'
@@ -73,6 +96,7 @@ beforeEach(() => {
     backend.repositoryFiles.set(model.repository, {
       availableMemory: 1_000_000_000,
       files: [SMALL, MEDIUM, LARGE],
+      setAside: [],
     })
   }
 })
@@ -120,6 +144,27 @@ function fileRow(file: string): HTMLElement {
     throw new Error(`no row for ${file}`)
   }
   return row
+}
+
+/** Makes `files` and `setAside` what QWEN's repository holds, with 1 GB of free memory. */
+function listing({
+  files,
+  setAside = [],
+}: Pick<RepositoryFiles, 'files'> & Partial<RepositoryFiles>): void {
+  backend.repositoryFiles.set(QWEN.repository, {
+    availableMemory: 1_000_000_000,
+    files,
+    setAside,
+  })
+}
+
+/** The group of the files LibrIA cannot use, in the repository opened. */
+function unusableGroup(): HTMLElement {
+  const group = document.querySelector('details')
+  if (group === null) {
+    throw new Error('no group of unusable files')
+  }
+  return group
 }
 
 /** Asks to download `file`, accepts the licence and confirms. */
@@ -198,14 +243,12 @@ describe('Discover', () => {
     expect(plain(qwen.textContent)).toContain('apache-2.0')
   })
 
-  it('marks restricted access, and a repository without licence', async () => {
+  it('says when a repository declares no licence', async () => {
     renderApp()
     await openModels()
 
-    const gated = await result(GATED.repository)
     const unlicensed = await result(UNLICENSED.repository)
 
-    expect(gated.textContent).toContain(en.models.gated)
     expect(unlicensed.textContent).toContain(en.models.noLicence)
   })
 
@@ -222,35 +265,75 @@ describe('Discover', () => {
     expect(screen.queryByRole('button', { name: containing(QWEN.repository) })).toBeNull()
   })
 
-  it('shows the formats each repository offers, and an architecture LibrIA cannot run', async () => {
-    backend.catalogue = [QWEN, QWEN_SAFETENSORS, MAMBA]
+  it('shows the formats each repository offers and their architecture', async () => {
+    backend.catalogue = [QWEN, QWEN_SAFETENSORS]
     renderApp()
     await openModels()
 
     const gguf = await result(QWEN.repository)
     const safetensors = await result(QWEN_SAFETENSORS.repository)
-    const mamba = await result(MAMBA.repository)
 
     expect(gguf.textContent).toContain(en.models.formats.gguf)
+    expect(gguf.textContent).toContain('qwen2')
     expect(safetensors.textContent).toContain(en.models.formats.safetensors)
-    expect(safetensors.textContent).not.toContain(en.models.architectureUnsupported('qwen2'))
-    expect(mamba.textContent).toContain(en.models.architectureUnsupported('mamba'))
   })
 
-  it('marks the GGUF models LibrIA cannot chat with, and names each architecture', async () => {
-    backend.catalogue = [QWEN, INKLING, EMBEDDING]
+  it('greys the repositories LibrIA cannot use, with the reason, and still opens them', async () => {
+    const split = remoteModel('Qwen/Qwen4-235B-GGUF', {
+      offers: [ggufOffer('qwen4', unusable('split_model'))],
+    })
+    backend.catalogue = [QWEN, INKLING, GATED, MAMBA, split]
     renderApp()
     await openModels()
 
-    const qwen = await result(QWEN.repository)
-    const inkling = await result(INKLING.repository)
-    const embedding = await result(EMBEDDING.repository)
+    const usable = await result(QWEN.repository)
+    expect(usable.classList.contains('unusable')).toBe(false)
+    const reasons = [
+      [INKLING, en.models.unsupportedArchitectureShort('inkling2_loop')],
+      [GATED, en.models.reasons.access_denied],
+      [MAMBA, en.models.unsupportedArchitectureShort('mamba')],
+      [split, en.models.reasons.split_model],
+    ] as const
+    for (const [model, text] of reasons) {
+      const row = await result(model.repository)
+      expect(row.classList.contains('unusable')).toBe(true)
+      expect(row.textContent).toContain(text)
+    }
 
-    expect(qwen.textContent).toContain('qwen2')
-    expect(qwen.textContent).not.toContain(en.models.architectureUnsupported('qwen2'))
-    expect(qwen.textContent).not.toContain(en.models.notChat('qwen2'))
-    expect(inkling.textContent).toContain(en.models.architectureUnsupported('inkling2_loop'))
-    expect(embedding.textContent).toContain(en.models.notChat('nomic-bert'))
+    await userEvent.click(await result(GATED.repository))
+
+    expect(await screen.findByRole('heading', { name: GATED.repository })).toBeDefined()
+  })
+
+  it('marks a repository not judged, not greyed, and says nothing of a usable one', async () => {
+    backend.catalogue = [QWEN, UNREAD]
+    renderApp()
+    await openModels()
+
+    const unread = await result(UNREAD.repository)
+    const usable = await result(QWEN.repository)
+
+    expect(unread.textContent).toContain(en.models.notJudged)
+    expect(unread.classList.contains('unusable')).toBe(false)
+    expect(usable.textContent).not.toContain(en.models.notJudged)
+  })
+
+  it('tells the unusable format of a repository whose other format is usable', async () => {
+    backend.catalogue = [
+      remoteModel('Qwen/Both', {
+        offers: [
+          ggufOffer('qwen2'),
+          safetensorsOffer('qwen3', unusable('unsupported_architecture', { name: 'qwen3' })),
+        ],
+      }),
+    ]
+    renderApp()
+    await openModels()
+
+    const both = await result('Qwen/Both')
+
+    expect(both.classList.contains('unusable')).toBe(false)
+    expect(both.textContent).toContain(en.models.unsupportedArchitectureShort('qwen3'))
   })
 
   it('searches the format chosen, then every format again', async () => {
@@ -327,6 +410,7 @@ describe('a repository', () => {
     backend.repositoryFiles.set(QWEN.repository, {
       availableMemory: null,
       files: [{ ...SMALL, memoryFit: null }],
+      setAside: [],
     })
     renderApp()
     await openRepository()
@@ -368,6 +452,7 @@ describe('a repository', () => {
     backend.repositoryFiles.set(QWEN_SAFETENSORS.repository, {
       availableMemory: 8_000_000_000,
       files: [WEIGHTS],
+      setAside: [],
     })
     renderApp()
     await openModels()
@@ -387,6 +472,7 @@ describe('a repository', () => {
     backend.repositoryFiles.set(QWEN_SAFETENSORS.repository, {
       availableMemory: 8_000_000_000,
       files: [HEAVY],
+      setAside: [],
     })
     renderApp()
     await openModels()
@@ -407,6 +493,7 @@ describe('a repository', () => {
     backend.repositoryFiles.set(QWEN.repository, {
       availableMemory: 1_000_000_000,
       files: [SMALL, quantized, LARGE],
+      setAside: [],
     })
     renderApp()
     await openRepository()
@@ -420,58 +507,85 @@ describe('a repository', () => {
     expect(fileRow(quantized.name).textContent).toContain(en.models.fit.too_large)
   })
 
-  it('warns that an architecture LibrIA cannot run would download but not load', async () => {
-    backend.catalogue = [MAMBA]
-    backend.repositoryFiles.set(MAMBA.repository, {
-      availableMemory: 8_000_000_000,
-      files: [WEIGHTS],
+  it('says in words what to know of a usable model, and marks one not judged', async () => {
+    const reasoning = fileChoice('thinker-q2_k.gguf', 300_000_000, {
+      verdict: { kind: 'usable', warnings: ['coarse_quantization', 'reasoning_model'] },
     })
-    renderApp()
-    await openModels()
-    await userEvent.click(await result(MAMBA.repository))
-
-    await screen.findByText('mamba-130m-hf')
-    expect(fileRow('mamba-130m-hf').textContent).toContain(
-      en.models.architectureWarning.safetensors('mamba'),
-    )
-    expect(button(en.models.downloadNamed('mamba-130m-hf'))).toBeDefined()
-  })
-
-  it('warns that a GGUF file LibrIA cannot chat with would download in vain', async () => {
-    backend.catalogue = [QWEN, INKLING, EMBEDDING]
-    for (const model of [INKLING, EMBEDDING]) {
-      backend.repositoryFiles.set(model.repository, {
-        availableMemory: 1_000_000_000,
-        files: [SMALL],
-      })
-    }
-    renderApp()
-
-    await openRepository(INKLING.repository)
-    expect(fileRow(SMALL.name).textContent).toContain(
-      en.models.architectureWarning.gguf('inkling2_loop'),
-    )
-    await userEvent.click(button(en.models.backToResults))
-    await userEvent.click(await result(EMBEDDING.repository))
-    await screen.findByText(SMALL.name)
-    expect(fileRow(SMALL.name).textContent).toContain(en.models.notChatWarning('nomic-bert'))
-    expect(button(en.models.downloadNamed(SMALL.name))).toBeDefined()
-  })
-
-  it('warns of nothing for a GGUF model LibrIA runs', async () => {
+    listing({ files: [reasoning, SMALL, UNREAD_FILE] })
     renderApp()
     await openRepository()
 
-    expect(fileRow(SMALL.name).textContent).not.toContain(
-      en.models.architectureWarning.gguf('qwen2'),
+    const row = fileRow(reasoning.name)
+    expect(row.textContent).toContain(en.models.warnings.coarse_quantization)
+    expect(row.textContent).toContain(en.models.warnings.reasoning_model)
+    expect(fileRow(SMALL.name).textContent).not.toContain(en.models.notJudged)
+    expect(fileRow(UNREAD_FILE.name).textContent).toContain(en.models.notJudged)
+    expect(button(en.models.downloadNamed(UNREAD_FILE.name))).toBeDefined()
+  })
+
+  it('groups the files LibrIA cannot use, each with its reason and no download', async () => {
+    const projector = setAsideFile('mmproj-f16.gguf', 900_000_000, 'companion_file')
+    const split = setAsideFile('qwen-bf16-00001-of-00002.gguf', 60_000_000_000, 'split_model')
+    listing({ files: [SMALL, HUGE], setAside: [projector, split] })
+    renderApp()
+    await openRepository()
+
+    const group = unusableGroup()
+    expect(group.textContent).toContain(en.models.unusableFiles(3))
+    // Smallest first, whether set aside or judged unusable.
+    const names = within(group)
+      .getAllByRole('listitem')
+      .map((row) => row.querySelector('.name')?.textContent)
+    expect(names).toEqual([projector.name, HUGE.name, split.name])
+    expect(fileRow(projector.name).textContent).toContain(en.models.reasons.companion_file)
+    expect(fileRow(split.name).textContent).toContain(en.models.reasons.split_model)
+    expect(plain(fileRow(HUGE.name).textContent)).toContain(
+      en.models.tooLargeForComputer('40 GB', '16 GB'),
     )
-    expect(fileRow(SMALL.name).textContent).not.toContain(en.models.notChatWarning('qwen2'))
+    expect(within(group).queryAllByRole('button')).toEqual([])
+    expect(group.contains(screen.getByText(SMALL.name))).toBe(false)
+  })
+
+  it('folds the files LibrIA cannot use beyond five', async () => {
+    const companions = (count: number) =>
+      Array.from({ length: count }, (_, index) =>
+        setAsideFile(`mmproj-${index}.gguf`, 1_000 + index, 'companion_file'),
+      )
+    listing({ files: [SMALL], setAside: companions(5) })
+    renderApp()
+    await openRepository()
+    expect(unusableGroup().hasAttribute('open')).toBe(true)
+
+    await userEvent.click(button(en.models.backToResults))
+    listing({ files: [SMALL], setAside: companions(6) })
+    await userEvent.click(await result(QWEN.repository))
+    await screen.findByText(SMALL.name)
+
+    expect(unusableGroup().hasAttribute('open')).toBe(false)
+  })
+
+  it('says when LibrIA can use none of its files', async () => {
+    listing({ files: [HUGE] })
+    renderApp()
+    await openModels()
+    await userEvent.click(await result(QWEN.repository))
+
+    expect(await screen.findByText(en.models.noUsableFiles)).toBeDefined()
+    expect(unusableGroup().textContent).toContain(en.models.unusableFiles(1))
+  })
+
+  it('shows no group when LibrIA can use every file', async () => {
+    renderApp()
+    await openRepository()
+
+    expect(document.querySelector('details')).toBeNull()
   })
 
   it('offers to resume what an earlier download left', async () => {
     backend.repositoryFiles.set(QWEN.repository, {
       availableMemory: 1_000_000_000,
       files: [{ ...SMALL, partialBytes: 140_000_000 }],
+      setAside: [],
     })
     renderApp()
     await openRepository()
@@ -504,38 +618,103 @@ describe('the licence', () => {
     expect(screen.queryByRole('alertdialog')).toBeNull()
   })
 
-  it('repeats the warnings of a model too large, of an architecture LibrIA cannot run', async () => {
-    backend.catalogue = [MAMBA]
-    backend.repositoryFiles.set(MAMBA.repository, {
+  it('repeats the warnings of the model', async () => {
+    const thinker = safetensorsChoice(10_000_000_000, {
+      memoryFit: 'too_large',
+      memoryNeeded: 12_000_000_000,
+      verdict: { kind: 'usable', warnings: ['reasoning_model', 'tight_memory'] },
+    })
+    backend.catalogue = [QWEN_SAFETENSORS]
+    backend.repositoryFiles.set(QWEN_SAFETENSORS.repository, {
       availableMemory: 8_000_000_000,
-      files: [HEAVY],
+      files: [thinker],
+      setAside: [],
     })
     renderApp()
     await openModels()
-    await userEvent.click(await result(MAMBA.repository))
+    await userEvent.click(await result(QWEN_SAFETENSORS.repository))
 
-    await userEvent.click(await screen.findByRole('button', { name: en.models.downloadNamed('mamba-130m-hf') }))
-
-    const dialog = screen.getByRole('alertdialog', {
-      name: en.models.licenceQuestion('mamba-130m-hf'),
-    })
-    expect(plain(dialog.textContent)).toContain(en.models.tooLargeUnquantized('12 GB', '8 GB'))
-    expect(dialog.textContent).toContain(en.models.architectureWarning.safetensors('mamba'))
-  })
-
-  it('repeats that LibrIA cannot chat with a GGUF model', async () => {
-    backend.catalogue = [EMBEDDING]
-    backend.repositoryFiles.set(EMBEDDING.repository, {
-      availableMemory: 1_000_000_000,
-      files: [SMALL],
-    })
-    renderApp()
-    await openRepository(EMBEDDING.repository)
-
-    await userEvent.click(button(en.models.downloadNamed(SMALL.name)))
+    await userEvent.click(
+      await screen.findByRole('button', { name: en.models.downloadNamed(QWEN_SAFETENSORS_NAME) }),
+    )
 
     const dialog = screen.getByRole('alertdialog')
-    expect(dialog.textContent).toContain(en.models.notChatWarning('nomic-bert'))
+    expect(plain(dialog.textContent)).toContain(en.models.tooLargeUnquantized('12 GB', '8 GB'))
+    expect(dialog.textContent).toContain(en.models.warnings.reasoning_model)
+    // The listing told enough: nothing more is read on Hugging Face.
+    expect(backend.checks).toEqual([])
+  })
+
+  /** Opens QWEN's repository and asks to download the file it does not say enough of. */
+  async function askForUnreadFile(): Promise<HTMLElement> {
+    listing({ files: [SMALL, UNREAD_FILE] })
+    renderApp()
+    await openRepository()
+    await userEvent.click(button(en.models.downloadNamed(UNREAD_FILE.name)))
+    return screen.getByRole('alertdialog')
+  }
+
+  it('waits for the check of a file not judged, then is asked as usual', async () => {
+    const dialog = await askForUnreadFile()
+
+    expect(within(dialog).getByRole('status').textContent).toContain(en.models.checkingFile)
+    expect(backend.checks).toEqual([
+      {
+        repository: QWEN.repository,
+        format: 'gguf',
+        files: UNREAD_FILE.files,
+        licence: 'apache-2.0',
+      },
+    ])
+    await userEvent.click(within(dialog).getByRole('checkbox'))
+    const confirm = within(dialog).getByRole('button', { name: en.models.download })
+    expect(confirm.hasAttribute('disabled')).toBe(true)
+
+    backend.finishCheck({ kind: 'usable', warnings: ['reasoning_model'] })
+
+    await waitFor(() => expect(confirm.hasAttribute('disabled')).toBe(false))
+    expect(within(dialog).queryByRole('status')).toBeNull()
+    expect(dialog.textContent).toContain(en.models.warnings.reasoning_model)
+    await userEvent.click(confirm)
+    expect(backend.downloadRequests.map(({ files }) => files[0].name)).toEqual([UNREAD_FILE.name])
+  })
+
+  it('gives way to the reason when the check shows a file LibrIA cannot use', async () => {
+    const dialog = await askForUnreadFile()
+
+    backend.finishCheck(unusable('unsupported_quantization', { name: '142' }))
+
+    expect(
+      await screen.findByRole('alertdialog', { name: en.models.cannotUse(UNREAD_FILE.name) }),
+    ).toBeDefined()
+    expect(dialog.textContent).toContain(en.models.unsupportedQuantizationShort('142'))
+    expect(within(dialog).queryByRole('checkbox')).toBeNull()
+    expect(within(dialog).getAllByRole('button').map((each) => each.textContent?.trim())).toEqual([
+      en.common.dismiss,
+    ])
+
+    await userEvent.click(button(en.common.dismiss))
+
+    // The list remembers it.
+    expect(unusableGroup().contains(screen.getByText(UNREAD_FILE.name))).toBe(true)
+    expect(screen.queryByRole('button', { name: en.models.downloadNamed(UNREAD_FILE.name) })).toBeNull()
+    expect(backend.downloadRequests).toEqual([])
+  })
+
+  it.each([
+    ['the header does not tell either', () => backend.finishCheck(NOT_JUDGED)],
+    ['Hugging Face cannot be reached', () => backend.failCheck('offline')],
+  ])('says the download will check the file when %s', async (_, end) => {
+    const dialog = await askForUnreadFile()
+
+    end()
+
+    await waitFor(() =>
+      expect(dialog.textContent).toContain(en.models.notJudgedExplanation.gguf),
+    )
+    await userEvent.click(within(dialog).getByRole('checkbox'))
+    await userEvent.click(within(dialog).getByRole('button', { name: en.models.download }))
+    expect(backend.downloadRequests).toHaveLength(1)
   })
 
   it('downloads every file of a safetensors model once accepted', async () => {
@@ -543,6 +722,7 @@ describe('the licence', () => {
     backend.repositoryFiles.set(QWEN_SAFETENSORS.repository, {
       availableMemory: 8_000_000_000,
       files: [WEIGHTS],
+      setAside: [],
     })
     renderApp()
     await openModels()
@@ -596,17 +776,6 @@ describe('the licence', () => {
     await userEvent.click(button(en.models.readLicence))
 
     expect(backend.opened).toEqual([QWEN.pageUrl])
-  })
-
-  it('warns of restricted access', async () => {
-    renderApp()
-    await openRepository(GATED.repository)
-
-    await userEvent.click(button(en.models.downloadNamed(SMALL.name)))
-
-    const dialog = screen.getByRole('alertdialog')
-    expect(dialog.textContent).toContain(en.models.gatedWarning)
-    expect(within(dialog).getByRole('checkbox', { name: en.models.accept('llama3.2') })).toBeDefined()
   })
 
   it('asks to read the model page when the repository declares no licence', async () => {
@@ -682,6 +851,7 @@ describe('a download', () => {
         licence: QWEN.licence,
         state: 'paused',
         failure: null,
+        refusal: null,
       },
     ]
     renderApp()
@@ -718,14 +888,44 @@ describe('a download', () => {
     expect(backend.resumes).toEqual([`${QWEN.repository}/${SMALL.name}`])
   })
 
-  it('says when the repository has restricted access', async () => {
+  it('says when Hugging Face refuses it', async () => {
     renderApp()
-    await openRepository(GATED.repository)
+    await openRepository()
     await download()
 
     backend.failDownload({ code: 'access_denied' })
 
     expect(await within(fileRow(SMALL.name)).findByText(en.errors.access_denied)).toBeDefined()
+  })
+
+  it('stopped at its first bytes says why, and can only be removed', async () => {
+    renderApp()
+    await openRepository()
+    await download()
+
+    backend.refuseDownload('unsupported_quantization', { name: '142' })
+
+    // In the repository, the file joins those LibrIA cannot use.
+    const why = reasonText(reason('unsupported_quantization', { name: '142' }))
+    await waitFor(() => expect(unusableGroup().textContent).toContain(why))
+    expect(unusableGroup().contains(screen.getByText(SMALL.name))).toBe(true)
+
+    await userEvent.click(tab(en.models.mine))
+    const downloads = screen.getByRole('region', { name: en.models.downloadsTitle })
+    expect(downloads.textContent).toContain(en.models.stopped)
+    expect(downloads.textContent).toContain(why)
+    expect(within(downloads).queryByRole('progressbar')).toBeNull()
+    expect(within(downloads).getAllByRole('button').map((each) => each.textContent?.trim())).toEqual(
+      [en.models.remove],
+    )
+    expect(button(en.models.indicatorFailed)).toBeDefined()
+
+    await userEvent.click(within(downloads).getByRole('button'))
+
+    expect(backend.cancels).toEqual([`${QWEN.repository}/${SMALL.name}`])
+    await waitFor(() =>
+      expect(screen.queryByRole('region', { name: en.models.downloadsTitle })).toBeNull(),
+    )
   })
 
   it('once complete, puts the model in My models', async () => {

@@ -1,7 +1,9 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-use libria_domain::{ModelFile, ModelFormat, RemoteModel, RepositoryId};
+use libria_domain::{
+    FileHeader, ModelFile, ModelFormat, RemoteFile, RemoteModel, RepositoryFacts, RepositoryId,
+};
 
 /// The port through which the application browses a catalogue of models
 /// to download, such as the Hugging Face hub. Every call blocks until it
@@ -32,6 +34,17 @@ pub trait ModelCatalog {
     /// rule (`ModelPackage::in_repository`). A file whose checksum the
     /// catalogue does not give is left out.
     fn list_files(&self, repository: &RepositoryId) -> Result<Vec<ModelFile>, CatalogError>;
+
+    /// What the catalogue says of the models of `repository`, as a search
+    /// gives it, or [`CatalogError::RepositoryNotFound`] when there is no
+    /// such repository.
+    fn facts(&self, repository: &RepositoryId) -> Result<RepositoryFacts, CatalogError>;
+
+    /// The header of `file`, a GGUF file, read from the catalogue without
+    /// downloading the rest: a few megabytes, so ask it only for the one
+    /// file the user chose. `None` when the header goes on past the most
+    /// the catalogue's adapter reads: nothing is known of the file then.
+    fn read_header(&self, file: &RemoteFile) -> Result<Option<FileHeader>, CatalogError>;
 }
 
 /// Which page of results to give.

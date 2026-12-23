@@ -13,6 +13,7 @@ import type {
   RepositoryFiles,
   SearchPage,
   StartupProblem,
+  Verdict,
 } from './api'
 
 /** Everything the screens ask of the system around them. */
@@ -47,6 +48,8 @@ export interface Backend {
   searchModels(text: string, format: ModelFormat | null, after: string | null): Promise<SearchPage>
   /** The models of `repository`, smallest first. */
   listModelFiles(repository: string): Promise<RepositoryFiles>
+  /** Whether LibrIA can run the model `file`, by its first bytes, read over the network. */
+  checkModelFile(file: DownloadRequest): Promise<Verdict>
   /** Every download not ended yet, in the order asked. */
   listDownloads(): Promise<DownloadView[]>
   /** Queues the download of the model `file`, all its files, whose licence the user accepted. */

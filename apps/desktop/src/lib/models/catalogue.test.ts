@@ -6,6 +6,7 @@ import {
   fileChoice,
   remoteModel,
   safetensorsRepository,
+  setAsideFile,
 } from '../testing/fake-backend'
 import { CatalogueSearch, SEARCH_DELAY_MS } from './catalogue.svelte'
 
@@ -15,6 +16,7 @@ const QWEN_SAFETENSORS = safetensorsRepository('Qwen/Qwen2.5-0.5B-Instruct')
 const FILES: RepositoryFiles = {
   availableMemory: 8_000_000_000,
   files: [fileChoice('qwen2.5-0.5b-instruct-q4_k_m.gguf', 400_000_000)],
+  setAside: [setAsideFile('mmproj-f16.gguf', 900_000_000, 'companion_file')],
 }
 
 let backend: FakeBackend
@@ -188,6 +190,7 @@ describe('a repository', () => {
     expect(catalogue.opened).toEqual({
       model: QWEN,
       files: null,
+      setAside: [],
       availableMemory: null,
       error: null,
     })
@@ -198,6 +201,7 @@ describe('a repository', () => {
     expect(catalogue.opened).toEqual({
       model: QWEN,
       files: FILES.files,
+      setAside: FILES.setAside,
       availableMemory: FILES.availableMemory,
       error: null,
     })

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use libria_domain::{MissingFact, ModelFormat, Reason, Verdict, Warning};
 
-use crate::census::{Census, List, Row};
+use crate::census::{Census, HeaderRead, List, Row};
 
 /// The reasons, in the order of the checks: their code in the table and
 /// their name in the report.
@@ -43,8 +43,10 @@ const WARNINGS: [(Warning, &str, &str); 3] = [
 ];
 
 /// The facts a verdict may lack: code and name.
-const MISSING_FACTS: [(MissingFact, &str, &str); 2] = [
+const MISSING_FACTS: [(MissingFact, &str, &str); 4] = [
+    (MissingFact::Files, "files", "Files"),
     (MissingFact::Architecture, "architecture", "Architecture"),
+    (MissingFact::TensorTypes, "tensor_types", "Tensor types"),
     (MissingFact::ChatTemplate, "chat_template", "Chat template"),
 ];
 
@@ -60,13 +62,14 @@ const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 pub(crate) fn markdown(census: &Census) -> String {
     let mut lines = header(census);
     lines.extend(verdicts(census));
+    lines.extend(headers(census));
     lines.extend(reasons(census));
     lines.extend(warnings(census));
     lines.extend(missing_facts(census));
     lines.extend(unknown_architectures(census));
     lines.extend(watchlist(census));
     lines.extend(unread(census));
-    lines.extend(method());
+    lines.extend(method(census.deep));
     let mut text = lines.join("\n");
     text.push('\n');
     text
@@ -79,10 +82,15 @@ fn header(census: &Census) -> Vec<String> {
         String::new(),
         "How many of the hub's most downloaded models LibrIA can run, judged by the".to_owned(),
         "verdict the app uses (`libria_domain::judge`) from the facts the hub gives,".to_owned(),
-        "before anything is downloaded. Written by `just census`; the table of every".to_owned(),
+        if census.deep {
+            "then, for GGUF, from the header of each repository's best file. Written by".to_owned()
+        } else {
+            "before anything is downloaded. Written by".to_owned()
+        },
         format!(
-            "repository is [census-{date}.csv](census-{date}.csv).",
-            date = census.date
+            "`just census{}`; the table of every repository is [{name}.csv]({name}.csv).",
+            if census.deep { " --deep" } else { "" },
+            name = census.file_name()
         ),
         String::new(),
         format!("- Commit: {}", census.commit),
@@ -140,6 +148,58 @@ fn verdicts(census: &Census) -> Vec<String> {
     let [gguf, safetensors, both] = totals(census);
     lines.push(format!("| Total | {gguf} | {safetensors} | {both} |"));
     lines
+}
+
+/// What reading the header of each GGUF repository's best file changed, in
+/// the list of the most downloaded; nothing for a census that read none.
+fn headers(census: &Census) -> Vec<String> {
+    if !census.deep {
+        return Vec::new();
+    }
+    let rows = || census.rows.iter().filter(|row| row.list == List::TopGguf);
+    let count = |is: fn(&HeaderRead) -> bool| rows().filter(|row| is(&row.header)).count();
+    let changed: Vec<(&Row, &Verdict)> = rows()
+        .filter_map(|row| match &row.header {
+            HeaderRead::Read { hub_verdict } => Some((row, hub_verdict)),
+            HeaderRead::NotAsked | HeaderRead::TooLong => None,
+        })
+        .filter(|(row, hub_verdict)| row.verdict() != **hub_verdict)
+        .collect();
+    let mut lines = vec![
+        String::new(),
+        "## What the headers changed".to_owned(),
+        String::new(),
+        "In the GGUF list, each repository judged by the header of its best file, against"
+            .to_owned(),
+        "the verdict the hub's facts alone give that file.".to_owned(),
+        String::new(),
+        format!(
+            "Headers read: {}. Too long to read: {}. Not asked for: {}.",
+            count(|header| matches!(header, HeaderRead::Read { .. })),
+            count(|header| *header == HeaderRead::TooLong),
+            count(|header| *header == HeaderRead::NotAsked),
+        ),
+        format!("Verdicts changed: {}.", changed.len()),
+        String::new(),
+        "| Repository | File | From the hub's facts | From the header |".to_owned(),
+        "|---|---|---|---|".to_owned(),
+    ];
+    for (row, hub_verdict) in changed {
+        lines.push(format!(
+            "| {} | {} | {} | {} |",
+            row.repository.as_str(),
+            cell(best_file(row)),
+            cell(&describe(hub_verdict)),
+            cell(&describe(&row.verdict()))
+        ));
+    }
+    lines
+}
+
+/// The name of the best file of `row`'s repository, or nothing when it has
+/// none.
+fn best_file(row: &Row) -> &str {
+    row.best.as_ref().map_or("", |best| best.candidate.name())
 }
 
 /// The share of repositories each reason makes unusable, per list.
@@ -228,13 +288,12 @@ fn watchlist(census: &Census) -> Vec<String> {
         "|---|---|---|---|---|".to_owned(),
     ];
     for row in census.rows.iter().filter(|row| row.list == List::Watchlist) {
-        let best_file = row.best.as_ref().map_or("", |best| best.candidate.name());
         lines.push(format!(
             "| {} | {} | {} | {} | {} |",
             row.repository.as_str(),
             format_name(row.format),
             cell(&describe(&row.verdict())),
-            cell(best_file),
+            cell(best_file(row)),
             cell(row.why.as_deref().unwrap_or(""))
         ));
     }
@@ -264,9 +323,36 @@ fn unread(census: &Census) -> Vec<String> {
     lines
 }
 
-/// How the facts were gathered and judged, and what is not checked.
-fn method() -> Vec<String> {
-    [
+/// How the facts were gathered and judged, and what is not checked, in a
+/// `deep` census or one that asks the hub's API only.
+fn method(deep: bool) -> Vec<String> {
+    let facts: &[&str] = if deep {
+        &[
+            "- Facts: the hub's API (each repository's files and their sizes, its details:",
+            "  `gguf`, `config`, `safetensors`, `gated`), and one header per GGUF repository:",
+            "  the first megabytes of its best file, as the app reads them before a download",
+            "  the hub says too little of, and during every one. No header is read for a",
+            "  gated repository, a split model or a companion, already refused.",
+        ]
+    } else {
+        &[
+            "- Facts: the hub's API only, no weights and no file header: each",
+            "  repository's files and their sizes, and its details (`gguf`, `config`,",
+            "  `safetensors`, `gated`).",
+        ]
+    };
+    let tensor_types: &[&str] = if deep {
+        &[
+            "  hub gives no GGUF file's tensor types: they come from the header. It speaks",
+            "  for its file only: another file of the repository may have another verdict.",
+        ]
+    } else {
+        &[
+            "  hub gives no GGUF file's tensor types: only the quantization its name tells",
+            "  is checked. `just census --deep` reads them in the files' headers.",
+        ]
+    };
+    let mut lines = vec![
         "",
         "## Method",
         "",
@@ -274,31 +360,31 @@ fn method() -> Vec<String> {
         "  repositories filed under writing text or under no task, safetensors ones",
         "  filed under text generation, most downloaded first. A repository in both",
         "  lists is judged in each format.",
-        "- Facts: the hub's API only, no weights and no file header: each",
-        "  repository's files and their sizes, its details (`gguf`, `config`,",
-        "  `safetensors`, `gated`), and its `chat_template.jinja` when it has one.",
-        "  The answers are kept in compat/cache: `just census --offline` judges the",
-        "  same facts again after a change of the code.",
+    ];
+    lines.extend(facts);
+    lines.extend([
+        "- What the hub answered is kept in compat/cache: `just census --offline` judges",
+        "  the same facts again after a change of the code.",
         "- Gated repositories: the hub hides the checksums of their large files",
         "  from whoever has not been granted access, as LibrIA has not, and the",
         "  catalogue leaves out a file without its checksum. A gated repository",
         "  without a model file is counted as gated, not as missing files.",
-        "- Each repository is judged by its best file (`Judgement::best`): usable,",
-        "  then the fewest warnings, then not judged, then the reason checked last.",
+        "- Each repository is judged by its best file (`Judgement::best`, on the hub's",
+        "  facts): usable, then the fewest warnings, then not judged, then the reason",
+        "  checked last.",
         "- GGUF: the hub sums up one file of a repository (`gguf`: architecture,",
         "  chat template), found by its size. Its facts are taken for every model",
         "  file of the repository, unless it is a companion (a vision projector,",
         "  architecture `clip`, or a prediction head): then they are not known. The",
-        "  hub gives no GGUF file's tensor types, so they are not checked until",
-        "  LibrIA reads the files' headers (task 4b.6).",
+    ]);
+    lines.extend(tensor_types);
+    lines.extend([
         "- Chat templates are tried as each engine tries them when a model loads:",
         "  llama-server's own engine for GGUF models, minijinja for candle.",
         "- Memory: the weights against the memory above, with a fifth more for the",
         "  working memory, as the app estimates it (`estimate_memory_fit`).",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect()
+    ]);
+    lines.into_iter().map(str::to_owned).collect()
 }
 
 /// The start of a table of counts per list, under a title and a sentence.
@@ -442,7 +528,7 @@ fn cell(text: &str) -> String {
 pub(crate) fn csv(census: &Census) -> String {
     let mut lines = vec![
         "list,rank,repository,downloads,format,verdict,reason,detail,warnings,missing_facts,\
-         best_file,weights_bytes,architecture,gated"
+         best_file,weights_bytes,architecture,gated,header,hub_verdict"
             .to_owned(),
     ];
     lines.extend(census.rows.iter().map(csv_line));
@@ -454,34 +540,20 @@ pub(crate) fn csv(census: &Census) -> String {
 /// One repository and format as a line of the table.
 fn csv_line(row: &Row) -> String {
     let verdict = row.verdict();
-    let (verdict_code, reason, detail, warnings, missing) = match &verdict {
-        Verdict::Usable => ("usable", "", "", String::new(), String::new()),
-        Verdict::UsableWithWarnings(given) => (
-            "usable_with_warnings",
-            "",
-            "",
-            codes(&WARNINGS, given),
-            String::new(),
-        ),
+    let (reason, detail, warnings, missing) = match &verdict {
+        Verdict::Usable => ("", "", String::new(), String::new()),
+        Verdict::UsableWithWarnings(given) => ("", "", codes(&WARNINGS, given), String::new()),
         Verdict::Unusable(reason) => {
             let (code, detail) = reason_code(reason);
-            (
-                "unusable",
-                code,
-                detail.unwrap_or(""),
-                String::new(),
-                String::new(),
-            )
+            (code, detail.unwrap_or(""), String::new(), String::new())
         }
-        Verdict::NotJudged(lacking) => (
-            "not_judged",
-            "",
-            "",
-            String::new(),
-            codes(&MISSING_FACTS, lacking),
-        ),
+        Verdict::NotJudged(lacking) => ("", "", String::new(), codes(&MISSING_FACTS, lacking)),
     };
-    let best_file = row.best.as_ref().map_or("", |best| best.candidate.name());
+    let (header, hub_verdict) = match &row.header {
+        HeaderRead::NotAsked => ("", ""),
+        HeaderRead::TooLong => ("too_long", ""),
+        HeaderRead::Read { hub_verdict } => ("read", verdict_code(hub_verdict)),
+    };
     let weights = row
         .best
         .as_ref()
@@ -493,20 +565,32 @@ fn csv_line(row: &Row) -> String {
         row.repository.as_str(),
         &row.downloads.to_string(),
         format_code(row.format),
-        verdict_code,
+        verdict_code(&verdict),
         reason,
         detail,
         &warnings,
         &missing,
-        best_file,
+        best_file(row),
         &weights,
         row.architecture.as_deref().unwrap_or(""),
         if row.gated { "true" } else { "false" },
+        header,
+        hub_verdict,
     ]
     .iter()
     .map(|field| csv_field(field))
     .collect::<Vec<_>>()
     .join(",")
+}
+
+/// How the table names a verdict.
+fn verdict_code(verdict: &Verdict) -> &'static str {
+    match verdict {
+        Verdict::Usable => "usable",
+        Verdict::UsableWithWarnings(_) => "usable_with_warnings",
+        Verdict::Unusable(_) => "unusable",
+        Verdict::NotJudged(_) => "not_judged",
+    }
 }
 
 /// The codes of the `given` items of `table`, in the table's order,
@@ -538,7 +622,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::census::{List, Row, Unread};
+    use crate::census::{HeaderRead, List, Row, Unread};
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -585,6 +669,7 @@ mod tests {
             architecture: Some("qwen2".to_owned()),
             gated: false,
             best: Some(judged("model-Q4_K_M.gguf", format, verdict)),
+            header: HeaderRead::NotAsked,
             why: None,
         }
     }
@@ -609,6 +694,7 @@ mod tests {
             memory_bytes: 62 * GIB,
             memory_is_the_machine_s: true,
             top: 4,
+            deep: false,
             rows: vec![
                 row(
                     List::TopGguf,
@@ -662,6 +748,99 @@ mod tests {
                 repository: RepositoryId::new("gone/Model").unwrap(),
                 error: "the hub did not answer".to_owned(),
             }],
+        }
+    }
+
+    /// The same census, deep: the header of the first repository's file was
+    /// read and agreed with the hub, the second's refused the file, the
+    /// fourth's was too long.
+    fn deep_census() -> Census {
+        let mut census = census();
+        census.deep = true;
+        let read = |hub_verdict| HeaderRead::Read { hub_verdict };
+        census.rows[0].header = read(Verdict::Usable);
+        census.rows[1].header = read(census.rows[1].verdict());
+        census.rows[1].best = Some(judged(
+            "model-TQ3_0.gguf",
+            ModelFormat::Gguf,
+            Verdict::Unusable(Reason::UnknownTensorType("145".to_owned())),
+        ));
+        census.rows[3].header = HeaderRead::TooLong;
+        census
+    }
+
+    #[test]
+    fn a_deep_report_says_what_the_headers_changed() {
+        let report = markdown(&deep_census());
+
+        assert!(report.contains("[census-2026-12-17-deep.csv](census-2026-12-17-deep.csv)"));
+        assert!(report.contains("## What the headers changed"), "{report}");
+        assert!(report.contains("Headers read: 2. Too long to read: 1. Not asked for: 1."));
+        assert!(report.contains("Verdicts changed: 1."));
+        assert!(
+            report.contains(
+                "| unsloth/Qwen3.8-27B-GGUF | model-TQ3_0.gguf \
+                 | Usable with warnings: coarse quantization, reasoning model \
+                 | Unusable: unknown tensor type (145) |"
+            ),
+            "{report}"
+        );
+        assert!(!report.contains("| Qwen/Qwen2.5-7B-Instruct-GGUF | model-Q4_K_M.gguf | Usable |"));
+    }
+
+    #[test]
+    fn a_report_without_headers_does_not_speak_of_what_they_changed() {
+        let report = markdown(&census());
+
+        assert!(!report.contains("What the headers changed"));
+        assert!(report.contains("[census-2026-12-17.csv](census-2026-12-17.csv)"));
+    }
+
+    #[test]
+    fn the_method_says_whether_headers_were_read() {
+        assert!(markdown(&census()).contains("no weights and no file header"));
+
+        let deep = markdown(&deep_census());
+
+        assert!(!deep.contains("no weights and no file header"));
+        assert!(deep.contains("one header per GGUF repository"));
+    }
+
+    #[test]
+    fn the_table_tells_what_became_of_each_header() {
+        let table = csv(&deep_census());
+        let ends: Vec<String> = table
+            .lines()
+            .map(|line| {
+                let fields: Vec<&str> = line.split(',').collect();
+                fields[fields.len() - 2..].join(",")
+            })
+            .collect();
+
+        assert_eq!(
+            ends,
+            [
+                "header,hub_verdict",
+                "read,usable",
+                "read,usable_with_warnings",
+                ",",
+                "too_long,",
+                ",",
+                ",",
+                ",",
+            ]
+        );
+    }
+
+    #[test]
+    fn every_fact_a_verdict_may_lack_has_its_line_in_the_table() {
+        for fact in [
+            MissingFact::Files,
+            MissingFact::Architecture,
+            MissingFact::TensorTypes,
+            MissingFact::ChatTemplate,
+        ] {
+            assert!(MISSING_FACTS.iter().any(|(known, _, _)| *known == fact));
         }
     }
 
@@ -752,18 +931,18 @@ mod tests {
         assert_eq!(
             lines[0],
             "list,rank,repository,downloads,format,verdict,reason,detail,warnings,\
-             missing_facts,best_file,weights_bytes,architecture,gated"
+             missing_facts,best_file,weights_bytes,architecture,gated,header,hub_verdict"
         );
         assert_eq!(lines.len(), 1 + 7);
         assert_eq!(
             lines[2],
             "top_gguf,2,unsloth/Qwen3.8-27B-GGUF,2000,gguf,usable_with_warnings,,,\
-             coarse_quantization;reasoning_model,,model-Q4_K_M.gguf,4294967296,qwen2,false"
+             coarse_quantization;reasoning_model,,model-Q4_K_M.gguf,4294967296,qwen2,false,,"
         );
         assert_eq!(
             lines[3],
             "top_gguf,3,someone/Lfm3-GGUF,3000,gguf,unusable,unknown_architecture,lfm3,,,\
-             model-Q4_K_M.gguf,4294967296,qwen2,false"
+             model-Q4_K_M.gguf,4294967296,qwen2,false,,"
         );
         assert!(lines[4].contains(",not_judged,,,,architecture,"));
     }
@@ -781,7 +960,7 @@ mod tests {
                 .lines()
                 .nth(1)
                 .unwrap()
-                .ends_with(",\"odd, \"\"name\"\"\",false")
+                .ends_with(",\"odd, \"\"name\"\"\",false,,")
         );
     }
 }

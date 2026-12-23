@@ -1,14 +1,25 @@
-use libria_domain::{ModelFile, ModelFormat, RemoteModel, RepositoryId};
+use std::sync::{Mutex, PoisonError};
+
+use libria_domain::{
+    FileHeader, ModelFile, ModelFormat, RemoteFile, RemoteModel, RepositoryFacts, RepositoryId,
+};
 
 use crate::ports::{CatalogError, ModelCatalog, Page, PageCursor, PageRequest};
 
 /// A catalogue that holds the models and files a test gives it, in that
 /// order, and can be told to fail, so use cases can be tested without a
-/// network. Its cursors are the position of the next page's first model.
+/// network. It keeps count of the headers it was asked to read, which a
+/// real one would download. Its cursors are the position of the next page's first model.
 #[derive(Debug, Default)]
 pub struct FakeModelCatalog {
     models: Vec<RemoteModel>,
     files: Vec<(RepositoryId, Vec<ModelFile>)>,
+    facts: Vec<(RepositoryId, RepositoryFacts)>,
+    facts_failure: Option<CatalogError>,
+    headers: Vec<(RemoteFile, Option<FileHeader>)>,
+    // A `Mutex` lets a method that only borrows the catalogue note the
+    // call, whatever thread it comes from.
+    headers_read: Mutex<Vec<RemoteFile>>,
     failure: Option<CatalogError>,
 }
 
@@ -25,6 +36,36 @@ impl FakeModelCatalog {
     pub fn with_files(mut self, repository: RepositoryId, files: Vec<ModelFile>) -> Self {
         self.files.push((repository, files));
         self
+    }
+
+    /// The same catalogue, which says `facts` of `repository`. It says
+    /// nothing (the default facts) of a repository whose files it holds, and
+    /// what its search result says of a model.
+    pub fn with_facts(mut self, repository: RepositoryId, facts: RepositoryFacts) -> Self {
+        self.facts.push((repository, facts));
+        self
+    }
+
+    /// The same catalogue, which lists files but fails with `error` when
+    /// asked for the facts of a repository.
+    pub fn without_facts(mut self, error: CatalogError) -> Self {
+        self.facts_failure = Some(error);
+        self
+    }
+
+    /// The same catalogue, where the header of `file` reads as `header`;
+    /// `None` for one too long to read.
+    pub fn with_header(mut self, file: &RemoteFile, header: Option<FileHeader>) -> Self {
+        self.headers.push((file.clone(), header));
+        self
+    }
+
+    /// The files whose header was asked for, oldest first.
+    pub fn headers_read(&self) -> Vec<RemoteFile> {
+        self.headers_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// A catalogue that fails every call with `error`, as when it cannot
@@ -77,6 +118,38 @@ impl ModelCatalog for FakeModelCatalog {
             .iter()
             .find(|(id, _)| id == repository)
             .map(|(_, files)| files.clone())
+            .ok_or(CatalogError::RepositoryNotFound)
+    }
+
+    fn facts(&self, repository: &RepositoryId) -> Result<RepositoryFacts, CatalogError> {
+        self.check_reachable()?;
+        if let Some(error) = &self.facts_failure {
+            return Err(error.clone());
+        }
+        let told = self.facts.iter().find(|(id, _)| id == repository);
+        let found = self
+            .models
+            .iter()
+            .find(|model| model.repository == *repository);
+        let listed = self.files.iter().any(|(id, _)| id == repository);
+        match (told, found) {
+            (Some((_, facts)), _) => Ok(facts.clone()),
+            (None, Some(model)) => Ok(model.facts.clone()),
+            (None, None) if listed => Ok(RepositoryFacts::default()),
+            (None, None) => Err(CatalogError::RepositoryNotFound),
+        }
+    }
+
+    fn read_header(&self, file: &RemoteFile) -> Result<Option<FileHeader>, CatalogError> {
+        self.check_reachable()?;
+        self.headers_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(file.clone());
+        self.headers
+            .iter()
+            .find(|(known, _)| known == file)
+            .map(|(_, header)| header.clone())
             .ok_or(CatalogError::RepositoryNotFound)
     }
 }

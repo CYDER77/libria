@@ -23,6 +23,24 @@ impl List {
     }
 }
 
+/// What became of the header of a repository's best file, which a deep
+/// census reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HeaderRead {
+    /// It was not asked for: the census is not a deep one, the model has no
+    /// such header (safetensors), or what the hub says already refuses it
+    /// for its files or its access.
+    NotAsked,
+    /// It is longer than the app reads: the verdict is still the one the
+    /// hub's facts give.
+    TooLong,
+    /// It was read, and the verdict comes from it.
+    Read {
+        /// The verdict the hub's facts gave alone.
+        hub_verdict: Verdict,
+    },
+}
+
 /// One repository judged in one format.
 ///
 /// The fields are public because it is plain data: no rule links them.
@@ -45,6 +63,8 @@ pub(crate) struct Row {
     /// The judgement of its best model in that format, or `None` when it
     /// holds no file of that format.
     pub best: Option<Judgement>,
+    /// What became of the header of its best model's file.
+    pub header: HeaderRead,
     /// Why it is watched, for a repository of the watch list.
     pub why: Option<String>,
 }
@@ -97,10 +117,23 @@ pub(crate) struct Census {
     /// How many of the most downloaded repositories of each format were
     /// asked for.
     pub top: usize,
+    /// Whether the header of each GGUF repository's best file was read,
+    /// besides what the hub says.
+    pub deep: bool,
     /// Each repository judged, in each format.
     pub rows: Vec<Row>,
     /// The repositories whose facts could not be read.
     pub unread: Vec<Unread>,
+}
+
+impl Census {
+    /// The name of its report and of its table, without their extension:
+    /// its day, and "deep" for a deep one, so that the two censuses of a
+    /// day can be compared.
+    pub(crate) fn file_name(&self) -> String {
+        let deep = if self.deep { "-deep" } else { "" };
+        format!("census-{}{deep}", self.date)
+    }
 }
 
 #[cfg(test)]
@@ -117,6 +150,7 @@ mod tests {
             architecture: Some("llama".to_owned()),
             gated,
             best: None,
+            header: HeaderRead::NotAsked,
             why: None,
         }
     }

@@ -21,7 +21,9 @@ use std::time::Duration;
 
 use libria_application::contract::model_catalog::CatalogContent;
 use libria_application::contract::model_downloader::ServedFile;
-use libria_domain::{Checksum, ModelFile, ModelFormat};
+use libria_domain::{
+    CatalogTemplate, Checksum, FormatFacts, ModelFile, ModelFormat, RepositoryFacts,
+};
 use libria_hub::HubOptions;
 use serde_json::{Value, json};
 
@@ -89,7 +91,6 @@ struct Repository {
     id: String,
     licence: Option<String>,
     downloads: u64,
-    gated: bool,
     /// Whether the hub tags it "gguf", as it does every repository with a
     /// GGUF file.
     gguf: bool,
@@ -98,10 +99,8 @@ struct Repository {
     safetensors: bool,
     /// The task the hub files it under, such as "text-generation".
     pipeline_tag: Option<String>,
-    /// The `model_type` of its config.json, when it has one.
-    model_type: Option<String>,
-    /// The architecture its GGUF files name, when the hub read one.
-    gguf_architecture: Option<String>,
+    /// What the hub knows of its models, and whether it is gated.
+    facts: RepositoryFacts,
     files: Vec<HostedFile>,
 }
 
@@ -112,12 +111,10 @@ impl Repository {
             id: id.to_owned(),
             licence: None,
             downloads: 0,
-            gated: false,
             gguf: true,
             safetensors: false,
             pipeline_tag: None,
-            model_type: None,
-            gguf_architecture: None,
+            facts: RepositoryFacts::default(),
             files: Vec::new(),
         }
     }
@@ -230,12 +227,10 @@ impl FakeHub {
                     id: model.repository.as_str().to_owned(),
                     licence: model.licence.clone(),
                     downloads: model.downloads,
-                    gated: model.gated,
                     gguf: model.formats.contains(&ModelFormat::Gguf),
                     safetensors,
                     pipeline_tag: safetensors.then(|| "text-generation".to_owned()),
-                    model_type: model.safetensors_architecture.clone(),
-                    gguf_architecture: model.gguf_architecture.clone(),
+                    facts: model.facts.clone(),
                     files: repository.files.iter().map(hosted).collect(),
                 });
             }
@@ -252,14 +247,20 @@ impl FakeHub {
                 gguf: false,
                 safetensors: true,
                 pipeline_tag: Some("image-classification".to_owned()),
-                model_type: Some("vit".to_owned()),
+                facts: RepositoryFacts {
+                    safetensors: naming("vit"),
+                    ..RepositoryFacts::default()
+                },
                 files: noise_files(),
                 ..Repository::gguf("noise/Image-Classifier")
             });
             state.repositories.push(Repository {
                 downloads: 7_777_777,
                 pipeline_tag: Some("text-to-speech".to_owned()),
-                gguf_architecture: Some("qwen3tts".to_owned()),
+                facts: RepositoryFacts {
+                    gguf: naming("qwen3tts"),
+                    ..RepositoryFacts::default()
+                },
                 files: noise_files(),
                 ..Repository::gguf("noise/Text-To-Speech-GGUF")
             });
@@ -321,7 +322,7 @@ impl FakeHub {
     /// The same hub, where `repository` is gated: downloading its files is
     /// refused without the publisher's approval.
     pub fn gating(self, repository: &str) -> Self {
-        repository_mut(&mut self.state(), repository).gated = true;
+        repository_mut(&mut self.state(), repository).facts.gated = true;
         self
     }
 
@@ -470,6 +471,9 @@ fn route(stream: &mut TcpStream, request: &Request, state: &Mutex<State>) {
     let segments: Vec<&str> = request.path.split('/').filter(|s| !s.is_empty()).collect();
     match (request.method.as_str(), segments.as_slice()) {
         ("GET", ["api", "models"]) => list_models(stream, request, state),
+        ("GET", ["api", "models", owner, name]) => {
+            give_details(stream, request, &format!("{owner}/{name}"), state);
+        }
         ("GET", ["api", "models", owner, name, "tree", "main", ..]) => {
             list_tree(stream, request, &format!("{owner}/{name}"), state);
         }
@@ -576,27 +580,95 @@ fn model_json(repository: &Repository, expand: &[&str]) -> Value {
         let value = match *field {
             "downloads" => json!(repository.downloads),
             "tags" => json!(tags_of(repository)),
-            "gated" if repository.gated => json!("manual"),
+            "gated" if repository.facts.gated => json!("manual"),
             "gated" => json!(false),
             "pipeline_tag" => match &repository.pipeline_tag {
                 Some(pipeline_tag) => json!(pipeline_tag),
                 None => continue,
             },
-            "config" => match &repository.model_type {
-                Some(model_type) => {
-                    json!({ "model_type": model_type, "architectures": ["SomeModel"] })
+            "config" => config_json(&repository.facts.safetensors),
+            "gguf" if repository.gguf => summary_json(&repository.facts.gguf),
+            "safetensors" => match &repository.facts.safetensors.tensor_types {
+                Some(types) => {
+                    let parameters: serde_json::Map<String, Value> = types
+                        .iter()
+                        .map(|name| (name.clone(), json!(494_032_768)))
+                        .collect();
+                    json!({ "parameters": parameters, "total": 494_032_768 })
                 }
-                None => json!({}),
+                None => continue,
             },
-            "gguf" if repository.gguf => match &repository.gguf_architecture {
-                Some(architecture) => json!({ "total": 494_032_768, "architecture": architecture }),
-                None => json!({ "total": 494_032_768 }),
-            },
+            "siblings" => {
+                let names: Vec<Value> = repository
+                    .files
+                    .iter()
+                    .map(|file| json!({ "rfilename": file.path }))
+                    .collect();
+                json!(names)
+            }
             _ => continue,
         };
         model[*field] = value;
     }
     model
+}
+
+/// Facts that name an architecture and no more.
+fn naming(architecture: &str) -> FormatFacts {
+    FormatFacts {
+        architecture: Some(architecture.to_owned()),
+        ..FormatFacts::default()
+    }
+}
+
+/// What the hub gives of a `config.json`, and of the tokenizer's beside it.
+fn config_json(facts: &FormatFacts) -> Value {
+    let Some(architecture) = &facts.architecture else {
+        return json!({});
+    };
+    let mut config = json!({ "model_type": architecture, "architectures": ["SomeModel"] });
+    if let Some(method) = &facts.quantization_method {
+        config["quantization_config"] = json!({ "quant_method": method });
+    }
+    if let CatalogTemplate::Present(template) = &facts.chat_template {
+        config["tokenizer_config"] = json!({
+            "chat_template": template.source(),
+            // Written one way or the other, depending on the tokenizer.
+            "bos_token": template.bos_token(),
+            "eos_token": { "__type": "AddedToken", "content": template.eos_token() },
+        });
+    }
+    config
+}
+
+/// What the hub read in one of a repository's GGUF files.
+fn summary_json(facts: &FormatFacts) -> Value {
+    let mut summary = json!({ "total": 494_032_768 });
+    if let Some(architecture) = &facts.architecture {
+        summary["architecture"] = json!(architecture);
+    }
+    if let CatalogTemplate::Present(template) = &facts.chat_template {
+        summary["chat_template"] = json!(template.source());
+        summary["bos_token"] = json!(template.bos_token());
+        summary["eos_token"] = json!(template.eos_token());
+    }
+    if let Some(described_bytes) = facts.described_bytes {
+        summary["totalFileSize"] = json!(described_bytes);
+    }
+    summary
+}
+
+/// `GET /api/models/{id}`: what a search gives of the repository, with the
+/// fields `expand` names.
+fn give_details(stream: &mut TcpStream, request: &Request, id: &str, state: &Mutex<State>) {
+    let state = state.lock().unwrap();
+    let found = state.repositories.iter().find(|r| r.id == id);
+    let details = found.map(|repository| model_json(repository, &request.parameters("expand")));
+    drop(state);
+    match details {
+        Some(details) => respond_json(stream, 200, &details),
+        None => unauthorized(stream, None),
+    }
 }
 
 /// `GET /api/models/{id}/tree/main`: the repository's files, and the
@@ -659,7 +731,7 @@ fn resolve(
         drop(state);
         return unauthorized(stream, None);
     };
-    if repository.gated {
+    if repository.facts.gated {
         drop(state);
         return unauthorized(stream, Some("GatedRepo"));
     }

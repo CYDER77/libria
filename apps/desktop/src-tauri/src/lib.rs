@@ -15,24 +15,23 @@ mod system;
 mod views;
 mod worker;
 
-pub use catalogue::{Catalogue, KnownArchitectures};
+pub use catalogue::{Catalogue, Engines};
 pub use error_code::ErrorCode;
 pub use startup::StartupError;
 pub use system::{engines, server_program, startup_environment};
 pub use views::{
-    ArchitectureView, ChecksumView, ConversationSummaryView, ConversationView, DOWNLOADS_EVENT,
-    DownloadRequestView, DownloadStateView, DownloadView, FailureView, FileChoiceView, FormatView,
+    ChecksumView, ConversationSummaryView, ConversationView, DOWNLOADS_EVENT, DownloadRequestView,
+    DownloadStateView, DownloadView, FailureView, FileChoiceView, FormatView,
     GENERATION_STATE_EVENT, GenerationStateView, LIBRARY_EVENT, LoadFailureView, LocalModelView,
-    MemoryFitView, MessageView, ModelFailureView, ModelOriginView, PackageFileView,
-    RemoteModelView, RepositoryFilesView, RoleView, SearchPageView, StartupProblemView,
-    StateChangeView, SupportView,
+    MemoryFitView, MessageView, ModelFailureView, ModelOriginView, OfferView, PackageFileView,
+    ReasonView, RemoteModelView, RepositoryFilesView, RoleView, SearchPageView, SetAsideView,
+    StartupProblemView, StateChangeView, VerdictView, WarningView,
 };
 pub use worker::{ChatWorker, Shutdown, WorkerEvents, WorkerPorts};
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use libria_application::ports::EngineDescription;
 use libria_application::queue::StateChange;
 use libria_candle::CandleDescription;
 use libria_hub::{HubCatalog, HubClient, HubDownloader, HubOptions};
@@ -68,6 +67,7 @@ fn start() -> Result<(), StartupError> {
             commands::remove_model,
             commands::search_models,
             commands::list_model_files,
+            commands::check_model_file,
             commands::list_downloads,
             commands::start_download,
             commands::pause_download,
@@ -133,21 +133,23 @@ fn start_worker(app: &App) -> Result<ChatWorker, StartupError> {
         &mut storage.downloads,
     );
     let server = server_program();
-    let gguf_engine = LlamaServerDescription::new(server.clone()).abilities();
+    // Its clones share the chat templates already tried.
+    let gguf_engine = LlamaServerDescription::new(server.clone());
     let pages = HubCatalog::new(client.clone());
     app.manage(Arc::new(Catalogue::new(
         HubCatalog::new(client.clone()),
         MachineMemory,
         downloader(),
         move |repository| pages.page_url(repository),
-        KnownArchitectures {
-            gguf: gguf_engine.clone(),
-            safetensors: CandleDescription::new().abilities(),
+        Engines {
+            gguf: Box::new(gguf_engine.clone()),
+            safetensors: Box::new(CandleDescription::new()),
         },
     )));
     let ports = WorkerPorts {
         engine: Box::new(engines(server)),
-        gguf_engine,
+        gguf_engine: Box::new(gguf_engine),
+        memory: Box::new(MachineMemory),
         repository: Box::new(storage.conversations),
         library: Box::new(storage.library),
         clock: Box::new(SystemClock),

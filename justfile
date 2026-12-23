@@ -54,9 +54,11 @@ test-hub:
 
 # The hub's answers are kept in compat/cache: `just census --offline` judges
 # the same facts again after a change of the code, `--refresh` asks for them
-# again; `--top N` and `--memory-gib N` change the lists' length and the
-# memory (tools/census/README.md). Not part of `ci`: the first run needs the
-# network, for a few minutes. Writes docs/compat/census-<date>.md and .csv.
+# again; `--deep` also reads one file header per GGUF repository, some 2 GB
+# the first time; `--top N` and `--memory-gib N` change the lists'
+# length and the memory (tools/census/README.md). Not part of `ci`: the first
+# run needs the network, for a few minutes. Writes docs/compat/census-<date>.md
+# and .csv.
 # Count how many of the hub's most downloaded models LibrIA can run.
 census *args: engine
     cargo run -p libria-census -- {{args}}

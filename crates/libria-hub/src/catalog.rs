@@ -1,13 +1,19 @@
 use std::time::Duration;
 
 use libria_application::ports::{CatalogError, ModelCatalog, Page, PageCursor, PageRequest};
-use libria_domain::{GitBlobSha1, ModelFile, ModelFormat, RemoteModel, RepositoryId, Sha256};
-use reqwest::header::{HeaderMap, LINK, RETRY_AFTER};
+use libria_domain::{
+    FileHeader, GitBlobSha1, ModelFile, ModelFormat, RemoteFile, RemoteModel, RepositoryFacts,
+    RepositoryId, Sha256,
+};
+use reqwest::StatusCode;
+use reqwest::header::{HeaderMap, LINK, RANGE, RETRY_AFTER};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::client::HubClient;
+use crate::facts::RepositoryDetails;
 use crate::failure::{Failure, describe};
+use crate::header::{Start, read_start};
 
 /// The model catalogue of the Hugging Face hub: the repositories the hub
 /// tags "gguf" and files under a task that writes text, or under none;
@@ -55,7 +61,7 @@ impl HubCatalog {
             query
                 .append_pair("sort", "downloads")
                 .append_pair("limit", &limit.min(MOST_RESULTS_PER_PAGE).to_string());
-            for field in SEARCH_FIELDS {
+            for field in SEARCH_FIELDS.iter().chain(&RepositoryDetails::FIELDS) {
                 query.append_pair("expand", field);
             }
         }
@@ -83,16 +89,7 @@ impl HubCatalog {
         &self,
         url: &reqwest::Url,
     ) -> Result<(Vec<T>, Option<reqwest::Url>), Failure> {
-        let response = self
-            .client
-            .http()
-            .get(url.clone())
-            .send()
-            .await
-            .map_err(|error| Failure::from_http(&error))?;
-        if !response.status().is_success() {
-            return Err(failure_of(response).await);
-        }
+        let response = answer(self.client.http().get(url.clone())).await?;
         let next = next_page(response.headers(), url)?;
         let entries = response
             .json()
@@ -112,7 +109,90 @@ impl HubCatalog {
         }
         Ok(entries)
     }
+
+    /// What the hub says of `repository`, and the names of its files.
+    async fn fetch_details(&self, repository: &RepositoryId) -> Result<HubModel, Failure> {
+        let mut segments = vec!["api", "models"];
+        segments.extend(repository.as_str().split('/'));
+        let mut url = hub_url(self.client.endpoint(), &segments)?;
+        for field in ["siblings"].iter().chain(&RepositoryDetails::FIELDS) {
+            url.query_pairs_mut().append_pair("expand", field);
+        }
+        answer(self.client.http().get(url))
+            .await?
+            .json()
+            .await
+            .map_err(|error| Failure::from_http(&error))
+    }
+
+    /// Adds to `prefix`, the first bytes of the file at `url`, those up to
+    /// its byte `end`, excluded. A server that ignores the range asked sends
+    /// the file from its start: it is not read further than `end` either.
+    async fn fetch_up_to(
+        &self,
+        url: &reqwest::Url,
+        prefix: &mut Vec<u8>,
+        end: u64,
+    ) -> Result<(), Failure> {
+        let range = format!("bytes={}-{}", prefix.len(), end.saturating_sub(1));
+        let request = self.client.http().get(url.clone()).header(RANGE, range);
+        let mut response = answer(request).await?;
+        if response.status() != StatusCode::PARTIAL_CONTENT {
+            prefix.clear();
+        }
+        while (prefix.len() as u64) < end {
+            let piece = response
+                .chunk()
+                .await
+                .map_err(|error| Failure::from_http(&error))?;
+            match piece {
+                Some(piece) => prefix.extend_from_slice(&piece),
+                None => {
+                    return Err(Failure::Network(format!(
+                        "the hub stopped after {} of the {end} bytes asked",
+                        prefix.len()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The header of the file at `url`, of `file_bytes` bytes, or `None`
+    /// when it goes on past [`MOST_HEADER_BYTES`].
+    async fn fetch_header(
+        &self,
+        url: &reqwest::Url,
+        file_bytes: u64,
+    ) -> Result<Option<FileHeader>, Failure> {
+        let mut prefix = Vec::new();
+        let mut end = FIRST_HEADER_BYTES.min(file_bytes);
+        loop {
+            self.fetch_up_to(url, &mut prefix, end).await?;
+            match read_start(&prefix, file_bytes) {
+                Start::Header(header) => return Ok(Some(*header)),
+                Start::Longer(needed) if needed > MOST_HEADER_BYTES => return Ok(None),
+                Start::Longer(needed) => {
+                    // Something follows what is known to be needed: the next
+                    // value, or the tensors.
+                    end = needed
+                        .saturating_add(FIRST_HEADER_BYTES)
+                        .max(end.saturating_mul(2))
+                        .min(MOST_HEADER_BYTES)
+                        .min(file_bytes);
+                }
+            }
+        }
+    }
 }
+
+/// How much of a file is read at first to find its header: enough for most
+/// models without a large vocabulary.
+const FIRST_HEADER_BYTES: u64 = 1024 * 1024;
+
+/// The most read of a file to find its header. The longest seen on the hub
+/// on 2026-12-23 took 15.8 MB (Gemma 4); most chat models' take 5 to 13.
+const MOST_HEADER_BYTES: u64 = 32 * 1024 * 1024;
 
 impl ModelCatalog for HubCatalog {
     /// The search is asked of the hub directly, with the same HTTP client
@@ -151,6 +231,25 @@ impl ModelCatalog for HubCatalog {
     fn list_files(&self, repository: &RepositoryId) -> Result<Vec<ModelFile>, CatalogError> {
         let entries = self.client.block_on(self.fetch_tree(repository))?;
         Ok(entries.into_iter().filter_map(model_file).collect())
+    }
+
+    /// Asked of the hub directly too, as the search is: the same fields,
+    /// for one repository.
+    fn facts(&self, repository: &RepositoryId) -> Result<RepositoryFacts, CatalogError> {
+        let model = self.client.block_on(self.fetch_details(repository))?;
+        Ok(model.details.facts(&model.file_names()))
+    }
+
+    /// Reads the first mebibyte of the file, then twice as much, and so on
+    /// until the header ends, asking each time only for the bytes missing
+    /// (HTTP range requests). Gives up past [`MOST_HEADER_BYTES`], as soon
+    /// as the bytes read tell the header is longer.
+    fn read_header(&self, file: &RemoteFile) -> Result<Option<FileHeader>, CatalogError> {
+        let url = file_url(self.client.endpoint(), file)?;
+        let header = self
+            .client
+            .block_on(self.fetch_header(&url, file.file.size_bytes()))?;
+        Ok(header)
     }
 }
 
@@ -241,6 +340,28 @@ fn tree_url(endpoint: &str, repository: &RepositoryId) -> Result<reqwest::Url, F
     let mut url = hub_url(endpoint, &segments)?;
     url.query_pairs_mut().append_pair("recursive", "true");
     Ok(url)
+}
+
+/// The address `file` is downloaded from.
+fn file_url(endpoint: &str, file: &RemoteFile) -> Result<reqwest::Url, Failure> {
+    let mut segments: Vec<&str> = file.repository.as_str().split('/').collect();
+    segments.extend(["resolve", "main"]);
+    segments.extend(file.file.name().split('/'));
+    hub_url(endpoint, &segments)
+}
+
+/// Sends `request` and gives the hub's answer, or what went wrong when it
+/// is not a success.
+async fn answer(request: reqwest::RequestBuilder) -> Result<reqwest::Response, Failure> {
+    let response = request
+        .send()
+        .await
+        .map_err(|error| Failure::from_http(&error))?;
+    if response.status().is_success() {
+        Ok(response)
+    } else {
+        Err(failure_of(response).await)
+    }
 }
 
 /// The address of the page after `current`, from the `Link` header the
@@ -358,35 +479,49 @@ const TEXT_GENERATION: &str = "text-generation";
 /// images are filed under.
 const TEXT_TASKS: &[&str] = &[TEXT_GENERATION, "image-text-to-text"];
 
-/// The fields of each repository a search asks the hub for, and reads.
+/// The fields of each repository a search asks the hub for, and reads,
+/// besides those that tell its models' facts ([`RepositoryDetails::FIELDS`]).
 const SEARCH_FIELDS: &[&str] = &[
     "downloads",
     "tags",
-    "gated",
     "pipeline_tag",
-    // The configuration names the safetensors model's architecture.
-    "config",
-    // What the hub read in its GGUF files, their architecture among it.
-    "gguf",
+    // The names of its files.
+    "siblings",
 ];
 
 /// The most results the hub gives in one page.
 const MOST_RESULTS_PER_PAGE: usize = 1000;
 
-/// A repository as the hub's search gives it: the fields this catalogue
-/// asks for ([`SEARCH_FIELDS`]). Those that vary in form are kept as JSON,
-/// so that one odd repository does not spoil the whole page.
+/// A repository as the hub gives it: the fields this catalogue asks for
+/// ([`SEARCH_FIELDS`] and [`RepositoryDetails::FIELDS`]).
 #[derive(Debug, Clone, Deserialize)]
 struct HubModel {
     id: String,
     downloads: Option<u64>,
     tags: Option<Vec<String>>,
-    /// `false`, or how access is granted ("auto", "manual").
-    gated: Option<serde_json::Value>,
     /// The task the hub files it under, if any.
     pipeline_tag: Option<String>,
-    config: Option<serde_json::Value>,
-    gguf: Option<serde_json::Value>,
+    siblings: Option<Vec<Sibling>>,
+    #[serde(flatten)]
+    details: RepositoryDetails,
+}
+
+/// A file of a repository, as the hub names it beside the others.
+#[derive(Debug, Clone, Deserialize)]
+struct Sibling {
+    /// Its path in the repository.
+    rfilename: String,
+}
+
+impl HubModel {
+    /// The names of its files; none when the hub did not give them.
+    fn file_names(&self) -> Vec<String> {
+        self.siblings
+            .iter()
+            .flatten()
+            .map(|file| file.rfilename.clone())
+            .collect()
+    }
 }
 
 /// One search of the hub, read from position `at` on: the results the hub
@@ -549,16 +684,14 @@ fn remote_model(model: HubModel) -> Option<RemoteModel> {
             return None;
         }
     };
-    let formats = formats_of(&model);
-    let tags = model.tags.unwrap_or_default();
+    let file_names = model.file_names();
     Some(RemoteModel {
         repository,
-        licence: licence_in(&tags),
-        downloads: model.downloads.unwrap_or(0),
-        gated: is_gated(model.gated.as_ref()),
-        formats,
-        safetensors_architecture: text_in(model.config.as_ref(), "model_type"),
-        gguf_architecture: text_in(model.gguf.as_ref(), "architecture"),
+        licence: licence_in(model.tags.as_deref().unwrap_or_default()),
+        downloads: downloads(&model),
+        formats: formats_of(&model),
+        facts: model.details.facts(&file_names),
+        file_names,
     })
 }
 
@@ -576,28 +709,11 @@ fn formats_of(model: &HubModel) -> Vec<ModelFormat> {
     formats
 }
 
-/// The text under `key` in `object`, if the hub gave it: the architecture
-/// a repository's configuration names (`model_type`), or the one the hub
-/// read in its GGUF files (`architecture`).
-fn text_in(object: Option<&serde_json::Value>, key: &str) -> Option<String> {
-    object?.get(key)?.as_str().map(str::to_owned)
-}
-
 /// The licence the hub lists among a repository's tags ("license:mit").
 fn licence_in(tags: &[String]) -> Option<String> {
     tags.iter()
         .find_map(|tag| tag.strip_prefix("license:"))
         .map(str::to_owned)
-}
-
-/// Whether the hub's `gated` field says users need approval: it is `false`,
-/// or how access is granted ("auto", "manual").
-fn is_gated(gated: Option<&serde_json::Value>) -> bool {
-    match gated {
-        Some(serde_json::Value::Bool(gated)) => *gated,
-        Some(serde_json::Value::String(_)) => true,
-        _ => false,
-    }
 }
 
 #[cfg(test)]
@@ -628,32 +744,6 @@ mod tests {
 
         assert_eq!(licence_in(&tags).as_deref(), Some("apache-2.0"));
         assert_eq!(licence_in(&["gguf".to_owned()]), None);
-    }
-
-    #[test]
-    fn a_repository_is_gated_when_access_is_granted_some_way() {
-        assert!(is_gated(Some(&json!("manual"))));
-        assert!(is_gated(Some(&json!("auto"))));
-        assert!(is_gated(Some(&json!(true))));
-        assert!(!is_gated(Some(&json!(false))));
-        assert!(!is_gated(None));
-    }
-
-    #[test]
-    fn the_architectures_are_those_the_configuration_and_the_gguf_files_name() {
-        let config = json!({ "model_type": "qwen3_5", "architectures": ["Qwen3_5ForCausalLM"] });
-        let gguf = json!({ "total": 27_000_000_000_u64, "architecture": "qwen35" });
-
-        assert_eq!(
-            text_in(Some(&config), "model_type").as_deref(),
-            Some("qwen3_5")
-        );
-        assert_eq!(
-            text_in(Some(&gguf), "architecture").as_deref(),
-            Some("qwen35")
-        );
-        assert_eq!(text_in(Some(&json!({ "total": 1 })), "architecture"), None);
-        assert_eq!(text_in(None, "architecture"), None);
     }
 
     /// A search result, with `tags`, downloaded `downloads` times, filed

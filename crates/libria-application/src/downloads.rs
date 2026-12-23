@@ -53,8 +53,18 @@ pub enum DownloadState {
     /// resumed or cancelled.
     Paused,
     /// It stopped on an error. What arrived is kept on disk, except a file
-    /// that turned out damaged; resuming it tries again.
+    /// that turned out damaged; resuming it tries again. Unless the model
+    /// cannot be run ([`ApplicationError::Unusable`]): nothing is kept then,
+    /// and it is only there to say why, until the user removes it.
     Failed(ApplicationError),
+}
+
+impl DownloadState {
+    /// Whether the download was stopped for good, its model being one that
+    /// LibrIA cannot run: trying again would end the same way.
+    pub fn is_refused(&self) -> bool {
+        matches!(self, Self::Failed(ApplicationError::Unusable(_)))
+    }
 }
 
 /// One download the user asked for, as the screen shows it.
@@ -273,14 +283,15 @@ impl DownloadQueue {
 
     /// Queues the paused or failed download of `key` again; it continues
     /// from what arrived before. Does nothing to one queued or
-    /// downloading.
+    /// downloading, nor to one whose model cannot be run.
     pub fn resume(&mut self, key: &DownloadKey) {
         if let Some(index) = self.index_of(key) {
             let download = &mut self.entries[index].download;
             if matches!(
                 download.state,
                 DownloadState::Paused | DownloadState::Failed(_)
-            ) {
+            ) && !download.state.is_refused()
+            {
                 download.state = DownloadState::Queued;
                 self.changed = true;
             }
@@ -420,7 +431,8 @@ impl DownloadQueue {
     /// Notes that the download `id` has stopped, as `ended` says (`Err`
     /// for a failure). A complete or cancelled download leaves the queue;
     /// a paused one stays paused, unless resumed meanwhile; a failed one
-    /// shows its error.
+    /// shows its error. One whose model cannot be run has nothing on disk
+    /// any more, and is not to be kept for the app's next start.
     pub(crate) fn finish(&mut self, id: DownloadId, ended: &Result<Ended, ApplicationError>) {
         if self
             .running
@@ -445,7 +457,13 @@ impl DownloadQueue {
                     download.state = DownloadState::Paused;
                 }
             }
-            Err(error) => download.state = DownloadState::Failed(error.clone()),
+            Err(error) => {
+                download.state = DownloadState::Failed(error.clone());
+                if download.state.is_refused() {
+                    download.progress = DownloadProgress::none(download.progress.total_bytes());
+                    self.requests_changed = true;
+                }
+            }
         }
         self.changed = true;
     }

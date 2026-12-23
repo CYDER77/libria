@@ -13,6 +13,7 @@ import {
   type FileChoice,
   type ModelFormat,
   type RemoteModelView,
+  type SetAsideFile,
 } from '../api'
 import type { Backend } from '../backend'
 
@@ -27,6 +28,8 @@ export interface OpenedRepository {
   model: RemoteModelView
   /** Null until listed, or when the listing failed. */
   files: FileChoice[] | null
+  /** What cannot be downloaded as a model, with why; empty until listed. */
+  setAside: SetAsideFile[]
   /** The memory the hints are for; null until listed, or when the system did not say. */
   availableMemory: number | null
   /** Why the listing failed. */
@@ -192,7 +195,8 @@ export class CatalogueSearch {
   async open(model: RemoteModelView): Promise<void> {
     this.#listings += 1
     const listing = this.#listings
-    this.#opened = { model, files: null, availableMemory: null, error: null }
+    const nothing = { model, files: null, setAside: [], availableMemory: null, error: null }
+    this.#opened = nothing
     try {
       const listed = await this.#backend.listModelFiles(model.repository)
       if (listing === this.#listings) {
@@ -200,7 +204,7 @@ export class CatalogueSearch {
       }
     } catch (rejection) {
       if (listing === this.#listings) {
-        this.#opened = { model, files: null, availableMemory: null, error: errorCode(rejection) }
+        this.#opened = { ...nothing, error: errorCode(rejection) }
       }
     }
   }

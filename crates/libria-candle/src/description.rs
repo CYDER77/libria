@@ -46,14 +46,15 @@ impl EngineDescription for CandleDescription {
 
     /// Whether minijinja, set up as the engine sets it up, compiles the
     /// template and lays out a one-message conversation with it: the check
-    /// the engine makes when the model loads.
-    fn accepts_chat_template(&self, template: &ChatTemplate) -> bool {
-        JinjaTemplate::from_source(
+    /// the engine makes when the model loads. It never lacks anything to try
+    /// it.
+    fn accepts_chat_template(&self, template: &ChatTemplate) -> Option<bool> {
+        let compiled = JinjaTemplate::from_source(
             template.source().to_owned(),
             template.bos_token().map(str::to_owned),
             template.eos_token().map(str::to_owned),
-        )
-        .is_ok()
+        );
+        Some(compiled.is_ok())
     }
 }
 
@@ -75,7 +76,7 @@ mod tests {
     }
 
     fn accepts(template: ChatTemplate) -> bool {
-        CandleDescription::new().accepts_chat_template(&template)
+        CandleDescription::new().accepts_chat_template(&template) == Some(true)
     }
 
     /// The version of candle-core this crate is built with, as `cargo

@@ -21,7 +21,7 @@ pub fn search_models(
 mod tests {
     use std::num::NonZeroUsize;
 
-    use libria_domain::RepositoryId;
+    use libria_domain::{RepositoryFacts, RepositoryId};
 
     use super::*;
     use crate::fakes::FakeModelCatalog;
@@ -32,10 +32,9 @@ mod tests {
             repository: RepositoryId::new(id).unwrap(),
             licence: Some("apache-2.0".to_owned()),
             downloads: 1_000,
-            gated: false,
             formats: vec![ModelFormat::Gguf],
-            safetensors_architecture: None,
-            gguf_architecture: None,
+            file_names: Vec::new(),
+            facts: RepositoryFacts::default(),
         }
     }
 

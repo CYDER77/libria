@@ -15,7 +15,10 @@ use std::ops::ControlFlow;
 use libria_application::ports::{
     DownloadError, DownloadOutcome, ModelCatalog, ModelDownloader, PageRequest,
 };
-use libria_domain::{Checksum, ModelFile, ModelFormat, RemoteFile, RepositoryId, Sha256};
+use libria_domain::{
+    CatalogTemplate, Checksum, DownloadProgress, FileHeader, ModelFile, ModelFormat, RemoteFile,
+    RepositoryId, Sha256,
+};
 use libria_hub::{HubCatalog, HubClient, HubDownloader, HubOptions};
 use tempfile::TempDir;
 
@@ -56,7 +59,8 @@ fn a_search_finds_the_repository_with_its_gated_status() {
         .iter()
         .find(|model| model.repository == repository())
         .expect("the repository is not among the results");
-    assert!(!model.gated);
+    assert!(!model.facts.gated);
+    assert!(model.file_names.contains(&FILE.to_owned()));
     assert!(model.offers(ModelFormat::Gguf));
 }
 
@@ -134,6 +138,40 @@ fn a_safetensors_search_finds_a_text_model_with_its_architecture() {
 
 #[test]
 #[ignore = "needs the network: run with `just test-hub`"]
+fn the_facts_of_a_repository_come_with_its_chat_template() {
+    let catalog = HubCatalog::new(client());
+
+    let facts = catalog
+        .facts(&RepositoryId::new(SAFETENSORS_REPOSITORY).unwrap())
+        .unwrap();
+
+    assert_eq!(facts.safetensors.architecture.as_deref(), Some("qwen2"));
+    assert_eq!(
+        facts.safetensors.tensor_types,
+        Some(vec!["BF16".to_owned()])
+    );
+    let CatalogTemplate::Present(template) = facts.safetensors.chat_template else {
+        panic!("no chat template: {facts:?}");
+    };
+    assert!(template.source().contains("<|im_start|>"));
+}
+
+#[test]
+#[ignore = "needs the network: run with `just test-hub`"]
+fn the_header_of_a_file_is_read_through_the_hub_s_download_servers() {
+    let catalog = HubCatalog::new(client());
+
+    let header = catalog.read_header(&remote_file(FILE)).unwrap();
+
+    let Some(FileHeader::Read(facts)) = header else {
+        panic!("expected a whole header, got {header:?}");
+    };
+    assert_eq!(facts.architecture.as_deref(), Some("llama"));
+    assert!(facts.holds_layers);
+}
+
+#[test]
+#[ignore = "needs the network: run with `just test-hub`"]
 fn a_small_file_kept_in_git_is_downloaded_and_matches_its_git_blob_id() {
     let catalog = HubCatalog::new(client());
     let repository = RepositoryId::new(SAFETENSORS_REPOSITORY).unwrap();
@@ -151,7 +189,7 @@ fn a_small_file_kept_in_git_is_downloaded_and_matches_its_git_blob_id() {
         file: config,
     };
 
-    let result = downloader.download(&file, &mut |_| ControlFlow::Continue(()));
+    let result = downloader.download(&file, &mut |_: DownloadProgress| ControlFlow::Continue(()));
 
     let Ok(DownloadOutcome::Complete(downloaded)) = result else {
         panic!("expected a complete download, got {result:?}");
@@ -183,7 +221,7 @@ fn a_file_is_downloaded_resumed_and_checked() {
     // Stops once the first bytes arrived: the reports before them only
     // ask, while the hub has not answered yet.
     let cancelled = downloader
-        .download(&file, &mut |progress| {
+        .download(&file, &mut |progress: DownloadProgress| {
             if progress.downloaded_bytes() == 0 {
                 ControlFlow::Continue(())
             } else {
@@ -196,7 +234,7 @@ fn a_file_is_downloaded_resumed_and_checked() {
     assert!(kept > 0);
 
     let mut least_reported = u64::MAX;
-    let result = downloader.download(&file, &mut |progress| {
+    let result = downloader.download(&file, &mut |progress: DownloadProgress| {
         least_reported = least_reported.min(progress.downloaded_bytes());
         ControlFlow::Continue(())
     });

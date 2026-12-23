@@ -46,7 +46,7 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
      │                        │                          │ job ▲ progress, end
      │                        │                          ▼     │
      │                        │                     transfer thread (downloader)
-     │                        └──▶ Catalogue, on the blocking pool (search, list files)
+     │                        └──▶ Catalogue, on the blocking pool (search, list and check files)
      ├──── Channel<String>: the reply's chunks, in order, to the message that asked ◀── engine
      └──── events: "generation-state", "downloads", "library" ◀── coordinator
 ```
@@ -88,9 +88,14 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
 - **The catalogue** (`Catalogue`, in `catalogue.rs`) searches Hugging
   Face and lists a repository's files on Tauri's thread pool for
   blocking work, never on the coordinator: the network may take seconds.
-  Each file says whether it fits in the memory the computer has to spare
-  when the list is made (`sysinfo`, in `system.rs`), and how many bytes
-  an earlier download left of it.
+  Each repository and each file comes with a verdict, the domain's: usable,
+  usable with warnings, unusable with its reason, or not judged when the hub
+  does not say enough. It is judged by the description of the engine that
+  would run it (`Engines`), against the computer's whole memory; each file
+  also says whether it fits in the memory to spare when the list is made
+  (`sysinfo`, in `system.rs`), and how many bytes an earlier download left
+  of it. `check_model_file` reads the header of the one file the user
+  chose, when its verdict is "not judged": a few megabytes, 32 MiB at most.
 - **Online only when asked.** One Hugging Face client (`HubClient`),
   shared by the catalogue and the downloaders, is set up at start-up but
   sends nothing until the user opens Discover or resumes a download.
@@ -103,7 +108,10 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
   the environment, which can be changed safely only before any thread
   starts.
 - **Downloads** go one at a time, first asked first fetched; each one is
-  `queued`, `downloading`, `paused` or `failed`. The transfer thread
+  `queued`, `downloading`, `paused`, `failed` or `refused`. The transfer
+  thread checks a GGUF file's header as soon as its first bytes hold it:
+  when the model cannot be run on this computer, the download stops
+  (`refused`, with its reason) and what arrived is deleted. The thread
   reports the progress at most four times a second (`pacing.rs`), and
   the coordinator pushes the whole list to the page as the `downloads`
   event after each change. Pausing keeps the partial file, which
@@ -185,6 +193,7 @@ of the model's main file in it.
 | `remove_model`        | `path`: string, of a model of the library             | nothing                         |
 | `search_models`       | `text`: string, `format`: `gguf`, `safetensors` or null, `after`: the previous page's `next` | a page of repositories |
 | `list_model_files`    | `repository`: string                                  | the repository's models         |
+| `check_model_file`    | `file`: as for `start_download`                       | a verdict                       |
 | `list_downloads`      | none                                                  | the downloads not ended         |
 | `start_download`      | `file`: `{ repository, format, files, licence }`      | nothing, at once                |
 | `pause_download`      | `repository`, `file`                                  | nothing, at once                |
@@ -206,20 +215,26 @@ model of the library is `{ path, name, format, sizeBytes, addedAt,
 missing, origin }`, `name` being its file's or folder's, `format` `gguf`
 or `safetensors`, and `origin` either `{ kind: "downloaded", repository,
 file, licence }` or `{ kind: "imported" }`. A page of repositories is `{
-models: [{ repository, author, name, licence, downloads, gated, formats,
-architectures, pageUrl }], next }`, `architectures` holding `{ format,
-name, support }` for each format whose architecture the catalogue names,
-`support` being `supported`, `unsupported` (no engine of this version
-runs it) or `not_chat` (llama.cpp knows it, but it is no chat model); a
+models: [{ repository, author, name, licence, downloads, gated, offers,
+pageUrl }], next }`, `offers` holding `{ format, architecture, verdict }`
+for each format. A verdict is `{ kind: "usable", warnings }` (`warnings`
+being some of `coarse_quantization`, `reasoning_model` and
+`tight_memory`), `{ kind: "unusable", reason }` or `{ kind:
+"not_judged" }`, and a reason `{ code, name, neededBytes, availableBytes
+}`: an error code below, what it names (an architecture, a file, a
+type) and the memory it lacks, each null when there is none. A
 repository's models are `{ availableMemory,
 files: [{ name, format, sizeBytes, quantization, unquantized,
-memoryFit, memoryNeeded, partialBytes, files }] }`, `memoryFit` being
+memoryFit, memoryNeeded, partialBytes, verdict, files }], setAside: [{
+name, sizeBytes, reason }] }`, `setAside` being the files that make no
+model LibrIA can download (companions, split models), `memoryFit`
 `fits`, `tight`, `too_large` or null when the memory is unknown, and
 `files` the model's files, `{ name, sizeBytes, checksum: { kind:
 "sha256" | "git_blob_sha1", hex } }`, which `start_download` sends
 back. A download is `{ repository, file, format, fileCount, sizeBytes,
-downloadedBytes, licence, state, failure }`, `failure` being `{ code,
-neededBytes, availableBytes, retryAfterSeconds }` once it failed.
+downloadedBytes, licence, state, failure, refusal }`, `failure` being `{
+code, neededBytes, availableBytes, retryAfterSeconds }` once it failed,
+and `refusal` the reason once it was `refused`.
 A start-up problem is `{ problem, path }`, where `problem` is
 `data_folder` or `database` and `path` the folder or file concerned; no
 other command works then. `src/lib/api.ts` wraps the commands with
@@ -239,7 +254,10 @@ library. `onGenerationStateChange`, `onDownloadsChange` and
 A failed command rejects with a stable code, never a text: `empty_message`,
 `invalid_model_path`, `model_not_found`, `unsupported_format`,
 `no_model_loaded`, `context_too_long`, `missing_chat_template`,
-`unsupported_chat_template`, `empty_reply`, `busy`, `model_in_use`,
+`unsupported_chat_template`, `incomplete_model`, `split_model`,
+`damaged_file`, `companion_file`, `not_chat_model`, `missing_model_file`,
+`unsupported_architecture`, `unsupported_quantization`,
+`not_enough_memory`, `empty_reply`, `busy`, `model_in_use`,
 `conversation_not_found`, `storage_failure`, `model_not_in_library`,
 `library_failure`, `empty_title`, `title_too_long`, `engine_failure`,
 `engine_stopped`, `model_loaded`, `offline`, `timed_out`,
@@ -340,6 +358,7 @@ src/
     models/format.ts       sizes, speeds, durations, counts, per language
     models/rate.ts         a download's speed and time left
     models/failure.ts      why a download failed, with its numbers
+    models/verdict.ts      a verdict in words: its reason, its warnings
     layout.svelte.ts       whether the sidebar shows, on any width
     shortcuts.ts           the keyboard shortcuts
     storage.ts             what the page remembers between two runs
@@ -398,29 +417,35 @@ src/
   latest answer; an empty field lists the most downloaded repositories.
   Only models that write text are listed: speech, image, video and
   embedding repositories are left out. Each shows its formats and
-  architecture, marked "not supported yet" when no engine of this
-  version runs it (an architecture newer than the pinned llama.cpp, or
-  one candle does not run), or "not a chat model" when llama.cpp knows
-  it but LibrIA cannot chat with it (embeddings, voices, drafts for
-  another model…). Nothing is marked when the hub does not name the
-  architecture. A repository lists its models, smallest
+  architecture. One LibrIA can use in no format is greyed, with the
+  reason (its architecture, a split model, restricted access…), and still
+  opens; one the hub does not say enough of has a "Not checked" badge. A
+  repository lists the models LibrIA can use, or may, smallest
   first: each GGUF file, and its safetensors model as one choice named
   after the repository, with their format, quantization (or
   "Unquantized"), size, number of files, a hint against the free memory
   ("Fits in memory", "Tight", "Too large"), and what each can do now.
-  An unquantized model too large for the free memory gets a warning
-  with the memory it needs, a model LibrIA cannot chat with another; a note
+  The warnings of a model's verdict (coarse quantization, reasoning
+  model) are written under it, and an unquantized model too large for the
+  free memory gets one with the memory it needs; a note
   says a safetensors model runs about four times slower than a
-  quantized GGUF file.
-- **Licence first.** Every download, resumed ones included, opens a
-  dialog with the model (and the warnings above, again), the
+  quantized GGUF file. The files LibrIA cannot use come after, greyed,
+  each with its reason: folded away when there are more than five.
+- **Checked, then the licence.** Every download, resumed ones included,
+  opens a dialog. When the hub did not say enough to judge the file, the
+  dialog first checks it ("Checking the file…", a second or two): one that
+  cannot be used shows its reason and only Close. A file still not judged
+  (its header is too long, or could not be read) can be downloaded: the
+  dialog says it will be checked as it arrives.
+- **The licence** dialog shows the model (and the warnings above, again), the
   repository's licence and a link to its page,
   the reminder that LibrIA's licence does not cover models, and a box to
   tick before Download can be clicked. A repository with restricted
   access is warned about: without a Hugging Face account, its download
   is likely refused.
 - **My models** lists the downloads (progress, speed, time left, pause,
-  resume, retry, cancel without confirmation) and the models on the
+  resume, retry, cancel without confirmation; one stopped because the
+  file cannot be used says why, and can only be removed) and the models on the
   computer: format, size, origin, licence, "In use", "Not found". Use
   loads a model and goes back to the chat; Remove asks first, saying
   whether its files will be deleted; Import adds a GGUF file, or a

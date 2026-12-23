@@ -144,8 +144,10 @@ fn split_level(line: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    use std::sync::OnceLock;
 
-    use tracing::Level;
+    use tracing::subscriber::NoSubscriber;
+    use tracing::{Dispatch, Level};
     use tracing_subscriber::fmt::MakeWriter;
 
     use super::*;
@@ -181,9 +183,27 @@ mod tests {
         }
     }
 
+    /// Has `tracing` ask every subscriber whether a line is wanted.
+    ///
+    /// It asks once per line of code, for the whole program, and remembers
+    /// the answer. While there is only one subscriber, it asks that of the
+    /// thread that meets the line first: another test's thread, which has
+    /// none, would answer "never" for every test. With a second subscriber,
+    /// kept for good, it asks them all, wherever the line is met.
+    fn keep_a_second_subscriber() {
+        static SECOND: OnceLock<Dispatch> = OnceLock::new();
+        SECOND.get_or_init(|| Dispatch::new(NoSubscriber::default()));
+    }
+
     /// Follows `output` to its end; what the app's log shows, and the lines
     /// kept.
     fn follow(output: &str) -> (Vec<String>, LastLines) {
+        follow_after(|| {}, output)
+    }
+
+    /// The same, once `before` has run with the app's log in place.
+    fn follow_after(before: impl FnOnce(), output: &str) -> (Vec<String>, LastLines) {
+        keep_a_second_subscriber();
         let captured = Captured::default();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(Level::TRACE)
@@ -193,6 +213,7 @@ mod tests {
             .finish();
         let output = io::Cursor::new(output.to_owned().into_bytes());
         let last_lines = tracing::subscriber::with_default(subscriber, || {
+            before();
             ServerLog::follow(output).unwrap().last_lines()
         });
         (captured.lines(), last_lines)
@@ -218,6 +239,24 @@ mod tests {
                 "INFO llama_server: ggml/src/ggml.c:1: GGML_ASSERT(false) failed",
             ]
         );
+    }
+
+    #[test]
+    fn a_thread_without_a_log_does_not_silence_the_others() {
+        // Another test meets a line of the log first. Asking `tracing` again
+        // makes it so even when a line was met before this test.
+        let elsewhere = || {
+            let other_test = thread::spawn(|| {
+                let output = io::Cursor::new("0.00.000.001 I srv    init: starting\n");
+                ServerLog::follow(output).unwrap().last_lines();
+                tracing::callsite::rebuild_interest_cache();
+            });
+            other_test.join().unwrap();
+        };
+
+        let (lines, _) = follow_after(elsewhere, "0.00.007.152 I srv    load_model: loading\n");
+
+        assert_eq!(lines, ["INFO llama_server: srv    load_model: loading"]);
     }
 
     #[test]

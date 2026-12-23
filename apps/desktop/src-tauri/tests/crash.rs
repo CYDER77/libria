@@ -13,7 +13,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::{BufRead, BufReader, Write};
-use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -24,9 +23,11 @@ use libria_application::fakes::{
     FakeClock, FakeDownloadList, FakeEngine, FakeEngineDescription, FakeIdGenerator,
     FakeModelDownloader, FakeModelLibrary, FakeSystemMemory, gguf_abilities,
 };
-use libria_application::ports::{InferenceEngine, InferenceError};
+use libria_application::ports::{
+    InferenceEngine, InferenceError, NextStep, OnChunk, StopReason, ThinkingControls,
+};
 use libria_desktop::{ChatWorker, MessageView, RoleView, WorkerEvents, WorkerPorts};
-use libria_domain::{ConversationId, GenerationParams, Message, ModelDescriptor};
+use libria_domain::{ConversationId, GenerationParams, Message, ModelDescriptor, ReplyPart};
 use libria_store::SqliteConversationRepository;
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -63,16 +64,20 @@ impl InferenceEngine for EndlessEngine {
         None
     }
 
+    fn thinking_controls(&self) -> ThinkingControls {
+        ThinkingControls::default()
+    }
+
     fn generate(
         &mut self,
         _messages: &[Message],
         _params: GenerationParams,
-        on_chunk: &mut dyn FnMut(&str) -> ControlFlow<()>,
-    ) -> Result<(), InferenceError> {
-        while on_chunk("word ").is_continue() {
+        on_chunk: &mut OnChunk<'_>,
+    ) -> Result<StopReason, InferenceError> {
+        while on_chunk(ReplyPart::Answer, "word ") != NextStep::Stop {
             thread::sleep(Duration::from_millis(1));
         }
-        Ok(())
+        Ok(StopReason::Cancelled)
     }
 }
 
@@ -97,7 +102,8 @@ fn user(text: &str) -> MessageView {
     MessageView {
         role: RoleView::User,
         text: text.to_owned(),
-        interrupted: false,
+        reasoning: None,
+        interruption: None,
     }
 }
 
@@ -109,11 +115,11 @@ fn user(text: &str) -> MessageView {
 fn app_writing_an_endless_reply() {
     let database = PathBuf::from(env::var_os(DATABASE_VARIABLE).expect("started by the parent"));
     let app = worker(EndlessEngine, &database);
-    let created = app.create_conversation().unwrap();
+    let created = app.create_conversation(true).unwrap();
     let id = ConversationId::from_uuid(Uuid::parse_str(&created.id).unwrap());
     let mut told = false;
 
-    let _ = app.send_message(id, "Tell me a story".to_owned(), move |_| {
+    let _ = app.send_message(id, "Tell me a story".to_owned(), move |_, _| {
         if !told {
             told = true;
             println!("{WRITING}");
@@ -168,7 +174,7 @@ fn a_kill_during_a_reply_loses_only_that_reply() {
         app.open_conversation(id).unwrap().messages,
         [user("Tell me a story")]
     );
-    app.send_message(id, "Are you there?".to_owned(), |_| {})
+    app.send_message(id, "Are you there?".to_owned(), |_, _| {})
         .unwrap();
     let texts: Vec<String> = app
         .open_conversation(id)

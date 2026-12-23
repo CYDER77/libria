@@ -10,27 +10,32 @@
 mod common;
 
 use std::io::{BufRead, BufReader};
-use std::ops::ControlFlow;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
-use common::{FakeInstall, ScriptedModel, ask, eventually, impatient, question, runs};
+use common::{FakeInstall, ScriptedModel, ask, eventually, impatient, question, reply_to, runs};
 use libria_application::fakes::FakeSystemMemory;
-use libria_application::ports::{InferenceEngine, InferenceError};
-use libria_domain::{GenerationParams, ModelDescriptor, ModelFormat, Reason, Temperature};
+use libria_application::ports::{
+    InferenceEngine, InferenceError, NextStep, StopReason, ThinkingControls,
+};
+use libria_domain::{
+    GenerationParams, Interruption, MaxTokens, Message, ModelDescriptor, ModelFormat, Reason,
+    Reply, ReplyPart, Role, Temperature,
+};
 use libria_gguf::test_support::GgufBytes;
 use libria_llama_server::{LlamaServerEngine, LlamaServerSettings};
 use serde_json::{Value, json};
 
 /// An event that carries a piece of the answer.
 fn content(text: &str) -> Value {
-    json!({ "event": { "choices": [{ "delta": { "content": text } }] } })
+    json!({ "event": { "id": "chatcmpl-fake", "choices": [{ "delta": { "content": text } }] } })
 }
 
 /// An event that carries a piece of the reasoning.
 fn reasoning(text: &str) -> Value {
-    json!({ "event": { "choices": [{ "delta": { "reasoning_content": text } }] } })
+    let delta = json!({ "reasoning_content": text });
+    json!({ "event": { "id": "chatcmpl-fake", "choices": [{ "delta": delta }] } })
 }
 
 fn done() -> Value {
@@ -75,7 +80,7 @@ fn a_model_is_loaded_once_the_server_says_it_is_ready() {
 
     assert!(asked.elapsed() >= Duration::from_millis(300));
     assert!(runs(model.pid()));
-    assert_eq!(ask(&mut engine).0, Ok(()));
+    assert!(ask(&mut engine).0.is_ok());
 }
 
 #[test]
@@ -87,7 +92,7 @@ fn each_server_has_a_key_and_a_port_of_its_own() {
     for _ in 0..2 {
         engine.load_model(&model.descriptor()).unwrap();
         // The fake refuses a request without the key, as the real one does.
-        assert_eq!(ask(&mut engine).0, Ok(()));
+        assert!(ask(&mut engine).0.is_ok());
     }
 
     let starts = model.starts();
@@ -209,7 +214,7 @@ fn a_model_refused_by_its_header_leaves_the_one_before_running() {
         Err(Reason::UnknownTensorType("145".to_owned()).into())
     );
     assert_eq!(engine.loaded_model(), Some(&loaded.descriptor()));
-    assert_eq!(ask(&mut engine).0, Ok(()));
+    assert!(ask(&mut engine).0.is_ok());
     assert_eq!(loaded.starts().len(), 1);
 }
 
@@ -438,9 +443,9 @@ fn each_piece_is_handed_over_as_soon_as_it_is_written() {
 
     let asked = Instant::now();
     let mut received = Vec::new();
-    let mut note = |chunk: &str| {
+    let mut note = |_: ReplyPart, chunk: &str| {
         received.push((chunk.to_owned(), asked.elapsed()));
-        ControlFlow::Continue(())
+        NextStep::GoOn
     };
     engine
         .generate(&question("Hi"), GenerationParams::default(), &mut note)
@@ -454,7 +459,7 @@ fn each_piece_is_handed_over_as_soon_as_it_is_written() {
 }
 
 #[test]
-fn the_reasoning_comes_between_tags_in_as_many_pieces_as_written() {
+fn each_piece_comes_with_the_part_of_the_reply_it_belongs_to() {
     let install = FakeInstall::new();
     let reply = json!([
         reasoning("Ea"),
@@ -465,10 +470,21 @@ fn the_reasoning_comes_between_tags_in_as_many_pieces_as_written() {
     ]);
     let (mut engine, _) = replying(&install, LlamaServerSettings::default(), &reply);
 
-    let (outcome, chunks) = ask(&mut engine);
+    let (outcome, pieces) = reply_to(
+        &mut engine,
+        &question("Capital of France?"),
+        GenerationParams::default(),
+        |_| NextStep::GoOn,
+    );
 
-    assert_eq!(outcome, Ok(()));
-    assert_eq!(chunks, ["<think>\nEa", "sy.", "\n</think>\n\nParis", "."]);
+    assert_eq!(outcome, Ok(StopReason::Finished));
+    let expected = [
+        (ReplyPart::Reasoning, "Ea"),
+        (ReplyPart::Reasoning, "sy."),
+        (ReplyPart::Answer, "Paris"),
+        (ReplyPart::Answer, "."),
+    ];
+    assert_eq!(pieces, expected.map(|(part, text)| (part, text.to_owned())));
 }
 
 #[test]
@@ -481,9 +497,8 @@ fn only_the_sampling_the_user_chose_is_sent() {
     };
 
     for params in [GenerationParams::default(), chosen] {
-        let mut go_on = |_: &str| ControlFlow::Continue(());
-        engine
-            .generate(&question("Hi"), params, &mut go_on)
+        reply_to(&mut engine, &question("Hi"), params, |_| NextStep::GoOn)
+            .0
             .unwrap();
     }
 
@@ -505,23 +520,266 @@ fn a_reply_the_user_stops_is_stopped_in_the_server_too() {
     let outcome = engine.generate(
         &question("Write a long story"),
         GenerationParams::default(),
-        &mut |_| {
+        &mut |_, _| {
             count += 1;
             if count < 3 {
-                ControlFlow::Continue(())
+                NextStep::GoOn
             } else {
-                ControlFlow::Break(())
+                NextStep::Stop
             }
         },
     );
 
-    assert_eq!((outcome, count), (Ok(()), 3));
+    assert_eq!((outcome, count), (Ok(StopReason::Cancelled), 3));
     eventually("the server sees that the connection is closed", || {
         model.journal().contains(&json!("disconnected"))
     });
     // The server is there for the next reply.
     assert_eq!(engine.loaded_model(), Some(&model.descriptor()));
-    assert_eq!(ask(&mut engine).0, Ok(()));
+    assert!(ask(&mut engine).0.is_ok());
+}
+
+// ----- Reasoning --------------------------------------------------------
+
+/// A reply that thought `reasoning` before it answered.
+fn thought(reasoning: &str, answer: &str, interruption: Option<Interruption>) -> Message {
+    let reply = Reply {
+        reasoning: reasoning.to_owned(),
+        answer: answer.to_owned(),
+    };
+    Message::reply(reply, interruption).unwrap()
+}
+
+/// A question, a reply that thought, and another question.
+fn second_turn() -> Vec<Message> {
+    let user = |text: &str| Message::new(Role::User, text).unwrap();
+    vec![
+        user("Capital of France?"),
+        thought("Easy enough.", "Paris.", None),
+        user("Of Spain?"),
+    ]
+}
+
+/// An engine with a model that behaves as `script` says, which answers "Hi".
+fn thinker(install: &FakeInstall, mut script: Value) -> (LlamaServerEngine, ScriptedModel) {
+    script["reply"] = json!([content("Hi"), done()]);
+    let model = install.model_with(&script);
+    let mut engine = install.engine(LlamaServerSettings::default());
+    engine.load_model(&model.descriptor()).unwrap();
+    (engine, model)
+}
+
+/// The body of the request made for the reply to `messages`.
+fn request_for(
+    (engine, model): (&mut LlamaServerEngine, &ScriptedModel),
+    messages: &[Message],
+    params: GenerationParams,
+) -> Value {
+    reply_to(engine, messages, params, |_| NextStep::GoOn)
+        .0
+        .unwrap();
+    model.requests().pop().unwrap()
+}
+
+#[test]
+fn an_earlier_reasoning_goes_back_only_to_a_template_that_reads_it() {
+    for (rereads, expected) in [(true, json!("Easy enough.")), (false, Value::Null)] {
+        let install = FakeInstall::new();
+        let (mut engine, model) = thinker(&install, json!({ "rereads_reasoning": rereads }));
+
+        let body = request_for(
+            (&mut engine, &model),
+            &second_turn(),
+            GenerationParams::default(),
+        );
+
+        let reply = &body["messages"][1];
+        assert_eq!(reply["content"], "Paris.");
+        assert_eq!(reply["reasoning_content"], expected, "rereads: {rereads}");
+    }
+}
+
+#[test]
+fn an_earlier_reasoning_is_left_out_when_the_reply_would_lack_room() {
+    let install = FakeInstall::new();
+    let (mut engine, model) = thinker(&install, json!({ "rereads_reasoning": true }));
+    // Eight words with the reasoning, in a window of 4,096.
+    let at_most = |max_tokens: u32| GenerationParams {
+        max_tokens: MaxTokens::new(max_tokens).unwrap(),
+        ..GenerationParams::default()
+    };
+    let mut reasoning_sent = |max_tokens: u32| {
+        let engine = (&mut engine, &model);
+        let body = request_for(engine, &second_turn(), at_most(max_tokens));
+        body["messages"][1]["reasoning_content"].clone()
+    };
+
+    assert_eq!(reasoning_sent(4_088), json!("Easy enough."));
+    assert_eq!(reasoning_sent(4_089), Value::Null);
+}
+
+#[test]
+fn a_model_that_can_be_told_not_to_think_is_told_what_the_user_chose() {
+    let install = FakeInstall::new();
+    let (mut engine, model) = thinker(&install, json!({ "obeys_thinking": true }));
+
+    assert!(engine.thinking_controls().can_be_turned_off);
+    for thinking in [true, false] {
+        let params = GenerationParams {
+            thinking,
+            ..GenerationParams::default()
+        };
+        let body = request_for((&mut engine, &model), &question("Hi"), params);
+        assert_eq!(
+            body["chat_template_kwargs"],
+            json!({ "enable_thinking": thinking })
+        );
+    }
+}
+
+#[test]
+fn a_model_that_cannot_be_told_not_to_think_is_told_nothing() {
+    // The second one's template cannot even be tried.
+    for script in [json!({}), json!({ "refuses_apply_template": true })] {
+        let install = FakeInstall::new();
+        let (mut engine, model) = thinker(&install, script);
+
+        assert!(!engine.thinking_controls().can_be_turned_off);
+        let params = GenerationParams {
+            thinking: false,
+            ..GenerationParams::default()
+        };
+        let body = request_for((&mut engine, &model), &question("Hi"), params);
+        assert_eq!(body.get("chat_template_kwargs"), None);
+    }
+}
+
+#[test]
+fn a_model_asked_to_end_its_reasoning_is_asked_once_and_answers() {
+    let install = FakeInstall::new();
+    let reply = json!([
+        reasoning("Hmm"),
+        "wait_for_reasoning_end",
+        reasoning("."),
+        reasoning("."),
+        content("Paris."),
+        done()
+    ]);
+    let (mut engine, model) = replying(&install, LlamaServerSettings::default(), &reply);
+
+    let (outcome, pieces) = reply_to(
+        &mut engine,
+        &question("Capital of France?"),
+        GenerationParams::default(),
+        |_| NextStep::EndReasoning,
+    );
+
+    assert_eq!(outcome, Ok(StopReason::Finished));
+    assert_eq!(pieces.len(), 4);
+    assert_eq!(model.requests()[0]["reasoning_control"], true);
+    assert_eq!(
+        model.requests_to("/v1/chat/completions/control"),
+        [json!({ "id": "chatcmpl-fake", "action": "reasoning_end" })]
+    );
+}
+
+#[test]
+fn the_reasoning_has_a_budget_so_that_the_answer_keeps_room() {
+    let install = FakeInstall::new();
+    let model = install.model();
+    let mut engine = install.engine(LlamaServerSettings::default());
+
+    engine.load_model(&model.descriptor()).unwrap();
+
+    let arguments = model.starts()[0]["arguments"].clone();
+    let arguments = arguments.as_array().unwrap();
+    let budget = arguments.windows(2).find(|a| a[0] == "--reasoning-budget");
+    assert_eq!(budget.unwrap()[1], "1024");
+}
+
+#[test]
+fn a_model_whose_reasoning_is_cut_short_is_told_to_answer() {
+    // Without a word on it, it may go on thinking in its answer.
+    let install = FakeInstall::new();
+    let model = install.model();
+    let mut engine = install.engine(LlamaServerSettings::default());
+
+    engine.load_model(&model.descriptor()).unwrap();
+
+    let arguments = model.starts()[0]["arguments"].clone();
+    let arguments = arguments.as_array().unwrap();
+    let message = arguments
+        .windows(2)
+        .find(|a| a[0] == "--reasoning-budget-message");
+    let message = message.unwrap()[1].as_str().unwrap();
+    assert!(message.contains("answer"), "{message:?}");
+}
+
+#[test]
+fn a_model_of_the_harmony_format_is_never_cut_short_in_its_reasoning() {
+    // The pinned build breaks such replies when it ends their reasoning.
+    let install = FakeInstall::new();
+    let model = install
+        .model_with_template("gpt-oss.gguf", "<|channel|>analysis{{ messages }}")
+        .following(&json!({ "reply": [reasoning("Hmm"), content("Paris."), done()] }));
+    let mut engine = install.engine(LlamaServerSettings::default());
+    engine.load_model(&model.descriptor()).unwrap();
+
+    let (outcome, _) = reply_to(
+        &mut engine,
+        &question("Capital of France?"),
+        GenerationParams::default(),
+        |_| NextStep::EndReasoning,
+    );
+
+    assert_eq!(engine.thinking_controls(), ThinkingControls::default());
+    assert_eq!(outcome, Ok(StopReason::Finished));
+    let arguments = model.starts()[0]["arguments"].to_string();
+    assert!(!arguments.contains("--reasoning-budget"), "{arguments}");
+    assert_eq!(model.requests()[0].get("reasoning_control"), None);
+    assert!(model.requests_to("/v1/chat/completions/control").is_empty());
+}
+
+#[test]
+fn an_engine_without_a_model_has_no_thinking_to_control() {
+    let engine = FakeInstall::new().engine(LlamaServerSettings::default());
+
+    assert_eq!(engine.thinking_controls(), ThinkingControls::default());
+}
+
+#[test]
+fn a_reply_that_goes_on_is_sent_last_with_all_the_model_wrote() {
+    let install = FakeInstall::new();
+    // Its template drops earlier reasoning, but this is the current reply's.
+    let (mut engine, model) = thinker(&install, json!({ "rereads_reasoning": false }));
+    let cut = Some(Interruption::MaxTokens(16));
+    let mut body_with = |last: Message| {
+        let messages = [question("Capital of France?").to_vec(), vec![last]].concat();
+        request_for(
+            (&mut engine, &model),
+            &messages,
+            GenerationParams::default(),
+        )
+    };
+
+    let in_its_answer = body_with(thought("Easy.", "Par", cut));
+    let in_its_reasoning = body_with(thought("Eas", "", cut));
+
+    assert_eq!(
+        in_its_answer["messages"][1],
+        json!({ "role": "assistant", "content": "Par", "reasoning_content": "Easy." })
+    );
+    assert_eq!(in_its_answer["add_generation_prompt"], false);
+    assert_eq!(in_its_answer["continue_final_message"], true);
+    assert_eq!(
+        in_its_reasoning["messages"][1],
+        json!({ "role": "assistant", "content": "", "reasoning_content": "Eas" })
+    );
+    assert_eq!(in_its_reasoning["add_generation_prompt"], false);
+    assert_eq!(
+        in_its_reasoning["continue_final_message"],
+        "reasoning_content"
+    );
 }
 
 // ----- What goes wrong during a reply -----------------------------------
@@ -548,7 +806,7 @@ fn a_server_gone_between_two_replies_is_reported() {
     let install = FakeInstall::new();
     let reply = json!([content("Hello"), done(), { "wait_ms": 50 }, { "exit": 0 }]);
     let (mut engine, model) = replying(&install, LlamaServerSettings::default(), &reply);
-    assert_eq!(ask(&mut engine).0, Ok(()));
+    assert!(ask(&mut engine).0.is_ok());
     eventually("the server ends", || !runs(model.pid()));
 
     let (outcome, _) = ask(&mut engine);
@@ -598,7 +856,10 @@ fn a_server_that_reads_a_long_conversation_is_left_the_time() {
     let install = FakeInstall::new();
     let (mut engine, _) = replying(&install, impatient(), &reply);
 
-    assert_eq!(ask(&mut engine), (Ok(()), vec!["Hello".to_owned()]));
+    assert_eq!(
+        ask(&mut engine),
+        (Ok(StopReason::Finished), vec!["Hello".to_owned()])
+    );
 }
 
 #[test]
@@ -685,7 +946,7 @@ fn an_app_behind_a_proxy() {
         ..LlamaServerSettings::default()
     });
     engine.load_model(&model.descriptor()).unwrap();
-    assert_eq!(ask(&mut engine).0, Ok(()));
+    assert!(ask(&mut engine).0.is_ok());
 }
 
 #[test]

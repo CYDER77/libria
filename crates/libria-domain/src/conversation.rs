@@ -1,6 +1,6 @@
 use uuid::Uuid;
 
-use crate::{DomainError, Message, ModelDescriptor, Role, Timestamp, Title};
+use crate::{DomainError, Interruption, Message, ModelDescriptor, Reply, Role, Timestamp, Title};
 
 /// Identifies a conversation, stable for its whole life.
 ///
@@ -37,7 +37,17 @@ pub struct Conversation {
     last_model_name: Option<String>,
     system_prompt: Option<Message>,
     messages: Vec<Message>,
-    reply_in_progress: bool,
+    thinking: bool,
+    reply_in_progress: Option<ReplyInProgress>,
+}
+
+/// What the model is writing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplyInProgress {
+    /// A reply of its own, after the last message.
+    New,
+    /// The end of the last message, a reply that was cut.
+    Continuation,
 }
 
 /// Everything a stored conversation is made of, part by part, for
@@ -68,6 +78,8 @@ pub struct ConversationParts {
     pub system_prompt: Option<String>,
     /// See [`Conversation::messages`].
     pub messages: Vec<Message>,
+    /// See [`Conversation::thinking`].
+    pub thinking: bool,
 }
 
 impl From<&Conversation> for ConversationParts {
@@ -83,6 +95,7 @@ impl From<&Conversation> for ConversationParts {
                 .as_ref()
                 .map(|prompt| prompt.text().to_owned()),
             messages: conversation.messages.clone(),
+            thinking: conversation.thinking,
         }
     }
 }
@@ -99,7 +112,8 @@ impl Conversation {
             last_model_name: None,
             system_prompt: None,
             messages: Vec::new(),
-            reply_in_progress: false,
+            thinking: true,
+            reply_in_progress: None,
         }
     }
 
@@ -151,7 +165,8 @@ impl Conversation {
             last_model_name: parts.last_model_name,
             system_prompt,
             messages: parts.messages,
-            reply_in_progress: false,
+            thinking: parts.thinking,
+            reply_in_progress: None,
         })
     }
 
@@ -196,7 +211,19 @@ impl Conversation {
 
     /// Whether the model is currently writing a reply.
     pub fn is_replying(&self) -> bool {
-        self.reply_in_progress
+        self.reply_in_progress.is_some()
+    }
+
+    /// Whether the model may think before it answers. It may from the
+    /// start; only some models do, and only some of those can be told not
+    /// to.
+    pub fn thinking(&self) -> bool {
+        self.thinking
+    }
+
+    /// Lets the model think before its next replies, or tells it not to.
+    pub fn set_thinking(&mut self, thinking: bool) {
+        self.thinking = thinking;
     }
 
     /// Gives the conversation the title the user chose, in place of any
@@ -234,65 +261,99 @@ impl Conversation {
     /// [`DomainError::ReplyInProgress`] when it is already writing one.
     pub fn start_reply(&mut self) -> Result<(), DomainError> {
         self.ensure_no_reply_in_progress()?;
-        self.reply_in_progress = true;
+        self.reply_in_progress = Some(ReplyInProgress::New);
         Ok(())
     }
 
-    /// Appends the model's finished reply and ends the reply at `now`.
-    /// Returns [`DomainError::NoReplyInProgress`] when no reply was started,
-    /// and [`DomainError::EmptyText`] when the reply is blank; the reply
+    /// Records that the model goes on with its last reply, which its length
+    /// had cut: what it writes now is added to that reply. Returns
+    /// [`DomainError::NoReplyToContinue`] when the last message is not such
+    /// a reply (one the user stopped is over, and a full context window
+    /// leaves no room), and [`DomainError::ReplyInProgress`] while the model
+    /// writes.
+    pub fn continue_reply(&mut self) -> Result<(), DomainError> {
+        self.ensure_no_reply_in_progress()?;
+        let last = self.messages.last().and_then(Message::interruption);
+        if !matches!(last, Some(Interruption::MaxTokens(_))) {
+            return Err(DomainError::NoReplyToContinue);
+        }
+        self.reply_in_progress = Some(ReplyInProgress::Continuation);
+        Ok(())
+    }
+
+    /// Appends the model's finished reply, or the end of the one it went on
+    /// with, and ends the reply at `now`. Returns
+    /// [`DomainError::NoReplyInProgress`] when no reply was started, and
+    /// [`DomainError::EmptyText`] when the reply has no answer; the reply
     /// then stays in progress so the caller can still interrupt it.
     pub fn complete_reply(
         &mut self,
-        text: impl Into<String>,
+        reply: impl Into<Reply>,
         now: Timestamp,
     ) -> Result<(), DomainError> {
-        self.ensure_reply_in_progress()?;
-        let message = Message::new(Role::Assistant, text)?;
+        self.write_reply(reply.into(), None, now)
+    }
+
+    /// Ends the reply at `now` because it was cut before its end, by `why`.
+    /// What was written is appended as an interrupted assistant message, or
+    /// nothing changes when the model had written nothing yet: a reply it
+    /// went on with stays as it was. Returns
+    /// [`DomainError::NoReplyInProgress`] when no reply was started.
+    pub fn interrupt_reply(
+        &mut self,
+        partial: impl Into<Reply>,
+        why: Interruption,
+        now: Timestamp,
+    ) -> Result<(), DomainError> {
+        let partial = partial.into();
+        if self.reply_in_progress.is_some() && partial.is_blank() {
+            self.end_reply(now);
+            return Ok(());
+        }
+        self.write_reply(partial, Some(why), now)
+    }
+
+    /// Adds what the model wrote to the conversation, in a message of its
+    /// own or at the end of the one it went on with, and ends the reply.
+    fn write_reply(
+        &mut self,
+        written: Reply,
+        interruption: Option<Interruption>,
+        now: Timestamp,
+    ) -> Result<(), DomainError> {
+        let in_progress = self
+            .reply_in_progress
+            .ok_or(DomainError::NoReplyInProgress)?;
+        let continued = match in_progress {
+            ReplyInProgress::New => None,
+            ReplyInProgress::Continuation => self.messages.last(),
+        };
+        let message = match continued {
+            None => Message::reply(written, interruption)?,
+            Some(start) => {
+                let mut whole = Reply {
+                    reasoning: start.reasoning().unwrap_or_default().to_owned(),
+                    answer: start.text().to_owned(),
+                };
+                whole.reasoning.push_str(&written.reasoning);
+                whole.answer.push_str(&written.answer);
+                let message = Message::reply(whole, interruption)?;
+                self.messages.pop();
+                message
+            }
+        };
         self.messages.push(message);
         self.end_reply(now);
         Ok(())
     }
 
-    /// Ends the reply at `now` because the model was stopped before
-    /// finishing, by the user or by an error. The partial text is appended
-    /// as an interrupted assistant message, or nothing is appended when the
-    /// model had written nothing yet. Returns
-    /// [`DomainError::NoReplyInProgress`] when no reply was started.
-    pub fn interrupt_reply(
-        &mut self,
-        partial_text: impl Into<String>,
-        now: Timestamp,
-    ) -> Result<(), DomainError> {
-        self.ensure_reply_in_progress()?;
-        match Message::interrupted_reply(partial_text) {
-            Ok(message) => self.messages.push(message),
-            // A blank partial text carries nothing worth keeping, and a
-            // blank message is not allowed, so that case only ends the reply.
-            Err(DomainError::EmptyText) => {}
-            // Any other refusal is a broken rule the caller must hear about;
-            // the reply then stays in progress, as with `complete_reply`.
-            Err(other) => return Err(other),
-        }
-        self.end_reply(now);
-        Ok(())
-    }
-
     fn end_reply(&mut self, now: Timestamp) {
-        self.reply_in_progress = false;
+        self.reply_in_progress = None;
         self.updated_at = now;
     }
 
-    fn ensure_reply_in_progress(&self) -> Result<(), DomainError> {
-        if self.reply_in_progress {
-            Ok(())
-        } else {
-            Err(DomainError::NoReplyInProgress)
-        }
-    }
-
     fn ensure_no_reply_in_progress(&self) -> Result<(), DomainError> {
-        if self.reply_in_progress {
+        if self.is_replying() {
             Err(DomainError::ReplyInProgress)
         } else {
             Ok(())
@@ -304,6 +365,10 @@ impl Conversation {
 mod tests {
     use super::*;
     use crate::{ModelDescriptor, ModelFormat};
+
+    fn cut(reply: impl Into<Reply>, why: Interruption) -> Message {
+        Message::reply(reply.into(), Some(why)).unwrap()
+    }
 
     #[test]
     fn a_conversation_id_gives_back_the_uuid_it_was_made_from() {
@@ -487,7 +552,9 @@ mod tests {
         conversation.record_model_used(&model);
         conversation.add_user_message("Hello", start()).unwrap();
         conversation.start_reply().unwrap();
-        conversation.interrupt_reply("Hi", later()).unwrap();
+        conversation
+            .interrupt_reply("Hi", Interruption::Stopped, later())
+            .unwrap();
         conversation.add_user_message("Hello?", later()).unwrap();
 
         assert_eq!(
@@ -647,12 +714,12 @@ mod tests {
         let mut conversation = replying_conversation();
 
         conversation
-            .interrupt_reply("Once upon a", later())
+            .interrupt_reply("Once upon a", Interruption::Stopped, later())
             .unwrap();
 
         assert_eq!(
             conversation.messages().last(),
-            Some(&Message::interrupted_reply("Once upon a").unwrap())
+            Some(&cut("Once upon a", Interruption::Stopped))
         );
         assert!(!conversation.is_replying());
     }
@@ -662,7 +729,7 @@ mod tests {
         let mut conversation = replying_conversation();
 
         conversation
-            .interrupt_reply("Once upon a", later())
+            .interrupt_reply("Once upon a", Interruption::Stopped, later())
             .unwrap();
 
         assert_eq!(conversation.updated_at(), later());
@@ -674,7 +741,7 @@ mod tests {
         let before = conversation.clone();
 
         assert_eq!(
-            conversation.interrupt_reply("Once upon a", later()),
+            conversation.interrupt_reply("Once upon a", Interruption::Stopped, later()),
             Err(DomainError::NoReplyInProgress)
         );
         assert_eq!(conversation, before);
@@ -685,9 +752,185 @@ mod tests {
         let mut conversation = replying_conversation();
         let messages_before = conversation.messages().to_vec();
 
-        conversation.interrupt_reply("", later()).unwrap();
+        conversation
+            .interrupt_reply("", Interruption::Stopped, later())
+            .unwrap();
 
         assert_eq!(conversation.messages(), messages_before);
         assert!(!conversation.is_replying());
+    }
+
+    fn thought(reasoning: &str, answer: &str) -> Reply {
+        Reply {
+            reasoning: reasoning.to_owned(),
+            answer: answer.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_completed_reply_keeps_its_reasoning_apart_from_its_text() {
+        let mut conversation = replying_conversation();
+
+        conversation
+            .complete_reply(thought("A greeting.", "Hi!"), later())
+            .unwrap();
+
+        let reply = conversation.messages().last().unwrap();
+        assert_eq!(reply.reasoning(), Some("A greeting."));
+        assert_eq!(reply.text(), "Hi!");
+    }
+
+    #[test]
+    fn a_reply_cut_while_the_model_thought_keeps_its_reasoning() {
+        let mut conversation = replying_conversation();
+
+        conversation
+            .interrupt_reply(thought("A greet", ""), Interruption::Stopped, later())
+            .unwrap();
+
+        assert_eq!(
+            conversation.messages().last(),
+            Some(&cut(thought("A greet", ""), Interruption::Stopped))
+        );
+    }
+
+    /// The limit that cut the reply of [`cut_conversation`].
+    const LIMIT: Interruption = Interruption::MaxTokens(16);
+
+    /// A conversation whose last reply, `reply`, was cut by [`LIMIT`].
+    fn cut_conversation(reply: Reply) -> Conversation {
+        let mut conversation = replying_conversation();
+        conversation.interrupt_reply(reply, LIMIT, start()).unwrap();
+        conversation
+    }
+
+    #[test]
+    fn a_reply_cut_by_its_length_can_go_on_where_it_stopped() {
+        let mut conversation = cut_conversation(thought("A story.", "Once upon"));
+
+        conversation.continue_reply().unwrap();
+        let while_continued = conversation.is_replying();
+        conversation.complete_reply(" a time.", later()).unwrap();
+
+        assert!(while_continued);
+        assert_eq!(conversation.messages().len(), 2);
+        assert_eq!(
+            conversation.messages().last(),
+            Some(&Message::reply(thought("A story.", "Once upon a time."), None).unwrap())
+        );
+        assert_eq!(conversation.updated_at(), later());
+        assert!(!conversation.is_replying());
+    }
+
+    #[test]
+    fn a_reply_cut_while_the_model_thought_goes_on_thinking_then_answers() {
+        let mut conversation = cut_conversation(thought("A sto", ""));
+
+        conversation.continue_reply().unwrap();
+        conversation
+            .complete_reply(thought("ry.", "Once."), later())
+            .unwrap();
+
+        assert_eq!(
+            conversation.messages().last(),
+            Some(&Message::reply(thought("A story.", "Once."), None).unwrap())
+        );
+    }
+
+    #[test]
+    fn a_reply_cut_again_says_why_this_time() {
+        let mut conversation = cut_conversation("Once".into());
+
+        conversation.continue_reply().unwrap();
+        conversation
+            .interrupt_reply(" upon", Interruption::FullContext(64), later())
+            .unwrap();
+
+        assert_eq!(
+            conversation.messages().last(),
+            Some(&cut("Once upon", Interruption::FullContext(64)))
+        );
+    }
+
+    #[test]
+    fn a_reply_that_did_not_go_on_is_left_as_it_was_ready_to_be_continued() {
+        let mut conversation = cut_conversation("Once".into());
+
+        conversation.continue_reply().unwrap();
+        conversation
+            .interrupt_reply("", Interruption::Stopped, later())
+            .unwrap();
+
+        assert_eq!(conversation.messages().last(), Some(&cut("Once", LIMIT)));
+        assert_eq!(conversation.continue_reply(), Ok(()));
+    }
+
+    #[test]
+    fn a_reply_the_model_finds_finished_becomes_complete() {
+        let mut conversation = cut_conversation("The end.".into());
+
+        conversation.continue_reply().unwrap();
+        conversation.complete_reply("", later()).unwrap();
+
+        assert_eq!(
+            conversation.messages().last(),
+            Some(&Message::new(Role::Assistant, "The end.").unwrap())
+        );
+    }
+
+    #[test]
+    fn only_a_last_reply_cut_by_its_length_can_be_continued() {
+        let mut complete = replying_conversation();
+        complete.complete_reply("Hi!", later()).unwrap();
+        let mut stopped = replying_conversation();
+        stopped
+            .interrupt_reply("Hi", Interruption::Stopped, later())
+            .unwrap();
+        let mut full = replying_conversation();
+        full.interrupt_reply("Hi", Interruption::FullContext(64), later())
+            .unwrap();
+        let mut answered = cut_conversation("Once".into());
+        answered.add_user_message("Go on", later()).unwrap();
+
+        for mut conversation in [new_conversation(), complete, stopped, full, answered] {
+            let before = conversation.clone();
+            assert_eq!(
+                conversation.continue_reply(),
+                Err(DomainError::NoReplyToContinue)
+            );
+            assert_eq!(conversation, before);
+        }
+    }
+
+    #[test]
+    fn a_reply_cannot_be_continued_while_one_is_in_progress() {
+        let mut conversation = cut_conversation("Once".into());
+        conversation.continue_reply().unwrap();
+
+        assert_eq!(
+            conversation.continue_reply(),
+            Err(DomainError::ReplyInProgress)
+        );
+        assert_eq!(
+            conversation.add_user_message("Hello?", later()),
+            Err(DomainError::ReplyInProgress)
+        );
+    }
+
+    #[test]
+    fn the_model_thinks_before_it_answers_until_the_user_says_otherwise() {
+        let mut conversation = new_conversation();
+        let at_first = conversation.thinking();
+
+        conversation.set_thinking(false);
+
+        assert!(at_first);
+        assert!(!conversation.thinking());
+        // Not a turn of the conversation: its place in the list stays.
+        assert_eq!(conversation.updated_at(), start());
+        assert_eq!(
+            Conversation::restore(parts_of(&conversation)),
+            Ok(conversation)
+        );
     }
 }

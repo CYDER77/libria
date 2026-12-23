@@ -59,10 +59,10 @@ fn worker() -> (ChatWorker, TempDir) {
 
 /// Asks [`QUESTION`] in a new conversation and gives the reply.
 fn ask(worker: &ChatWorker) -> String {
-    let created = worker.create_conversation().unwrap();
+    let created = worker.create_conversation(true).unwrap();
     let id = ConversationId::from_uuid(Uuid::parse_str(&created.id).unwrap());
     worker
-        .send_message(id, QUESTION.to_owned(), |_: &str| {})
+        .send_message(id, QUESTION.to_owned(), |_, _| {})
         .unwrap();
     let reply = worker
         .open_conversation(id)

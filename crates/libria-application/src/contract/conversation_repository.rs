@@ -10,7 +10,10 @@
 // treats `#[test]` functions as tests; here too, failing loudly is the point.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use libria_domain::{Conversation, ConversationId, ModelDescriptor, ModelFormat, Timestamp, Title};
+use libria_domain::{
+    Conversation, ConversationId, Interruption, ModelDescriptor, ModelFormat, Reply, Timestamp,
+    Title,
+};
 use uuid::Uuid;
 
 use crate::ports::{ConversationRepository, ConversationSummary, RepositoryError};
@@ -33,6 +36,7 @@ macro_rules! conversation_repository_contract {
         $crate::conversation_repository_contract!(@rules $new_repository;
             a_new_repository_holds_no_conversation,
             a_saved_conversation_loads_back_unchanged,
+            each_way_a_reply_is_cut_loads_back_unchanged,
             a_conversation_without_optional_parts_loads_back_unchanged,
             a_conversation_saved_during_a_reply_loads_back_ready_for_the_next_message,
             message_texts_are_kept_exactly,
@@ -74,8 +78,8 @@ fn conversation(number: u128, updated_at: i64) -> Conversation {
 }
 
 /// A conversation with every part a conversation can have: a system
-/// prompt, a chosen title, the model used, user messages, a completed and
-/// an interrupted reply.
+/// prompt, a chosen title, the model used, thinking turned off, user
+/// messages, a completed reply with its reasoning and an interrupted one.
 fn full_conversation(number: u128) -> Conversation {
     let model =
         ModelDescriptor::new("Mistral 7B", "/models/mistral.gguf", ModelFormat::Gguf).unwrap();
@@ -83,15 +87,20 @@ fn full_conversation(number: u128) -> Conversation {
         Conversation::with_system_prompt(id(number), "Be brief.", at(1_000)).unwrap();
     conversation.rename(Title::new("Greetings").unwrap());
     conversation.record_model_used(&model);
+    conversation.set_thinking(false);
     conversation.add_user_message("Hello", at(2_000)).unwrap();
     conversation.start_reply().unwrap();
-    conversation.complete_reply("Hi!", at(3_000)).unwrap();
+    let reply = Reply {
+        reasoning: "A greeting.\n\nI greet back.".to_owned(),
+        answer: "Hi!".to_owned(),
+    };
+    conversation.complete_reply(reply, at(3_000)).unwrap();
     conversation
         .add_user_message("Tell me a story", at(4_000))
         .unwrap();
     conversation.start_reply().unwrap();
     conversation
-        .interrupt_reply("Once upon a", at(5_000))
+        .interrupt_reply("Once upon a", Interruption::Stopped, at(5_000))
         .unwrap();
     conversation
 }
@@ -109,6 +118,30 @@ pub fn a_saved_conversation_loads_back_unchanged(mut repository: impl Conversati
     repository.save(&conversation).unwrap();
 
     assert_eq!(repository.load(id(1)), Ok(conversation));
+}
+
+/// Why a reply was cut loads back with it, the limit it met included, and
+/// so does a reply cut while the model still thought, which has no answer.
+pub fn each_way_a_reply_is_cut_loads_back_unchanged(mut repository: impl ConversationRepository) {
+    let thinking = Reply {
+        reasoning: "The user".to_owned(),
+        answer: String::new(),
+    };
+    for (number, why) in [
+        (1, Interruption::Stopped),
+        (2, Interruption::MaxTokens(2_048)),
+        (3, Interruption::FullContext(4_096)),
+    ] {
+        let mut conversation = conversation(number, 1_000);
+        conversation.start_reply().unwrap();
+        conversation
+            .interrupt_reply(thinking.clone(), why, at(2_000))
+            .unwrap();
+
+        repository.save(&conversation).unwrap();
+
+        assert_eq!(repository.load(id(number)), Ok(conversation));
+    }
 }
 
 /// A conversation with no title, system prompt, model or message yet

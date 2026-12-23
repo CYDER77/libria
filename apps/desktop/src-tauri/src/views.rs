@@ -7,13 +7,14 @@ use libria_application::ApplicationError;
 use libria_application::downloads::{Download, DownloadKey, DownloadState};
 use libria_application::ports::{
     CatalogError, ConversationSummary, DownloadError, InferenceError, LibraryError, Page,
+    ThinkingControls,
 };
 use libria_application::queue::{GenerationState, StateChange};
 use libria_application::use_cases::{FileChoice, FoundModels, RepositoryFiles};
 use libria_domain::{
-    Checksum, Conversation, ConversationId, GitBlobSha1, Judgement, LocalModel, MemoryFit,
-    MemoryShortage, Message, ModelFile, ModelFormat, ModelOrigin, ModelPackage, Reason,
-    RemoteModel, RemotePackage, RepositoryId, Role, Sha256, Verdict, Warning,
+    Checksum, Conversation, ConversationId, GitBlobSha1, Interruption, Judgement, LocalModel,
+    MemoryFit, MemoryShortage, Message, ModelFile, ModelFormat, ModelOrigin, ModelPackage, Reason,
+    RemoteModel, RemotePackage, ReplyPart, RepositoryId, Role, Sha256, Verdict, Warning,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -45,6 +46,8 @@ pub struct ConversationView {
     pub title: Option<String>,
     /// Whether a reply is queued or being written for it.
     pub state: GenerationStateView,
+    /// Whether the model may think before its next replies here.
+    pub thinking: bool,
     /// The user and assistant messages, oldest first.
     pub messages: Vec<MessageView>,
 }
@@ -460,10 +463,62 @@ pub struct DownloadRequestView {
 pub struct MessageView {
     /// Who wrote it.
     pub role: RoleView,
-    /// What it says.
+    /// What it says; empty for a reply cut while the model still thought.
     pub text: String,
-    /// Whether the model was stopped before finishing it.
-    pub interrupted: bool,
+    /// What the model thought before it answered, if it did.
+    pub reasoning: Option<String>,
+    /// Why the model did not finish it, if it did not.
+    pub interruption: Option<InterruptionView>,
+}
+
+/// Why a reply ended before the model had finished it, sent as
+/// `{"kind": "stopped"}`, or for a limit with its size:
+/// `{"kind": "max_tokens" | "full_context", "tokens"}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InterruptionView {
+    /// The user stopped it, or something failed.
+    Stopped,
+    /// It had as many tokens as a reply may have; the model can go on.
+    MaxTokens {
+        /// How many that is.
+        tokens: u32,
+    },
+    /// The conversation filled the model's context window.
+    FullContext {
+        /// The size of the window.
+        tokens: u32,
+    },
+}
+
+/// A piece of the reply being written, sent as
+/// `{"part": "reasoning" | "answer", "text"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChunkView {
+    /// The part of the reply it belongs to.
+    pub part: ReplyPartView,
+    /// What the model wrote.
+    pub text: String,
+}
+
+/// A part of a reply, sent as `"reasoning"` or `"answer"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReplyPartView {
+    /// What the model thinks before it answers.
+    Reasoning,
+    /// What it answers.
+    Answer,
+}
+
+/// What the page can offer to do with the thinking of the model loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThinkingControlsView {
+    /// Whether the model can be told not to think.
+    pub can_be_turned_off: bool,
+    /// Whether it can be asked to stop thinking and answer.
+    pub can_be_ended: bool,
 }
 
 /// Who wrote a message, sent as `"system"`, `"user"` or `"assistant"`.
@@ -528,6 +583,7 @@ impl ConversationView {
             id: id_text(conversation.id()),
             title: conversation.title().map(|title| title.as_str().to_owned()),
             state: state.into(),
+            thinking: conversation.thinking(),
             messages: conversation
                 .messages()
                 .iter()
@@ -938,7 +994,40 @@ impl From<&Message> for MessageView {
         Self {
             role: message.role().into(),
             text: message.text().to_owned(),
-            interrupted: message.is_interrupted(),
+            reasoning: message.reasoning().map(str::to_owned),
+            interruption: message.interruption().map(InterruptionView::from),
+        }
+    }
+}
+
+impl From<Interruption> for InterruptionView {
+    fn from(interruption: Interruption) -> Self {
+        match interruption {
+            Interruption::Stopped => Self::Stopped,
+            Interruption::MaxTokens(tokens) => Self::MaxTokens { tokens },
+            Interruption::FullContext(tokens) => Self::FullContext { tokens },
+        }
+    }
+}
+
+impl ChunkView {
+    /// The view of `text`, a piece of `part`.
+    pub fn new(part: ReplyPart, text: &str) -> Self {
+        Self {
+            part: match part {
+                ReplyPart::Reasoning => ReplyPartView::Reasoning,
+                ReplyPart::Answer => ReplyPartView::Answer,
+            },
+            text: text.to_owned(),
+        }
+    }
+}
+
+impl From<ThinkingControls> for ThinkingControlsView {
+    fn from(controls: ThinkingControls) -> Self {
+        Self {
+            can_be_turned_off: controls.can_be_turned_off,
+            can_be_ended: controls.can_be_ended,
         }
     }
 }
@@ -1003,7 +1092,7 @@ mod tests {
     use libria_domain::{
         Candidate, FileHeader, GitBlobSha1, HeaderFacts, Judgement, LocalModel, MemoryFit,
         MemoryShortage, MissingFact, ModelFile, ModelFormat, ModelPackage, Reason, RemoteFile,
-        RemoteModel, RemotePackage, RepositoryFacts, RepositoryId, Sha256, Timestamp, Title,
+        RemoteModel, RemotePackage, Reply, RepositoryFacts, RepositoryId, Sha256, Timestamp, Title,
         Warning,
     };
 
@@ -1763,15 +1852,18 @@ mod tests {
             .add_user_message("Tell me a story", now)
             .unwrap();
         conversation.start_reply().unwrap();
-        conversation.interrupt_reply("Once upon", now).unwrap();
+        conversation
+            .interrupt_reply("Once upon", Interruption::Stopped, now)
+            .unwrap();
         conversation
     }
 
-    fn view(role: RoleView, text: &str, interrupted: bool) -> MessageView {
+    fn view(role: RoleView, text: &str, interruption: Option<InterruptionView>) -> MessageView {
         MessageView {
             role,
             text: text.to_owned(),
-            interrupted,
+            reasoning: None,
+            interruption,
         }
     }
 
@@ -1782,10 +1874,14 @@ mod tests {
         assert_eq!(
             ConversationView::new(&conversation, GenerationState::Idle).messages,
             [
-                view(RoleView::User, "Hi", false),
-                view(RoleView::Assistant, "Hello!", false),
-                view(RoleView::User, "Tell me a story", false),
-                view(RoleView::Assistant, "Once upon", true),
+                view(RoleView::User, "Hi", None),
+                view(RoleView::Assistant, "Hello!", None),
+                view(RoleView::User, "Tell me a story", None),
+                view(
+                    RoleView::Assistant,
+                    "Once upon",
+                    Some(InterruptionView::Stopped)
+                ),
             ]
         );
     }
@@ -1807,7 +1903,32 @@ mod tests {
             id: "67e55044-10b1-426f-9247-bb680e5fe0c8".to_owned(),
             title: None,
             state: GenerationStateView::Generating,
-            messages: vec![view(RoleView::Assistant, "Once upon", true)],
+            thinking: false,
+            messages: vec![
+                MessageView {
+                    reasoning: Some("A story.".to_owned()),
+                    ..view(RoleView::Assistant, "Once upon", None)
+                },
+                view(RoleView::Assistant, "Once", Some(InterruptionView::Stopped)),
+                view(
+                    RoleView::Assistant,
+                    "Once",
+                    Some(InterruptionView::MaxTokens { tokens: 2_048 }),
+                ),
+                view(
+                    RoleView::Assistant,
+                    "Once",
+                    Some(InterruptionView::FullContext { tokens: 4_096 }),
+                ),
+            ],
+        };
+        let cut = |interruption: serde_json::Value| {
+            serde_json::json!({
+                "role": "assistant",
+                "text": "Once",
+                "reasoning": null,
+                "interruption": interruption,
+            })
         };
 
         assert_eq!(
@@ -1816,8 +1937,68 @@ mod tests {
                 "id": "67e55044-10b1-426f-9247-bb680e5fe0c8",
                 "title": null,
                 "state": "generating",
-                "messages": [{ "role": "assistant", "text": "Once upon", "interrupted": true }]
+                "thinking": false,
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "text": "Once upon",
+                        "reasoning": "A story.",
+                        "interruption": null,
+                    },
+                    cut(serde_json::json!({ "kind": "stopped" })),
+                    cut(serde_json::json!({ "kind": "max_tokens", "tokens": 2048 })),
+                    cut(serde_json::json!({ "kind": "full_context", "tokens": 4096 })),
+                ]
             })
+        );
+    }
+
+    #[test]
+    fn a_view_carries_the_reasoning_the_limit_met_and_the_choice_to_think() {
+        let now = Timestamp::from_unix_millis(1_000);
+        let mut conversation = Conversation::new(some_id(), now);
+        conversation.set_thinking(false);
+        conversation.add_user_message("Hi", now).unwrap();
+        conversation.start_reply().unwrap();
+        let cut = Reply {
+            reasoning: "The user greets me.".to_owned(),
+            answer: "Hel".to_owned(),
+        };
+        conversation
+            .interrupt_reply(cut, Interruption::MaxTokens(16), now)
+            .unwrap();
+
+        let view = ConversationView::new(&conversation, GenerationState::Idle);
+
+        assert!(!view.thinking);
+        assert_eq!(
+            view.messages[1],
+            MessageView {
+                role: RoleView::Assistant,
+                text: "Hel".to_owned(),
+                reasoning: Some("The user greets me.".to_owned()),
+                interruption: Some(InterruptionView::MaxTokens { tokens: 16 }),
+            }
+        );
+    }
+
+    #[test]
+    fn a_piece_of_a_reply_and_the_thinking_controls_cross_in_the_shape_the_page_expects() {
+        assert_eq!(
+            serde_json::to_value(ChunkView::new(ReplyPart::Reasoning, "Hmm")).unwrap(),
+            serde_json::json!({ "part": "reasoning", "text": "Hmm" })
+        );
+        assert_eq!(
+            serde_json::to_value(ChunkView::new(ReplyPart::Answer, "Hi")).unwrap(),
+            serde_json::json!({ "part": "answer", "text": "Hi" })
+        );
+        let controls = ThinkingControls {
+            can_be_turned_off: true,
+            can_be_ended: false,
+        };
+        assert_eq!(
+            serde_json::to_value(ThinkingControlsView::from(controls)).unwrap(),
+            serde_json::json!({ "canBeTurnedOff": true, "canBeEnded": false })
         );
     }
 

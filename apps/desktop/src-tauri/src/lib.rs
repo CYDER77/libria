@@ -20,12 +20,13 @@ pub use error_code::ErrorCode;
 pub use startup::StartupError;
 pub use system::{engines, server_program, startup_environment};
 pub use views::{
-    ChecksumView, ConversationSummaryView, ConversationView, DOWNLOADS_EVENT, DownloadRequestView,
-    DownloadStateView, DownloadView, FailureView, FileChoiceView, FormatView,
-    GENERATION_STATE_EVENT, GenerationStateView, LIBRARY_EVENT, LoadFailureView, LocalModelView,
-    MemoryFitView, MessageView, ModelFailureView, ModelOriginView, OfferView, PackageFileView,
-    ReasonView, RemoteModelView, RepositoryFilesView, RoleView, SearchPageView, SetAsideView,
-    StartupProblemView, StateChangeView, VerdictView, WarningView,
+    ChecksumView, ChunkView, ConversationSummaryView, ConversationView, DOWNLOADS_EVENT,
+    DownloadRequestView, DownloadStateView, DownloadView, FailureView, FileChoiceView, FormatView,
+    GENERATION_STATE_EVENT, GenerationStateView, InterruptionView, LIBRARY_EVENT, LoadFailureView,
+    LocalModelView, MemoryFitView, MessageView, ModelFailureView, ModelOriginView, OfferView,
+    PackageFileView, ReasonView, RemoteModelView, ReplyPartView, RepositoryFilesView, RoleView,
+    SearchPageView, SetAsideView, StartupProblemView, StateChangeView, ThinkingControlsView,
+    VerdictView, WarningView,
 };
 pub use worker::{ChatWorker, Shutdown, WorkerEvents, WorkerPorts};
 
@@ -79,6 +80,9 @@ fn start() -> Result<(), StartupError> {
             commands::rename_conversation,
             commands::delete_conversation,
             commands::send_message,
+            commands::continue_reply,
+            commands::end_reasoning,
+            commands::set_thinking,
             commands::stop_generation,
         ])
         .build(tauri::generate_context!())?;

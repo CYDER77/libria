@@ -21,6 +21,18 @@ pub(crate) struct ChatTemplate {
     environment: Environment<'static>,
     bos_token: Option<String>,
     eos_token: Option<String>,
+    obeys_thinking: bool,
+}
+
+/// How a conversation is laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Rendering {
+    /// Whether the model may think before it answers, for the templates
+    /// that can tell it not to.
+    pub(crate) thinking: bool,
+    /// Whether the template is given the reasoning of earlier replies: some
+    /// have the model read it again, most leave it out.
+    pub(crate) with_reasoning: bool,
 }
 
 impl ChatTemplate {
@@ -58,15 +70,27 @@ impl ChatTemplate {
         bos_token: Option<String>,
         eos_token: Option<String>,
     ) -> Result<Self, InferenceError> {
-        let template = Self {
+        let mut template = Self {
             environment: environment(source)?,
             bos_token,
             eos_token,
+            obeys_thinking: false,
         };
         let sample = Message::new(Role::User, "Hello")
             .map_err(|error| failure("the sample conversation cannot be written", error))?;
-        template.render(&[sample])?;
+        // Nothing says whether a template reads `enable_thinking`: what it
+        // writes tells.
+        let write = |thinking| template.render_with(std::slice::from_ref(&sample), false, thinking);
+        let as_usual = write(None)?;
+        let thinking = write(Some(true)).unwrap_or(as_usual);
+        let not_thinking = write(Some(false));
+        template.obeys_thinking = not_thinking.is_ok_and(|text| text != thinking);
         Ok(template)
+    }
+
+    /// Whether the template can tell the model not to think.
+    pub(crate) fn obeys_thinking(&self) -> bool {
+        self.obeys_thinking
     }
 
     /// The text of the tokenizer's end token, such as `<|im_end|>`, when
@@ -78,13 +102,30 @@ impl ChatTemplate {
     /// The prompt the model reads for `messages`: laid out by the template
     /// and ending where the assistant's reply begins. A conversation the
     /// template refuses is [`Reason::UnsupportedChatTemplate`].
-    pub(crate) fn render(&self, messages: &[Message]) -> Result<String, InferenceError> {
+    pub(crate) fn render(
+        &self,
+        messages: &[Message],
+        rendering: Rendering,
+    ) -> Result<String, InferenceError> {
+        let thinking = self.obeys_thinking.then_some(rendering.thinking);
+        self.render_with(messages, rendering.with_reasoning, thinking)
+    }
+
+    /// The same, `thinking` being `None` to say nothing of it to the
+    /// template.
+    fn render_with(
+        &self,
+        messages: &[Message],
+        with_reasoning: bool,
+        thinking: Option<bool>,
+    ) -> Result<String, InferenceError> {
         let messages: Vec<Value> = messages
             .iter()
-            .map(
-                |message| context! { role => role_name(message.role()), content => message.text() },
-            )
+            .map(|message| template_message(message, with_reasoning))
             .collect();
+        // Defined only when there is something to say: templates ask
+        // whether it is.
+        let options = thinking.map(|enable_thinking| context! { enable_thinking });
         self.environment
             .get_template(NAME)
             .and_then(|template| {
@@ -93,9 +134,21 @@ impl ChatTemplate {
                     add_generation_prompt => true,
                     bos_token => self.bos_token.as_deref(),
                     eos_token => self.eos_token.as_deref(),
+                    ..options.unwrap_or_else(|| context! {}),
                 })
             })
             .map_err(refused)
+    }
+}
+
+/// A message as templates read it. The reasoning is a field of its own,
+/// there only when there is one to read.
+fn template_message(message: &Message, with_reasoning: bool) -> Value {
+    let role = role_name(message.role());
+    let content = message.text();
+    match message.reasoning().filter(|_| with_reasoning) {
+        Some(reasoning_content) => context! { role, content, reasoning_content },
+        None => context! { role, content },
     }
 }
 
@@ -206,6 +259,11 @@ mod tests {
     /// A template that writes each message as `role: content`.
     const PLAIN: &str = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}";
 
+    const AS_USUAL: Rendering = Rendering {
+        thinking: true,
+        with_reasoning: true,
+    };
+
     fn message(role: Role, text: &str) -> Message {
         Message::new(role, text).unwrap()
     }
@@ -229,7 +287,10 @@ mod tests {
         ];
 
         assert_eq!(
-            template(QWEN2_5).unwrap().render(&messages).unwrap(),
+            template(QWEN2_5)
+                .unwrap()
+                .render(&messages, AS_USUAL)
+                .unwrap(),
             "<|im_start|>system\nTu réponds en français.<|im_end|>\n\
              <|im_start|>user\nBonjour<|im_end|>\n\
              <|im_start|>assistant\nBonjour !<|im_end|>\n\
@@ -242,7 +303,7 @@ mod tests {
     fn qwen2_5_s_template_adds_its_own_system_prompt_when_there_is_none() {
         let rendered = template(QWEN2_5)
             .unwrap()
-            .render(&[message(Role::User, "Hi")])
+            .render(&[message(Role::User, "Hi")], AS_USUAL)
             .unwrap();
 
         assert!(
@@ -260,7 +321,7 @@ mod tests {
         assert_eq!(
             template(source)
                 .unwrap()
-                .render(&[message(Role::User, "a")])
+                .render(&[message(Role::User, "a")], AS_USUAL)
                 .unwrap(),
             "[a]\n"
         );
@@ -273,7 +334,7 @@ mod tests {
         assert_eq!(
             template(source)
                 .unwrap()
-                .render(&[message(Role::User, "  hi  ")])
+                .render(&[message(Role::User, "  hi  ")], AS_USUAL)
                 .unwrap(),
             "\"hi\"1"
         );
@@ -290,7 +351,9 @@ mod tests {
         let template = ChatTemplate::from_files(&config, None).unwrap();
 
         assert_eq!(
-            template.render(&[message(Role::User, "hi")]).unwrap(),
+            template
+                .render(&[message(Role::User, "hi")], AS_USUAL)
+                .unwrap(),
             "<s>hi</s>"
         );
         assert_eq!(template.eos_token(), Some("</s>"));
@@ -302,7 +365,9 @@ mod tests {
             ChatTemplate::from_files(&config_with("ignored"), Some(PLAIN.to_owned())).unwrap();
 
         assert_eq!(
-            template.render(&[message(Role::User, "hi")]).unwrap(),
+            template
+                .render(&[message(Role::User, "hi")], AS_USUAL)
+                .unwrap(),
             "user: hi\n"
         );
     }
@@ -320,7 +385,7 @@ mod tests {
         assert_eq!(
             ChatTemplate::from_files(&config, None)
                 .unwrap()
-                .render(&[message(Role::User, "hi")])
+                .render(&[message(Role::User, "hi")], AS_USUAL)
                 .unwrap(),
             "user: hi\n"
         );
@@ -368,7 +433,10 @@ mod tests {
         let template = template(source).unwrap();
 
         assert_eq!(
-            template.render(&[message(Role::User, "a"), message(Role::User, "b")]),
+            template.render(
+                &[message(Role::User, "a"), message(Role::User, "b")],
+                AS_USUAL
+            ),
             Err(Reason::UnsupportedChatTemplate.into())
         );
     }

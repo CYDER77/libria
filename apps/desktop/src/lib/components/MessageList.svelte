@@ -18,13 +18,34 @@
     messages: readonly ChatMessage[]
     /** Whether the reply being asked for waits for the model to be free. */
     waiting?: boolean
+    /** Whether the model thinks now and can be asked for its answer. */
+    canEndReasoning?: boolean
+    /** Whether the model can go on now with the last reply, cut by its length. */
+    canContinue?: boolean
+    /** Asks the model, still thinking, for its answer. */
+    onEndReasoning: () => void
+    /** Has the model go on with the last reply. */
+    onContinue: () => void
+    /** Starts a new conversation. */
+    onNewConversation: () => void
     /** Opens a web link in the user's browser. */
     onOpenLink: (url: string) => Promise<void>
     /** Puts text on the clipboard. */
     onCopy: (text: string) => Promise<void>
   }
 
-  let { conversation = null, messages, waiting = false, onOpenLink, onCopy }: Props = $props()
+  let {
+    conversation = null,
+    messages,
+    waiting = false,
+    canEndReasoning = false,
+    canContinue = false,
+    onEndReasoning,
+    onContinue,
+    onNewConversation,
+    onOpenLink,
+    onCopy,
+  }: Props = $props()
 
   const follower = new BottomFollower()
   const userTurns = $derived(messages.filter((message) => message.role === 'user').length)
@@ -53,8 +74,20 @@
   {@attach follower.attach}
 >
   <ol class="turns">
-    {#each messages as message, index (index)}
-      <MessageItem {message} waiting={waiting && message.streaming} {onOpenLink} {onCopy} />
+    <!-- Keyed by conversation too: a reasoning opened in one is not open in the next. -->
+    {#each messages as message, index (`${conversation}/${index}`)}
+      <MessageItem
+        {message}
+        waiting={waiting && message.streaming}
+        last={index === messages.length - 1}
+        {canEndReasoning}
+        {canContinue}
+        {onEndReasoning}
+        {onContinue}
+        {onNewConversation}
+        {onOpenLink}
+        {onCopy}
+      />
     {/each}
   </ol>
 </div>

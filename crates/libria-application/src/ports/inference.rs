@@ -1,6 +1,48 @@
-use std::ops::ControlFlow;
+use libria_domain::{GenerationParams, Message, ModelDescriptor, Reason, ReplyPart};
 
-use libria_domain::{GenerationParams, Message, ModelDescriptor, Reason};
+/// What hears a reply as an engine writes it: each piece of text with the
+/// part of the reply it belongs to, never empty. Its answer says what the
+/// engine does next.
+pub type OnChunk<'a> = dyn FnMut(ReplyPart, &str) -> NextStep + 'a;
+
+/// What an engine does once it has handed over a piece of a reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextStep {
+    /// Writes the next piece.
+    GoOn,
+    /// Has the model stop thinking and answer with what it has thought so
+    /// far. A piece or two of reasoning may still come. Asked for again, or
+    /// while the model answers, or of a model that cannot be asked (see
+    /// [`ThinkingControls::can_be_ended`]), it is the same as `GoOn`.
+    EndReasoning,
+    /// Stops writing: this was the last piece.
+    Stop,
+}
+
+/// Why an engine stopped writing a reply that did not fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// The model had said everything.
+    Finished,
+    /// The reply has as many tokens as [`GenerationParams::max_tokens`]
+    /// allows.
+    MaxTokens,
+    /// The conversation and the reply fill the context window, of this many
+    /// tokens.
+    FullContext(u32),
+    /// It was told to ([`NextStep::Stop`]).
+    Cancelled,
+}
+
+/// What can be asked of a model that thinks before it answers. The default
+/// is nothing: the model does not think, or does as it always does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ThinkingControls {
+    /// Whether [`GenerationParams::thinking`] is obeyed.
+    pub can_be_turned_off: bool,
+    /// Whether [`NextStep::EndReasoning`] is.
+    pub can_be_ended: bool,
+}
 
 /// The port through which the application drives a language model,
 /// whatever library runs it. Every call blocks until it is done.
@@ -41,12 +83,22 @@ pub trait InferenceEngine {
     /// in memory.
     fn loaded_model(&self) -> Option<&ModelDescriptor>;
 
+    /// What can be asked of the model loaded about its thinking; nothing
+    /// when no model is loaded.
+    fn thinking_controls(&self) -> ThinkingControls;
+
     /// Writes the reply that follows `messages` (system prompt first, if
-    /// any), handing each piece of text to `on_chunk` as soon as it exists.
+    /// any), handing each piece of text to `on_chunk` as soon as it exists,
+    /// and returns why it stopped. When the last message is a reply of the
+    /// model, goes on with that one, and hands over only what follows.
     ///
-    /// The engine stops as soon as `on_chunk` returns `Break`, and then
-    /// returns `Ok`: being stopped is a normal end, not an error. This is
-    /// how the user cancels a reply, between two chunks.
+    /// Earlier replies come with their reasoning. The engine gives it to a
+    /// model whose chat template reads it again, unless the context window
+    /// would then lack room for the reply; the others read the answers
+    /// alone.
+    ///
+    /// Being told to stop is a normal end, not an error: this is how the
+    /// user cancels a reply, between two chunks.
     // `on_chunk` is a trait object rather than a generic parameter: a
     // generic method would stop the trait from being used as
     // `dyn InferenceEngine`, and the app picks its engine at run time.
@@ -54,8 +106,8 @@ pub trait InferenceEngine {
         &mut self,
         messages: &[Message],
         params: GenerationParams,
-        on_chunk: &mut dyn FnMut(&str) -> ControlFlow<()>,
-    ) -> Result<(), InferenceError>;
+        on_chunk: &mut OnChunk<'_>,
+    ) -> Result<StopReason, InferenceError>;
 }
 
 /// Why an inference engine could not do what was asked. Adapters translate

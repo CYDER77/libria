@@ -194,7 +194,17 @@ export const en = {
     assistant: 'LibrIA',
     writing: 'LibrIA is writing…',
     waiting: 'Waiting for the model…',
+    thinking: 'LibrIA is thinking…',
+    /** On the folded reasoning, while the model thinks. */
+    thinkingFor: (seconds: number) => `Thinking… ${seconds} s`,
+    /** What the model thought before it answered; also the switch that turns it off. */
+    reasoning: 'Reasoning',
+    skipToAnswer: 'Skip to the answer',
     interrupted: 'Stopped before the end',
+    cutByLength: (tokens: string) => `Cut: maximum length reached (${tokens} tokens).`,
+    cutByContext: (tokens: string) =>
+      `Cut: the conversation fills the model’s window (${tokens} tokens).`,
+    continue: 'Continue',
     message: 'Message',
     placeholder: 'Write a message…',
     placeholderNoModel: 'Choose a model to start writing',

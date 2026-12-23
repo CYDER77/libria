@@ -16,13 +16,11 @@
 // treats `#[test]` functions as tests; here too, failing loudly is the point.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::ops::ControlFlow;
-
 use libria_domain::{
-    GenerationParams, MaxTokens, Message, ModelDescriptor, Role, Seed, Temperature,
+    GenerationParams, MaxTokens, Message, ModelDescriptor, ReplyPart, Role, Seed, Temperature,
 };
 
-use crate::ports::{InferenceEngine, InferenceError};
+use crate::ports::{InferenceEngine, InferenceError, NextStep, StopReason};
 
 /// How many tokens the context window of a bench's engine holds: room for
 /// a short question and its answer, not for a conversation of 1,200 words.
@@ -38,9 +36,10 @@ pub trait EngineBench {
     /// [`CONTEXT_WINDOW_TOKENS`] tokens.
     fn engine(&mut self) -> Self::Engine;
 
-    /// A chat model the engine runs: it knows that Paris is the capital of
-    /// France, and answers a short question in French, accents included,
-    /// in fewer than 200 tokens.
+    /// A chat model the engine runs, which does not think before it
+    /// answers: it knows that Paris is the capital of France, answers a
+    /// short question in French, accents included, in fewer than 200
+    /// tokens, and counts as far as it is asked to.
     fn chat_model(&mut self) -> ModelDescriptor;
 
     /// A model in a format the engine runs, where nothing is on disk.
@@ -95,8 +94,10 @@ macro_rules! inference_engine_contract {
         $crate::inference_engine_contract!(@rules $new_bench; [$(#[$chat_model_meta])*];
             a_loaded_model_is_reported_as_it_was_described,
             a_reply_is_streamed_in_whole_characters_and_ends_on_its_own,
-            a_reply_stops_as_soon_as_the_caller_says_break,
+            a_reply_stops_as_soon_as_the_caller_says_so,
             a_reply_stops_at_max_tokens,
+            a_reply_that_fills_the_context_window_says_so,
+            a_reply_cut_short_goes_on_where_it_stopped,
             a_conversation_longer_than_the_context_window_is_refused,
             checking_a_model_changes_nothing,
             loading_a_missing_model_keeps_the_model_loaded,
@@ -150,6 +151,13 @@ fn long_story() -> [Message; 1] {
     [user("Write a long story about a lighthouse keeper.")]
 }
 
+/// A request the chat model answers by counting up to `last`.
+fn count_to(last: u32) -> Message {
+    user(&format!(
+        "Count from 1 to {last}, separated by commas, without stopping."
+    ))
+}
+
 /// Runs a generation and returns its outcome and every chunk received.
 /// `keep_going` sees the chunks received so far and says whether to go on.
 fn generate(
@@ -157,14 +165,15 @@ fn generate(
     messages: &[Message],
     params: GenerationParams,
     keep_going: impl Fn(&[String]) -> bool,
-) -> (Result<(), InferenceError>, Vec<String>) {
+) -> (Result<StopReason, InferenceError>, Vec<String>) {
     let mut chunks = Vec::new();
-    let outcome = engine.generate(messages, params, &mut |chunk: &str| {
+    let outcome = engine.generate(messages, params, &mut |part, chunk| {
+        assert_eq!(part, ReplyPart::Answer, "this model does not think");
         chunks.push(chunk.to_owned());
         if keep_going(&chunks) {
-            ControlFlow::Continue(())
+            NextStep::GoOn
         } else {
-            ControlFlow::Break(())
+            NextStep::Stop
         }
     });
     (outcome, chunks)
@@ -269,7 +278,8 @@ pub fn a_loaded_model_is_reported_as_it_was_described(mut bench: impl EngineBenc
 /// A reply comes in several chunks, as soon as each exists. No chunk cuts
 /// a character in two, accents included, which take several bytes. The
 /// reply answers the question, so the engine laid out the conversation
-/// the way the model reads it, and ends when the model says it is done.
+/// the way the model reads it, and ends when the model says it is done,
+/// which the engine tells ([`StopReason::Finished`]).
 pub fn a_reply_is_streamed_in_whole_characters_and_ends_on_its_own(mut bench: impl EngineBench) {
     let mut engine = engine_with_chat_model(&mut bench);
     let max_tokens = 200;
@@ -281,7 +291,7 @@ pub fn a_reply_is_streamed_in_whole_characters_and_ends_on_its_own(mut bench: im
         |_| true,
     );
 
-    assert_eq!(outcome, Ok(()));
+    assert_eq!(outcome, Ok(StopReason::Finished));
     let reply = chunks.concat();
     assert!(
         chunks.len() > 1,
@@ -301,31 +311,67 @@ pub fn a_reply_is_streamed_in_whole_characters_and_ends_on_its_own(mut bench: im
     );
 }
 
-/// The engine stops as soon as the caller says `Break`, hands over no
-/// other chunk, and ends with `Ok`: being stopped is a normal end.
-pub fn a_reply_stops_as_soon_as_the_caller_says_break(mut bench: impl EngineBench) {
+/// The engine stops as soon as the caller says so, hands over no other
+/// chunk, and ends with [`StopReason::Cancelled`]: being stopped is a normal
+/// end, not an error.
+pub fn a_reply_stops_as_soon_as_the_caller_says_so(mut bench: impl EngineBench) {
     let mut engine = engine_with_chat_model(&mut bench);
 
     let (outcome, chunks) = generate(&mut engine, &long_story(), deterministic(200), |chunks| {
         chunks.len() < 3
     });
 
-    assert_eq!(outcome, Ok(()));
+    assert_eq!(outcome, Ok(StopReason::Cancelled));
     assert_eq!(chunks.len(), 3, "chunks received: {chunks:?}");
 }
 
-/// A reply ends, with `Ok`, once it holds `max_tokens` tokens: at most one
-/// chunk each.
+/// A reply ends, with [`StopReason::MaxTokens`], once it holds `max_tokens`
+/// tokens: at most one chunk each.
 pub fn a_reply_stops_at_max_tokens(mut bench: impl EngineBench) {
     let mut engine = engine_with_chat_model(&mut bench);
 
     let (outcome, chunks) = generate(&mut engine, &long_story(), deterministic(5), |_| true);
 
-    assert_eq!(outcome, Ok(()));
+    assert_eq!(outcome, Ok(StopReason::MaxTokens));
     assert!(
         (1..=5).contains(&chunks.len()),
         "chunks received: {chunks:?}"
     );
+}
+
+/// A reply that may have more tokens than the context window has room for
+/// ends once the window is full, with [`StopReason::FullContext`] and the
+/// window's size: it is not finished, and cannot go on.
+pub fn a_reply_that_fills_the_context_window_says_so(mut bench: impl EngineBench) {
+    let mut engine = engine_with_chat_model(&mut bench);
+    let params = deterministic(4 * CONTEXT_WINDOW_TOKENS);
+
+    let (outcome, chunks) = generate(&mut engine, &[count_to(400)], params, |_| true);
+
+    assert_eq!(
+        outcome,
+        Ok(StopReason::FullContext(CONTEXT_WINDOW_TOKENS)),
+        "after {} chunks",
+        chunks.len()
+    );
+}
+
+/// When the last message is a reply of the model, the engine goes on with
+/// it: only what follows is handed over, as if it had never been cut.
+pub fn a_reply_cut_short_goes_on_where_it_stopped(mut bench: impl EngineBench) {
+    let mut engine = engine_with_chat_model(&mut bench);
+    let cut = Message::new(Role::Assistant, "1, 2, 3, 4, 5, 6,").unwrap();
+
+    let (outcome, chunks) = generate(
+        &mut engine,
+        &[count_to(400), cut],
+        deterministic(12),
+        |_| true,
+    );
+
+    assert_eq!(outcome, Ok(StopReason::MaxTokens));
+    let rest = chunks.concat();
+    assert!(rest.trim_start().starts_with("7, 8,"), "went on: {rest:?}");
 }
 
 /// A conversation that does not fit in the context window is refused with
@@ -358,7 +404,7 @@ pub fn checking_a_model_changes_nothing(mut bench: impl EngineBench) {
     assert_eq!(engine.loaded_model(), Some(&chat_model));
     assert!(engine.held_bytes() > 0, "the model takes no memory");
     let (outcome, _) = generate(&mut engine, &long_story(), deterministic(5), |_| true);
-    assert_eq!(outcome, Ok(()));
+    assert_eq!(outcome, Ok(StopReason::MaxTokens));
 }
 
 /// A model where nothing is on disk is refused before the model loaded
@@ -387,7 +433,7 @@ pub fn loading_a_model_replaces_the_one_loaded_before(mut bench: impl EngineBenc
     let (outcome, chunks) = generate(&mut engine, &long_story(), deterministic(5), |_| true);
 
     assert_eq!(engine.loaded_model(), Some(&renamed));
-    assert_eq!(outcome, Ok(()));
+    assert_eq!(outcome, Ok(StopReason::MaxTokens));
     assert!(!chunks.is_empty(), "no reply after the second load");
 }
 

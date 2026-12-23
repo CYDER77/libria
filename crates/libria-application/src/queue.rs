@@ -38,8 +38,18 @@ pub struct StateChange {
     pub state: GenerationState,
 }
 
-/// Asks a reply being written to stop. Clones share one signal, so the
-/// queue can raise it on one thread while the engine checks it on another.
+/// What a request asks the model to write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Turn {
+    /// A reply to the user's last message.
+    Reply,
+    /// The rest of its last reply, which its length had cut.
+    Continuation,
+}
+
+/// Asks a reply being written to stop, or its reasoning alone to end.
+/// Clones share one signal, so the queue can raise it on one thread while
+/// the engine checks it on another.
 #[derive(Debug, Clone, Default)]
 pub struct StopSignal(
     // An `Arc` is a pointer shared by several owners, possibly on several
@@ -49,7 +59,7 @@ pub struct StopSignal(
 );
 
 impl StopSignal {
-    /// Asks the reply to stop. It stops after the piece being handed over.
+    /// Asks for the stop, which comes after the piece being handed over.
     pub fn raise(&self) {
         self.0.store(true, Ordering::SeqCst);
     }
@@ -78,6 +88,7 @@ pub struct GenerationQueue<L> {
 #[derive(Debug)]
 struct Waiting<L> {
     conversation: ConversationId,
+    turn: Turn,
     listener: L,
 }
 
@@ -86,14 +97,17 @@ struct Waiting<L> {
 struct Running {
     conversation: ConversationId,
     stop: StopSignal,
+    end_reasoning: StopSignal,
 }
 
 /// A request whose turn has come, taken off the queue.
 #[derive(Debug)]
 pub(crate) struct Started<L> {
     pub(crate) conversation: ConversationId,
+    pub(crate) turn: Turn,
     pub(crate) listener: L,
     pub(crate) stop: StopSignal,
+    pub(crate) end_reasoning: StopSignal,
 }
 
 // Written by hand: `#[derive(Default)]` would ask `L` to have a default
@@ -173,6 +187,18 @@ impl<L: ReplyListener> GenerationQueue<L> {
         }
     }
 
+    /// Asks the reply being written in `conversation` to end its reasoning
+    /// and answer. Raised before the model has begun to think, the request
+    /// holds until it does. Does nothing when no reply is being written
+    /// there.
+    pub fn end_reasoning(&self, conversation: ConversationId) {
+        if let Some(running) = &self.running
+            && running.conversation == conversation
+        {
+            running.end_reasoning.raise();
+        }
+    }
+
     /// Cancels every request, as when the app closes: each waiting reply is
     /// withdrawn (its listener hears at once that it ended), and the reply
     /// being written is asked to stop; it ends as usual, with the text
@@ -195,9 +221,10 @@ impl<L: ReplyListener> GenerationQueue<L> {
 
     /// Puts a request at the end of the queue. The caller has checked that
     /// `conversation` is idle.
-    pub(crate) fn push(&mut self, conversation: ConversationId, listener: L) {
+    pub(crate) fn push(&mut self, conversation: ConversationId, turn: Turn, listener: L) {
         self.waiting.push_back(Waiting {
             conversation,
+            turn,
             listener,
         });
         self.record(conversation, GenerationState::Queued);
@@ -211,18 +238,23 @@ impl<L: ReplyListener> GenerationQueue<L> {
         }
         let Waiting {
             conversation,
+            turn,
             listener,
         } = self.waiting.pop_front()?;
         let stop = StopSignal::default();
+        let end_reasoning = StopSignal::default();
         self.running = Some(Running {
             conversation,
             stop: stop.clone(),
+            end_reasoning: end_reasoning.clone(),
         });
         self.record(conversation, GenerationState::Generating);
         Some(Started {
             conversation,
+            turn,
             listener,
             stop,
+            end_reasoning,
         })
     }
 
@@ -258,6 +290,7 @@ impl<L: ReplyListener> GenerationQueue<L> {
 
 #[cfg(test)]
 mod tests {
+    use libria_domain::ReplyPart;
     use uuid::Uuid;
 
     use super::*;
@@ -285,7 +318,7 @@ mod tests {
         let mut listeners = Vec::new();
         for &conversation in conversations {
             let listener = FakeReplyListener::default();
-            queue.push(conversation, listener.clone());
+            queue.push(conversation, Turn::Reply, listener.clone());
             listeners.push(listener);
         }
         (queue, listeners)
@@ -351,7 +384,7 @@ mod tests {
             mut listener,
             ..
         } = queue.start_next().unwrap();
-        listener.on_chunk("Hi");
+        listener.on_chunk(ReplyPart::Answer, "Hi");
 
         assert_eq!(conversation, id(1));
         assert_eq!(listeners[0].chunks(), ["Hi"]);
@@ -417,6 +450,32 @@ mod tests {
 
         assert!(first.stop.is_raised());
         assert!(!second.stop.is_raised());
+    }
+
+    #[test]
+    fn a_request_says_what_the_model_is_to_write() {
+        let mut queue = GenerationQueue::new();
+        queue.push(id(1), Turn::Continuation, FakeReplyListener::default());
+
+        assert_eq!(queue.start_next().unwrap().turn, Turn::Continuation);
+    }
+
+    #[test]
+    fn only_the_reply_being_written_can_be_asked_to_end_its_reasoning() {
+        let (mut queue, _) = queue_with(&[id(1), id(2)]);
+        let first = queue.start_next().unwrap();
+
+        queue.end_reasoning(id(2));
+        let asked_of_a_waiting_one = first.end_reasoning.is_raised();
+        queue.end_reasoning(id(1));
+        queue.finish(id(1));
+        let second = queue.start_next().unwrap();
+
+        assert!(!asked_of_a_waiting_one);
+        assert!(first.end_reasoning.is_raised());
+        // It goes on, with its answer.
+        assert!(!first.stop.is_raised());
+        assert!(!second.end_reasoning.is_raised());
     }
 
     #[test]
@@ -508,7 +567,7 @@ mod tests {
     fn a_request_made_while_a_model_loads_waits_for_the_load() {
         let mut queue = GenerationQueue::new();
         queue.begin_model_load().unwrap();
-        queue.push(id(1), FakeReplyListener::default());
+        queue.push(id(1), Turn::Reply, FakeReplyListener::default());
 
         let during_the_load = start(&mut queue);
         queue.end_model_load();

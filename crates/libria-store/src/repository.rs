@@ -2,7 +2,7 @@ use std::path::Path;
 
 use libria_application::ports::{ConversationRepository, ConversationSummary, RepositoryError};
 use libria_domain::{
-    Conversation, ConversationId, ConversationParts, Message, Role, Timestamp, Title,
+    Conversation, ConversationId, ConversationParts, Interruption, Message, Role, Timestamp, Title,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use uuid::Uuid;
@@ -45,14 +45,15 @@ impl SqliteConversationRepository {
         let id = id_text(parts.id);
         transaction.execute(
             "INSERT INTO conversations \
-                 (id, title, created_at, updated_at, last_model_name, system_prompt) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                 (id, title, created_at, updated_at, last_model_name, system_prompt, thinking) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
              ON CONFLICT (id) DO UPDATE SET \
                  title = excluded.title, \
                  created_at = excluded.created_at, \
                  updated_at = excluded.updated_at, \
                  last_model_name = excluded.last_model_name, \
-                 system_prompt = excluded.system_prompt",
+                 system_prompt = excluded.system_prompt, \
+                 thinking = excluded.thinking",
             params![
                 id,
                 parts.title.as_ref().map(Title::as_str),
@@ -60,6 +61,7 @@ impl SqliteConversationRepository {
                 parts.updated_at.as_unix_millis(),
                 parts.last_model_name,
                 parts.system_prompt,
+                parts.thinking,
             ],
         )?;
         replace_messages(&transaction, &id, &parts.messages)?;
@@ -76,7 +78,7 @@ impl SqliteConversationRepository {
         let id_text = id_text(id);
         let Some(row) = transaction
             .query_row(
-                "SELECT title, created_at, updated_at, last_model_name, system_prompt \
+                "SELECT title, created_at, updated_at, last_model_name, system_prompt, thinking \
                  FROM conversations WHERE id = ?1",
                 [&id_text],
                 ConversationRow::read,
@@ -154,17 +156,21 @@ fn replace_messages(
 ) -> Result<(), StoreError> {
     transaction.execute("DELETE FROM messages WHERE conversation_id = ?1", [id])?;
     let mut insert = transaction.prepare(
-        "INSERT INTO messages (conversation_id, position, role, text, interrupted) \
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO messages \
+             (conversation_id, position, role, text, reasoning, interruption, limit_tokens) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
     // Counted as i64, SQLite's integer type, rather than `enumerate`'s usize.
     for (position, message) in (0_i64..).zip(messages) {
+        let (interruption, limit) = message.interruption().map(interruption_columns).unzip();
         insert.execute(params![
             id,
             position,
             role_name(message.role()),
             message.text(),
-            message.is_interrupted(),
+            message.reasoning(),
+            interruption,
+            limit.flatten(),
         ])?;
     }
     Ok(())
@@ -173,19 +179,25 @@ fn replace_messages(
 /// The messages of the conversation `id`, oldest first.
 fn read_messages(connection: &Connection, id: &str) -> Result<Vec<Message>, StoreError> {
     let mut statement = connection.prepare(
-        "SELECT role, text, interrupted FROM messages \
+        "SELECT role, text, reasoning, interruption, limit_tokens FROM messages \
          WHERE conversation_id = ?1 ORDER BY position",
     )?;
     let rows = statement.query_map([id], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
-            row.get::<_, bool>(2)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<u32>>(4)?,
         ))
     })?;
     rows.map(|row| {
-        let (role, text, interrupted) = row?;
-        Ok(Message::restore(role_from_name(&role)?, text, interrupted)?)
+        let (role, text, reasoning, interruption, limit) = row?;
+        let interruption = interruption
+            .map(|name| interruption_from_columns(name, limit))
+            .transpose()?;
+        let role = role_from_name(&role)?;
+        Ok(Message::restore(role, text, reasoning, interruption)?)
     })
     .collect()
 }
@@ -197,6 +209,7 @@ struct ConversationRow {
     updated_at: i64,
     last_model_name: Option<String>,
     system_prompt: Option<String>,
+    thinking: bool,
 }
 
 impl ConversationRow {
@@ -208,6 +221,7 @@ impl ConversationRow {
             updated_at: row.get(2)?,
             last_model_name: row.get(3)?,
             system_prompt: row.get(4)?,
+            thinking: row.get(5)?,
         })
     }
 
@@ -226,6 +240,7 @@ impl ConversationRow {
             last_model_name: self.last_model_name,
             system_prompt: self.system_prompt,
             messages,
+            thinking: self.thinking,
         };
         Ok(Conversation::restore(parts)?)
     }
@@ -260,9 +275,37 @@ fn role_from_name(name: &str) -> Result<Role, StoreError> {
     }
 }
 
+/// How an interruption is stored: its name, and the limit it met if any.
+fn interruption_columns(interruption: Interruption) -> (&'static str, Option<u32>) {
+    match interruption {
+        Interruption::Stopped => ("stopped", None),
+        Interruption::MaxTokens(tokens) => ("max_tokens", Some(tokens)),
+        Interruption::FullContext(tokens) => ("full_context", Some(tokens)),
+    }
+}
+
+fn interruption_from_columns(name: String, limit: Option<u32>) -> Result<Interruption, StoreError> {
+    match (name.as_str(), limit) {
+        ("stopped", None) => Ok(Interruption::Stopped),
+        ("max_tokens", Some(tokens)) => Ok(Interruption::MaxTokens(tokens)),
+        ("full_context", Some(tokens)) => Ok(Interruption::FullContext(tokens)),
+        _ => Err(StoreError::UnknownInterruption(name)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_interruption_unknown_or_without_its_limit_is_refused() {
+        for (name, limit) in [("tired", None), ("max_tokens", None), ("stopped", Some(1))] {
+            assert!(matches!(
+                interruption_from_columns(name.to_owned(), limit),
+                Err(StoreError::UnknownInterruption(unknown)) if unknown == name
+            ));
+        }
+    }
 
     #[test]
     fn each_role_is_read_back_from_its_stored_name() {

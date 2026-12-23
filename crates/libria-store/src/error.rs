@@ -32,6 +32,10 @@ pub(crate) enum StoreError {
     /// A stored message has a role this app does not know.
     #[error("a stored message has an unknown role: {0:?}")]
     UnknownRole(String),
+    /// A stored reply was cut for a reason this app does not know, or by a
+    /// limit without its size.
+    #[error("a stored reply has an unknown interruption: {0:?}")]
+    UnknownInterruption(String),
     /// A stored model or download has a format this app does not know.
     #[error("a stored model has an unknown format: {0:?}")]
     UnknownFormat(String),

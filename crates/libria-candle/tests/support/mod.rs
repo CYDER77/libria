@@ -61,6 +61,15 @@ pub enum Writes {
 /// Writes a tiny Qwen2 model in `folder`, created if needed, and returns
 /// its description.
 pub fn write_tiny_model(folder: &Path, writes: Writes) -> ModelDescriptor {
+    write_tiny_model_with_template(folder, writes, TEMPLATE)
+}
+
+/// The same, with this chat template.
+pub fn write_tiny_model_with_template(
+    folder: &Path,
+    writes: Writes,
+    template: &str,
+) -> ModelDescriptor {
     fs::create_dir_all(folder).unwrap();
     fs::write(folder.join("config.json"), CONFIG).unwrap();
     fs::write(
@@ -70,7 +79,7 @@ pub fn write_tiny_model(folder: &Path, writes: Writes) -> ModelDescriptor {
     .unwrap();
     fs::write(folder.join("tokenizer.json"), tokenizer_json()).unwrap();
     let tokenizer_config = serde_json::json!({
-        "chat_template": TEMPLATE,
+        "chat_template": template,
         "bos_token": null,
         "eos_token": "<|im_end|>",
     });

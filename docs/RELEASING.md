@@ -18,8 +18,9 @@ Security Policy, the built app does.
 4. **Checks.** `just ci`, then `just test-model` with `LIBRIA_TEST_MODEL`
    set (see `crates/libria-llama-server/README.md`), `just test-safetensors`
    with `LIBRIA_TEST_SAFETENSORS_MODEL` set (see
-   `crates/libria-candle/README.md`), and `just test-both-formats` with
-   both.
+   `crates/libria-candle/README.md`), `just test-both-formats` with both,
+   and `just test-thinking` with `LIBRIA_TEST_THINKING_MODEL` set to a GGUF
+   model that thinks.
 5. **Build.** `just build`, then run the manual test script below on
    `target/release/libria`.
 6. **Tag.** Commit, then `git tag -a vX.Y.Z -m "LibrIA X.Y.Z"`, and push

@@ -17,6 +17,7 @@ import type {
   FileChoice,
   GenerationState,
   GenerationStateChange,
+  Interruption,
   LoadFailure,
   LocalModelView,
   MessageView,
@@ -26,13 +27,26 @@ import type {
   Reason,
   ReasonCode,
   RemoteModelView,
+  ReplyChunk,
+  ReplyPart,
   RepositoryFiles,
+  Role,
   SearchPage,
   SetAsideFile,
   StartupProblem,
+  ThinkingControls,
   Verdict,
 } from '../api'
 import type { Backend } from '../backend'
+
+/** A message as the worker gives it: whole and without reasoning, unless `more` says otherwise. */
+export function storedMessage(
+  role: Role,
+  text: string,
+  more: Partial<MessageView> = {},
+): MessageView {
+  return { role, text, reasoning: null, interruption: null, ...more }
+}
 
 /** The format of what is at `path`: a GGUF file by its name, a safetensors folder otherwise. */
 function formatAt(path: string): ModelFormat {
@@ -230,14 +244,20 @@ export interface FakeConversation {
   /** When it last changed, in milliseconds since the Unix epoch. */
   updatedAt: number
   state: GenerationState
+  /** Whether the model may think before its next replies here. */
+  thinking: boolean
   messages: MessageView[]
 }
 
 /** A reply asked for and not ended: the first one is being written. */
 interface PendingReply {
   conversationId: string
-  onChunk: (chunk: string) => void
+  onChunk: (chunk: ReplyChunk) => void
+  /** What was streamed of it, after what the reply it goes on with held. */
+  reasoning: string
   text: string
+  /** Whether it goes on with the last reply instead of adding one. */
+  continues: boolean
   control: Pending
 }
 
@@ -265,6 +285,8 @@ export class FakeBackend implements Backend {
   importFailure: (Partial<Failure> & { code: ErrorCode }) | null = null
   /** Every path it was asked to load, oldest first. */
   readonly loads: string[] = []
+  /** What can be asked of the thinking of the models it loads. */
+  thinkingControls: ThinkingControls = { canBeTurnedOff: false, canBeEnded: false }
   /** How many conversations it was asked to start. */
   created = 0
   /** Every message it was asked to send, oldest first. */
@@ -279,8 +301,14 @@ export class FakeBackend implements Backend {
   readonly copied: string[] = []
   /** The conversation of each stop asked for, oldest first. */
   readonly stops: string[] = []
+  /** The conversation of each reply it was asked to go on with, oldest first. */
+  readonly continued: string[] = []
+  /** The conversation of each reasoning it was asked to end, oldest first. */
+  readonly endedReasonings: string[] = []
+  /** When set, every choice to think or not is refused with this code. */
+  thinkingFailure: ErrorCode | null = null
   /** The chunk callback of the last message sent, kept after the reply ends. */
-  lastOnChunk: ((chunk: string) => void) | null = null
+  lastOnChunk: ((chunk: ReplyChunk) => void) | null = null
   /** The worker's conversations, oldest first. */
   readonly conversations: FakeConversation[] = []
   /** The models of the library, in the order added. */
@@ -318,7 +346,7 @@ export class FakeBackend implements Backend {
   /** "owner/name/file" of each download cancelled, oldest first. */
   readonly cancels: string[] = []
 
-  #load: Pending | null = null
+  #load: Pending<ThinkingControls> | null = null
   #check: Pending<Verdict> | null = null
   #replies: PendingReply[] = []
   #listeners = new Set<(change: GenerationStateChange) => void>()
@@ -340,11 +368,17 @@ export class FakeBackend implements Backend {
   addConversation({
     title = null,
     updatedAt = this.#now(),
+    thinking = true,
     messages = [],
-  }: { title?: string | null; updatedAt?: number; messages?: MessageView[] } = {}): string {
+  }: {
+    title?: string | null
+    updatedAt?: number
+    thinking?: boolean
+    messages?: MessageView[]
+  } = {}): string {
     this.#stored += 1
     const id = `stored-${this.#stored}`
-    this.conversations.push({ id, title, updatedAt, state: 'idle', messages })
+    this.conversations.push({ id, title, updatedAt, state: 'idle', thinking, messages })
     return id
   }
 
@@ -382,16 +416,16 @@ export class FakeBackend implements Backend {
     return Promise.resolve({ ...model })
   }
 
-  loadModel(path: string): Promise<void> {
+  loadModel(path: string): Promise<ThinkingControls> {
     this.loads.push(path)
-    const { promise, control } = pending()
+    const { promise, control } = pending<ThinkingControls>()
     this.#load = control
     return promise
   }
 
   /** Ends the pending load with success. */
   finishLoading(): void {
-    this.#load?.resolve()
+    this.#load?.resolve({ ...this.thinkingControls })
     this.#load = null
   }
 
@@ -641,13 +675,14 @@ export class FakeBackend implements Backend {
   }
 
   /** Starts a conversation, named `conversation-1`, `conversation-2`… */
-  createConversation(): Promise<ConversationView> {
+  createConversation(thinking: boolean): Promise<ConversationView> {
     this.created += 1
     const conversation: FakeConversation = {
       id: `conversation-${this.created}`,
       title: null,
       updatedAt: this.#now(),
       state: 'idle',
+      thinking,
       messages: [],
     }
     this.conversations.push(conversation)
@@ -713,7 +748,7 @@ export class FakeBackend implements Backend {
   sendMessage(
     conversationId: string,
     text: string,
-    onChunk: (chunk: string) => void,
+    onChunk: (chunk: ReplyChunk) => void,
   ): Promise<void> {
     this.sent.push({ conversationId, text })
     this.lastOnChunk = onChunk
@@ -721,13 +756,47 @@ export class FakeBackend implements Backend {
     if (conversation === undefined) {
       return Promise.reject('conversation_not_found')
     }
-    conversation.messages.push({ role: 'user', text, interrupted: false })
+    conversation.messages.push(storedMessage('user', text))
     conversation.title ??= tidy(text)
     conversation.updatedAt = this.#now()
+    return this.#queue({ conversationId, onChunk, reasoning: '', text: '', continues: false })
+  }
+
+  /** Queues the rest of the last reply, which the worker refuses unless its length cut it. */
+  continueReply(conversationId: string, onChunk: (chunk: ReplyChunk) => void): Promise<void> {
+    this.continued.push(conversationId)
+    const last = this.#find(conversationId)?.messages.at(-1)
+    if (last?.interruption?.kind !== 'max_tokens') {
+      return Promise.reject('internal')
+    }
+    const { text, reasoning } = last
+    return this.#queue({
+      conversationId,
+      onChunk,
+      reasoning: reasoning ?? '',
+      text,
+      continues: true,
+    })
+  }
+
+  #queue(reply: Omit<PendingReply, 'control'>): Promise<void> {
     const { promise, control } = pending()
-    this.#replies.push({ conversationId, onChunk, text: '', control })
-    this.changeState(conversationId, this.#replies.length === 1 ? 'generating' : 'queued')
+    this.#replies.push({ ...reply, control })
+    this.changeState(reply.conversationId, this.#replies.length === 1 ? 'generating' : 'queued')
     return promise
+  }
+
+  endReasoning(conversationId: string): Promise<void> {
+    this.endedReasonings.push(conversationId)
+    return Promise.resolve()
+  }
+
+  setThinking(conversationId: string, thinking: boolean): Promise<void> {
+    if (this.thinkingFailure !== null) {
+      return Promise.reject(this.thinkingFailure)
+    }
+    this.conversation(conversationId).thinking = thinking
+    return Promise.resolve()
   }
 
   #reply({ conversationId }: ReplyChoice): PendingReply | undefined {
@@ -736,29 +805,34 @@ export class FakeBackend implements Backend {
       : this.#replies.find((reply) => reply.conversationId === conversationId)
   }
 
-  /** Streams one piece of the reply being written, or of the one named. */
-  emit(chunk: string, choice: ReplyChoice = {}): void {
+  /** Streams one piece of the reply being written, or of the one named: of its answer by default. */
+  emit(text: string, { part = 'answer', ...choice }: { part?: ReplyPart } & ReplyChoice = {}): void {
     const reply = this.#reply(choice)
     if (reply !== undefined) {
-      reply.text += chunk
-      reply.onChunk(chunk)
+      if (part === 'reasoning') {
+        reply.reasoning += text
+      } else {
+        reply.text += text
+      }
+      reply.onChunk({ part, text })
     }
   }
 
   /**
-   * Ends the reply being written, or the one named. The worker keeps what
-   * was streamed, or `kept` when given, to play a worker whose text differs
-   * from what the screen saw; the next reply waiting then starts.
+   * Ends the reply being written, or the one named, cut by `interruption`
+   * if given. The worker keeps what was streamed, or `kept` for its answer
+   * when given, to play a worker whose text differs from what the screen
+   * saw; the next reply waiting then starts.
    */
   finishReply({
-    interrupted = false,
+    interruption = null,
     kept,
     ...choice
-  }: { interrupted?: boolean; kept?: string } & ReplyChoice = {}): void {
+  }: { interruption?: Interruption | null; kept?: string } & ReplyChoice = {}): void {
     const reply = this.#reply(choice)
     if (reply !== undefined) {
       const conversation = this.conversation(reply.conversationId)
-      conversation.messages.push({ role: 'assistant', text: kept ?? reply.text, interrupted })
+      this.#keep(reply, conversation, kept ?? reply.text, interruption)
       conversation.updatedAt = this.#now()
       this.#end(reply, conversation)
       reply.control.resolve()
@@ -770,12 +844,27 @@ export class FakeBackend implements Backend {
     const reply = this.#reply(choice)
     if (reply !== undefined) {
       const conversation = this.conversation(reply.conversationId)
-      if (reply.text !== '') {
-        conversation.messages.push({ role: 'assistant', text: reply.text, interrupted: true })
+      if (reply.text !== '' || reply.reasoning !== '') {
+        this.#keep(reply, conversation, reply.text, { kind: 'stopped' })
       }
       this.#end(reply, conversation)
       reply.control.reject(code)
     }
+  }
+
+  /** Adds `reply` to `conversation`, or puts it in place of the reply it goes on with. */
+  #keep(
+    { reasoning, continues }: PendingReply,
+    conversation: FakeConversation,
+    text: string,
+    interruption: Interruption | null,
+  ): void {
+    if (continues) {
+      conversation.messages.pop()
+    }
+    conversation.messages.push(
+      storedMessage('assistant', text, { reasoning: reasoning || null, interruption }),
+    )
   }
 
   /** Takes `reply` off the queue, and starts the next one if it was being written. */
@@ -838,6 +927,7 @@ function view(conversation: FakeConversation): ConversationView {
     id: conversation.id,
     title: conversation.title,
     state: conversation.state,
+    thinking: conversation.thinking,
     messages: conversation.messages.map((message) => ({ ...message })),
   }
 }

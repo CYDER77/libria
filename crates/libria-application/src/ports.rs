@@ -22,7 +22,9 @@ pub use downloader::{
 };
 pub use engine_description::EngineDescription;
 pub use ids::IdGenerator;
-pub use inference::{InferenceEngine, InferenceError};
+pub use inference::{
+    InferenceEngine, InferenceError, NextStep, OnChunk, StopReason, ThinkingControls,
+};
 pub use library::{LibraryError, ModelLibrary};
 pub use memory::SystemMemory;
 pub use reply::ReplyListener;

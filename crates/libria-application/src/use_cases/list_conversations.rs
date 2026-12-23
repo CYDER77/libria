@@ -37,7 +37,8 @@ mod tests {
         let mut created = Vec::new();
         for &time in times {
             clock.set(at(time));
-            let conversation = create_conversation(&mut repository, &clock, &mut ids).unwrap();
+            let conversation =
+                create_conversation(&mut repository, &clock, &mut ids, true).unwrap();
             created.push(conversation.id());
         }
         Setup {

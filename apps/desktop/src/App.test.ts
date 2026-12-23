@@ -7,7 +7,12 @@ import { i18n, type Locale } from './lib/i18n'
 import { en } from './lib/i18n/en'
 import { fr } from './lib/i18n/fr'
 import { LAST_CONVERSATION_KEY } from './lib/chat/session.svelte'
-import { CONVERSATION_ID, FakeBackend, importedModel } from './lib/testing/fake-backend'
+import {
+  CONVERSATION_ID,
+  FakeBackend,
+  importedModel,
+  storedMessage,
+} from './lib/testing/fake-backend'
 import { setNarrowWindow } from './lib/testing/media'
 
 const MODEL_FILE = 'qwen2.5-0.5b-instruct-q4_k_m.gguf'
@@ -156,7 +161,7 @@ describe('chatting', () => {
 
     await userEvent.click(screen.getByRole('button', { name: en.chat.stop }))
     expect(backend.stops).toEqual([CONVERSATION_ID])
-    backend.finishReply({ interrupted: true })
+    backend.finishReply({ interruption: { kind: 'stopped' } })
 
     expect(await screen.findByText(en.chat.interrupted)).toBeDefined()
     expect(screen.getByRole('button', { name: en.chat.send })).toBeDefined()
@@ -172,6 +177,64 @@ describe('chatting', () => {
 
     expect(backend.opened).toEqual(['https://example.com'])
     expect(backend.copied).toEqual(['ls'])
+  })
+})
+
+describe('chatting with a model that thinks', () => {
+  beforeEach(async () => {
+    backend.thinkingControls = { canBeTurnedOff: true, canBeEnded: true }
+    renderApp()
+    await loadModel()
+  })
+
+  it('folds the reasoning above the answer, and lets the user skip to it', async () => {
+    await send('17 × 23 ?')
+    backend.emit('17 × 20 = 340', { part: 'reasoning' })
+
+    await userEvent.click(await screen.findByRole('button', { name: en.chat.skipToAnswer }))
+    expect(backend.endedReasonings).toEqual([CONVERSATION_ID])
+    backend.emit('391')
+    backend.finishReply()
+
+    expect(await screen.findByText('391')).toBeDefined()
+    expect(screen.queryByRole('button', { name: en.chat.skipToAnswer })).toBeNull()
+    expect(screen.queryByText('17 × 20 = 340')).toBeNull()
+    await userEvent.click(screen.getByText(en.chat.reasoning, { selector: 'summary *' }))
+    expect(await screen.findByText('17 × 20 = 340')).toBeDefined()
+  })
+
+  it('starts the conversation without reasoning when the user turned it off', async () => {
+    await userEvent.click(screen.getByRole('switch', { name: en.chat.reasoning }))
+    await send('17 × 23 ?')
+
+    expect(backend.conversation().thinking).toBe(false)
+    expect(screen.getByRole('switch', { name: en.chat.reasoning })).toHaveProperty('checked', false)
+  })
+
+  it('goes on with a reply cut by its length', async () => {
+    await send('A story')
+    backend.emit('Once upon')
+    backend.finishReply({ interruption: { kind: 'max_tokens', tokens: 2_048 } })
+
+    await userEvent.click(await screen.findByRole('button', { name: en.chat.continue }))
+    backend.emit(' a time')
+    backend.finishReply()
+
+    expect(await screen.findByText('Once upon a time')).toBeDefined()
+    expect(messages()).toHaveLength(2)
+  })
+
+  it('offers a new conversation when this one fills the model’s window', async () => {
+    await send('A story')
+    backend.emit('Once upon')
+    backend.finishReply({ interruption: { kind: 'full_context', tokens: 4_096 } })
+
+    await screen.findByText(en.chat.cutByContext('4,096'))
+    await userEvent.click(
+      within(screen.getByRole('log')).getByRole('button', { name: en.conversations.new }),
+    )
+
+    expect(await screen.findByText(en.model.ready)).toBeDefined()
   })
 })
 
@@ -256,8 +319,8 @@ async function send(text: string) {
 }
 
 const exchange = (question: string, answer: string) => [
-  { role: 'user' as const, text: question, interrupted: false },
-  { role: 'assistant' as const, text: answer, interrupted: false },
+  storedMessage('user', question),
+  storedMessage('assistant', answer),
 ]
 
 describe('the list of conversations', () => {

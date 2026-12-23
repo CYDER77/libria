@@ -39,7 +39,16 @@ impl fmt::Debug for ApiKey {
     }
 }
 
-/// Starts the server on `port` of this machine, with the model at `model`.
+/// What the server adds to a reasoning it ends before the model does, for
+/// want of budget or because the user asked. Without it, a model may go on
+/// thinking in its answer, end mark included (Qwen3.8-27B in 1 bit: 2
+/// replies of 12, none of 8 with it), or answer at random. In English, the
+/// language most models reason in; Qwen advises such a sentence.
+const END_OF_REASONING: &str = "\n\nConsidering the limited time given by the user, I have to \
+    answer directly now, from what I have thought so far.\n";
+
+/// Starts the server on `port` of this machine, with the model at `model`,
+/// whose reasoning it ends once its budget is spent if `with_budget`.
 /// `inherited` is the environment of the app.
 pub(crate) fn serve(
     program: &ServerProgram,
@@ -48,6 +57,7 @@ pub(crate) fn serve(
     port: u16,
     key: &ApiKey,
     settings: &LlamaServerSettings,
+    with_budget: bool,
 ) -> Command {
     let mut command = base(program, inherited);
     command
@@ -65,6 +75,11 @@ pub(crate) fn serve(
         .args(["--cache-ram", &settings.prompt_cache_mib.to_string()])
         .args(["--sse-ping-interval", SIGN_OF_LIFE_SECONDS])
         .env("LLAMA_API_KEY", &key.0);
+    if with_budget {
+        command
+            .args(["--reasoning-budget", &settings.reasoning_budget.to_string()])
+            .args(["--reasoning-budget-message", END_OF_REASONING]);
+    }
     command
 }
 
@@ -154,6 +169,7 @@ mod tests {
             4321,
             &ApiKey("secret".to_owned()),
             &LlamaServerSettings::default(),
+            true,
         )
     }
 

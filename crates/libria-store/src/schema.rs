@@ -15,6 +15,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("migrations/003_models.sql"),
     include_str!("migrations/004_downloads.sql"),
     include_str!("migrations/005_model_files.sql"),
+    include_str!("migrations/006_reasoning.sql"),
 ];
 
 /// Applies the `migrations` the database at `connection` lacks, all in
@@ -83,7 +84,7 @@ mod tests {
 
         migrate(&mut connection, MIGRATIONS).unwrap();
 
-        assert_eq!(version(&connection), 5);
+        assert_eq!(version(&connection), 6);
         assert_eq!(
             tables(&connection),
             [
@@ -241,7 +242,7 @@ mod tests {
             ))
             .unwrap();
 
-        migrate(&mut connection, MIGRATIONS).unwrap();
+        migrate(&mut connection, &MIGRATIONS[..5]).unwrap();
 
         assert_eq!(
             columns(&connection, "models"),
@@ -378,6 +379,175 @@ mod tests {
         assert!(both.is_err());
     }
 
+    /// A database at version 5 holding one conversation with `messages`:
+    /// each its role, its text, and whether it was interrupted.
+    fn with_messages(messages: &[(&str, &str, bool)]) -> Connection {
+        let mut connection = Connection::open_in_memory().unwrap();
+        migrate(&mut connection, &MIGRATIONS[..5]).unwrap();
+        connection
+            .execute(
+                "INSERT INTO conversations (id, created_at, updated_at) VALUES ('kept', 0, 0)",
+                [],
+            )
+            .unwrap();
+        for (position, (role, text, interrupted)) in (0_i64..).zip(messages) {
+            connection
+                .execute(
+                    "INSERT INTO messages VALUES ('kept', ?1, ?2, ?3, ?4)",
+                    rusqlite::params![position, role, text, interrupted],
+                )
+                .unwrap();
+        }
+        connection
+    }
+
+    /// The messages after migration 6: role, text, reasoning, interruption
+    /// and its limit.
+    fn migrated_messages(messages: &[(&str, &str, bool)]) -> Vec<Vec<Option<String>>> {
+        let mut connection = with_messages(messages);
+        migrate(&mut connection, &MIGRATIONS[..6]).unwrap();
+        rows(
+            &connection,
+            "SELECT role, text, reasoning, interruption, limit_tokens FROM messages \
+             ORDER BY position",
+        )
+    }
+
+    #[test]
+    fn migration_6_keeps_the_messages_and_says_the_interrupted_ones_were_stopped() {
+        assert_eq!(
+            migrated_messages(&[
+                ("user", "Hello", false),
+                ("assistant", "Hi!", false),
+                ("user", "A story", false),
+                ("assistant", "Once", true),
+            ]),
+            [
+                text(&[Some("user"), Some("Hello"), None, None, None]),
+                text(&[Some("assistant"), Some("Hi!"), None, None, None]),
+                text(&[Some("user"), Some("A story"), None, None, None]),
+                text(&[Some("assistant"), Some("Once"), None, Some("stopped"), None]),
+            ]
+        );
+    }
+
+    #[test]
+    fn migration_6_takes_the_reasoning_out_of_the_replies_kept_with_it() {
+        assert_eq!(
+            migrated_messages(&[
+                (
+                    "assistant",
+                    "<think>\nEasy.\n\nVery.\n</think>\n\nParis.\n",
+                    false
+                ),
+                ("assistant", "\n<think>\nEasy.\n</think>\n\nPar", true),
+                // Told not to think, a model wrote the tags all the same.
+                ("assistant", "<think>\n\n</think>\n\nParis.", false),
+            ]),
+            [
+                text(&[
+                    Some("assistant"),
+                    Some("Paris.\n"),
+                    Some("Easy.\n\nVery."),
+                    None,
+                    None
+                ]),
+                text(&[
+                    Some("assistant"),
+                    Some("Par"),
+                    Some("Easy."),
+                    Some("stopped"),
+                    None
+                ]),
+                text(&[Some("assistant"), Some("Paris."), None, None, None]),
+            ]
+        );
+    }
+
+    #[test]
+    fn migration_6_says_a_reply_without_an_answer_was_cut() {
+        // A limit had cut the second one, which was recorded as complete.
+        assert_eq!(
+            migrated_messages(&[
+                ("assistant", "<think>\nThe user", true),
+                ("assistant", "<think>\nThe user", false),
+                ("assistant", "<think>\nThe user\n</think>\n\n", false),
+            ]),
+            vec![
+                text(&[
+                    Some("assistant"),
+                    Some(""),
+                    Some("The user"),
+                    Some("stopped"),
+                    None
+                ]);
+                3
+            ]
+        );
+    }
+
+    #[test]
+    fn migration_6_leaves_the_tags_that_are_no_reasoning() {
+        let untouched = [
+            // The user's own text is never cut.
+            ("user", "<think>\nWhat is this tag?", false),
+            ("assistant", "Models write <think> and </think>.", false),
+            // Taken out, nothing would be left of the message.
+            ("assistant", "<think>\n\n</think>", false),
+        ];
+
+        let migrated = migrated_messages(&untouched);
+
+        for (row, (role, kept, _)) in migrated.iter().zip(untouched) {
+            assert_eq!(*row, text(&[Some(role), Some(kept), None, None, None]));
+        }
+    }
+
+    #[test]
+    fn migration_6_lets_the_model_think_in_every_conversation_kept() {
+        let mut connection = with_messages(&[]);
+
+        migrate(&mut connection, &MIGRATIONS[..6]).unwrap();
+
+        assert_eq!(
+            rows(&connection, "SELECT id, thinking FROM conversations"),
+            [text(&[Some("kept"), Some("1")])]
+        );
+    }
+
+    #[test]
+    fn after_migration_6_only_a_limit_has_a_size() {
+        let mut connection = with_messages(&[]);
+        migrate(&mut connection, &MIGRATIONS[..6]).unwrap();
+        let mut position = 0;
+        let mut insert = |interruption: Option<&str>, limit: Option<i64>| {
+            position += 1;
+            connection.execute(
+                "INSERT INTO messages \
+                     (conversation_id, position, role, text, interruption, limit_tokens) \
+                 VALUES ('kept', ?1, 'assistant', 'Once', ?2, ?3)",
+                rusqlite::params![position, interruption, limit],
+            )
+        };
+
+        assert!(insert(None, None).is_ok());
+        assert!(insert(Some("stopped"), None).is_ok());
+        assert!(insert(Some("max_tokens"), Some(2_048)).is_ok());
+        assert!(insert(Some("full_context"), Some(4_096)).is_ok());
+        for (interruption, limit) in [
+            (None, Some(1)),
+            (Some("stopped"), Some(1)),
+            (Some("max_tokens"), None),
+            (Some("full_context"), None),
+            (Some("tired"), None),
+        ] {
+            assert!(
+                insert(interruption, limit).is_err(),
+                "{interruption:?} {limit:?}"
+            );
+        }
+    }
+
     #[test]
     fn migrating_twice_is_harmless() {
         let mut connection = Connection::open_in_memory().unwrap();
@@ -393,7 +563,7 @@ mod tests {
         let second_run = migrate(&mut connection, MIGRATIONS);
 
         assert!(second_run.is_ok(), "{second_run:?}");
-        assert_eq!(version(&connection), 5);
+        assert_eq!(version(&connection), 6);
         let count: i64 = connection
             .query_row("SELECT COUNT(*) FROM conversations", [], |row| row.get(0))
             .unwrap();

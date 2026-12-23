@@ -86,19 +86,25 @@ creates the first two, migration 2
 (`src/migrations/004_downloads.sql`) the fourth, and migration 5
 (`src/migrations/005_model_files.sql`) moves the files of models and
 downloads to the last two, every model and download kept until then
-becoming a GGUF file:
+becoming a GGUF file. Migration 6 (`src/migrations/006_reasoning.sql`)
+gives replies their reasoning and what cut them, and conversations their
+choice to let the model think:
 
 - `conversations`: one row per conversation: id (UUID text), title,
   creation and update times (milliseconds since the Unix epoch), name of
-  the model that last replied, and system prompt. Migration 1 also kept
+  the model that last replied, system prompt, and whether the model may
+  think there. Migration 1 also kept
   whether a reply was in progress at the time of the save; migration 2
   drops that column. A reply in progress cannot go on after a restart,
   and a conversation still marked as replying would refuse every
   message: a conversation is stored between turns (the domain's
   `ConversationParts` has no such part).
 - `messages`: one row per user or assistant message, keyed by
-  conversation and position, with its role, text and whether it was
-  interrupted. Deleting a conversation deletes its messages
+  conversation and position, with its role, its text, and for a reply its
+  reasoning and why it was cut (`stopped`, `max_tokens` or `full_context`,
+  the last two with the limit met, in tokens). Migration 6 moved the
+  reasoning of older replies, kept between `<think>` tags, out of their
+  text. Deleting a conversation deletes its messages
   (`ON DELETE CASCADE`).
 - `models`: one row per model of the library, numbered in the order they
   were added, with its path (unique; a file or a folder), format
@@ -149,7 +155,8 @@ was released: users' files have already run it.
 - `src/schema.rs` tests the migrations: run twice, partly applied,
   failing halfway, newer than the app, migration 2 on a file at
   version 1, migration 3 on a file at version 2, migration 4 on a file
-  at version 3, and migration 5 on a file at version 4.
+  at version 3, migration 5 on a file at version 4, and migration 6 on a
+  file at version 5.
 - `tests/downloads.rs` reopens the list, and shares its file with the
   library.
 - `tests/sqlite.rs` also opens files as they may be found: an empty

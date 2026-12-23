@@ -1,11 +1,9 @@
 //! The [`EngineRegistry`]: one inference engine per model format, behind
 //! the [`InferenceEngine`] port, with one model in memory at a time.
 
-use std::ops::ControlFlow;
-
 use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat};
 
-use crate::ports::{InferenceEngine, InferenceError};
+use crate::ports::{InferenceEngine, InferenceError, OnChunk, StopReason, ThinkingControls};
 
 /// The engine of each model format, used as one engine: a model is
 /// loaded by the engine of its format, and replies come from the engine
@@ -110,12 +108,21 @@ impl InferenceEngine for EngineRegistry {
             .find_map(|(_, engine)| engine.loaded_model())
     }
 
+    /// Those of the engine that holds the model.
+    fn thinking_controls(&self) -> ThinkingControls {
+        self.engines
+            .iter()
+            .find(|(_, engine)| engine.loaded_model().is_some())
+            .map(|(_, engine)| engine.thinking_controls())
+            .unwrap_or_default()
+    }
+
     fn generate(
         &mut self,
         messages: &[Message],
         params: GenerationParams,
-        on_chunk: &mut dyn FnMut(&str) -> ControlFlow<()>,
-    ) -> Result<(), InferenceError> {
+        on_chunk: &mut OnChunk<'_>,
+    ) -> Result<StopReason, InferenceError> {
         let (_, engine) = self
             .engines
             .iter_mut()
@@ -127,7 +134,6 @@ impl InferenceEngine for EngineRegistry {
 
 #[cfg(test)]
 mod tests {
-    use std::ops::ControlFlow;
     use std::sync::{Arc, Mutex};
 
     use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat, Reason};
@@ -135,6 +141,7 @@ mod tests {
     use super::*;
     use crate::contract::inference_engine::EngineBench;
     use crate::fakes::{FakeEngine, FakeEngineBench};
+    use crate::ports::NextStep;
     use crate::ports::{InferenceEngine, InferenceError};
 
     /// What the engines of a test were asked, in order, each line named
@@ -197,12 +204,16 @@ mod tests {
             self.engine.loaded_model()
         }
 
+        fn thinking_controls(&self) -> ThinkingControls {
+            self.engine.thinking_controls()
+        }
+
         fn generate(
             &mut self,
             messages: &[Message],
             params: GenerationParams,
-            on_chunk: &mut dyn FnMut(&str) -> ControlFlow<()>,
-        ) -> Result<(), InferenceError> {
+            on_chunk: &mut OnChunk<'_>,
+        ) -> Result<StopReason, InferenceError> {
             self.engine.generate(messages, params, on_chunk)
         }
     }
@@ -237,9 +248,9 @@ mod tests {
 
     fn reply(engine: &mut impl InferenceEngine) -> Result<String, InferenceError> {
         let mut text = String::new();
-        engine.generate(&[], GenerationParams::default(), &mut |chunk: &str| {
+        engine.generate(&[], GenerationParams::default(), &mut |_, chunk| {
             text.push_str(chunk);
-            ControlFlow::Continue(())
+            NextStep::GoOn
         })?;
         Ok(text)
     }
@@ -258,6 +269,24 @@ mod tests {
         assert_eq!(registry.loaded_model(), Some(&safetensors("qwen")));
         assert_eq!(reply(&mut registry), Ok("candle".to_owned()));
         assert_eq!(lines(&log), ["safetensors: load qwen"]);
+    }
+
+    #[test]
+    fn the_thinking_controls_are_those_of_the_model_loaded() {
+        let controls = ThinkingControls {
+            can_be_turned_off: true,
+            can_be_ended: false,
+        };
+        let log = Log::default();
+        let mut registry = registry_with(&log, FakeEngine::default().thinking(&["Hmm"], controls));
+        assert_eq!(registry.thinking_controls(), ThinkingControls::default());
+
+        registry.load_model(&safetensors("qwen")).unwrap();
+        let of_the_thinker = registry.thinking_controls();
+        registry.load_model(&gguf("mistral")).unwrap();
+
+        assert_eq!(of_the_thinker, controls);
+        assert_eq!(registry.thinking_controls(), ThinkingControls::default());
     }
 
     #[test]

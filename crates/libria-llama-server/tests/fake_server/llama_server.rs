@@ -3,8 +3,8 @@
 //! as LibrIA relies on them.
 //!
 //! Without a script it is a tiny model that follows the engine contract: it
-//! answers one question about Paris, writes an endless story to anything
-//! else, and counts words as tokens. A script, a JSON file named after the
+//! answers one question about Paris, counts when it is asked to, writes an
+//! endless story to anything else, and counts words as tokens. A script, a JSON file named after the
 //! model's with `.script.json` added, tells it how to misbehave ([`Script`]).
 //! It writes what it was given and what happened to it in a journal, one
 //! JSON value per line, named likewise with `.journal` added.
@@ -35,6 +35,12 @@ struct Script {
     reply: Option<Vec<Step>>,
     /// Not to stop when asked to, but only when killed.
     ignores_stop: bool,
+    /// The chat template gives the model the reasoning of earlier replies.
+    rereads_reasoning: bool,
+    /// The chat template reads `enable_thinking`.
+    obeys_thinking: bool,
+    /// The server refuses to apply the chat template.
+    refuses_apply_template: bool,
 }
 
 /// One thing that happens.
@@ -53,6 +59,8 @@ enum Step {
     Hang,
     /// Sends an event of the reply.
     Event(Value),
+    /// Goes on once it is asked to end its reasoning.
+    WaitForReasoningEnd,
     /// Sends the comment that says the server is alive.
     SignOfLife,
     /// Answers with an HTTP status and a body instead of a reply.
@@ -66,6 +74,7 @@ struct Server {
     script: Script,
     journal: PathBuf,
     ready: AtomicBool,
+    reasoning_ended: AtomicBool,
 }
 
 fn main() {
@@ -93,6 +102,7 @@ fn main() {
         context_size: value_of(&arguments, "--ctx-size").unwrap().parse().unwrap(),
         journal: PathBuf::from(format!("{model}.journal")),
         ready: AtomicBool::new(false),
+        reasoning_ended: AtomicBool::new(false),
         script,
     });
     server.note(&json!({
@@ -180,7 +190,9 @@ fn run(step: &Step) {
         Step::Hang => loop {
             thread::sleep(Duration::from_secs(3600));
         },
-        Step::Event(_) | Step::SignOfLife | Step::Refuse(..) => panic!("not in a reply: {step:?}"),
+        Step::Event(_) | Step::SignOfLife | Step::Refuse(..) | Step::WaitForReasoningEnd => {
+            panic!("not in a reply: {step:?}")
+        }
     }
 }
 
@@ -239,13 +251,72 @@ impl Server {
             );
             return;
         }
+        match request.path.as_str() {
+            "/v1/chat/completions" => self.reply(&mut connection, &body),
+            "/v1/chat/completions/control" => {
+                let known = body["id"] == REPLY_ID && body["action"] == "reasoning_end";
+                self.reasoning_ended.store(known, Ordering::SeqCst);
+                respond(&mut connection, 200, &json!({ "success": known }));
+            }
+            "/props" => {
+                let settings = json!({ "n_ctx": self.context_size });
+                let properties = json!({ "default_generation_settings": settings });
+                respond(&mut connection, 200, &properties);
+            }
+            "/apply-template" if self.script.refuses_apply_template => {
+                let refusal = error("the template refuses it", "invalid_request_error");
+                respond(&mut connection, 400, &refusal);
+            }
+            "/apply-template" => {
+                let prompt = json!({ "prompt": self.apply_template(&body) });
+                respond(&mut connection, 200, &prompt);
+            }
+            "/tokenize" => {
+                let words = body["content"].as_str().unwrap().split_whitespace();
+                let tokens: Vec<usize> = words.enumerate().map(|(number, _)| number).collect();
+                respond(&mut connection, 200, &json!({ "tokens": tokens }));
+            }
+            other => panic!("the real server has no {other}"),
+        }
+    }
+
+    /// What the model would read of a request's messages.
+    fn apply_template(&self, body: &Value) -> String {
+        let mut prompt = String::new();
+        for message in body["messages"].as_array().unwrap() {
+            if self.script.rereads_reasoning
+                && let Some(reasoning) = message["reasoning_content"].as_str()
+            {
+                prompt.push_str(reasoning);
+                prompt.push(' ');
+            }
+            prompt.push_str(message["content"].as_str().unwrap());
+            prompt.push(' ');
+        }
+        if self.script.obeys_thinking && body["chat_template_kwargs"]["enable_thinking"] == false {
+            prompt.push_str("<think></think>");
+        }
+        prompt
+    }
+
+    fn reply(&self, connection: &mut TcpStream, body: &Value) {
+        self.reasoning_ended.store(false, Ordering::SeqCst);
+        let last = body["messages"].as_array().unwrap().last().unwrap();
+        if last["role"] == "assistant" && body["add_generation_prompt"] != false {
+            let refusal = error(
+                "a reply to go on with, or a new one?",
+                "invalid_request_error",
+            );
+            respond(connection, 400, &refusal);
+            return;
+        }
         let steps = match &self.script.reply {
             Some(steps) => steps.clone(),
-            None => self.tiny_model(&body),
+            None => self.tiny_model(body),
         };
         if let Some(Step::Refuse(status, body)) = steps.first() {
-            respond(&mut connection, *status, body);
-        } else if stream(&mut connection, &steps).is_err() {
+            respond(connection, *status, body);
+        } else if self.stream(connection, &steps).is_err() {
             self.note(&json!("disconnected"));
         }
     }
@@ -271,27 +342,90 @@ impl Server {
         let max_tokens = usize::try_from(body["max_tokens"].as_u64().unwrap()).unwrap();
         let answer = "Paris est la capitale de la France , célèbre pour ses musées .";
         let last = texts().next_back().unwrap();
-        let tokens: Box<dyn Iterator<Item = &str>> = if last.contains("capitale") {
-            Box::new(answer.split_inclusive(' '))
+        let goes_on = messages.last().unwrap()["role"] == "assistant";
+        let mut tokens: Box<dyn Iterator<Item = String>> = if last.contains("capitale") {
+            Box::new(answer.split_inclusive(' ').map(str::to_owned))
+        } else if goes_on {
+            let numbers = last.split(|character: char| !character.is_ascii_digit());
+            let counted = numbers
+                .filter_map(|number| number.parse::<u32>().ok())
+                .next_back();
+            Box::new(count_from(counted.map_or(1, |number| number + 1)))
+        } else if last.starts_with("Count") {
+            Box::new(count_from(1))
         } else {
-            Box::new(std::iter::repeat("word "))
+            Box::new(std::iter::repeat_with(|| "word ".to_owned()))
         };
         let mut steps = vec![Step::Event(delta(
             &json!({ "role": "assistant", "content": null }),
         ))];
-        for token in tokens.take(max_tokens) {
+        let room = max_tokens.min(self.context_size - words);
+        let mut written = 0;
+        for token in tokens.by_ref().take(room) {
             steps.push(Step::Event(delta(&json!({ "content": token }))));
             steps.push(Step::WaitMs(1));
+            written += 1;
         }
-        steps.push(Step::Event(delta(&json!({}))));
+        let why = if written == room { "length" } else { "stop" };
+        steps.push(Step::Event(json!({
+            "choices": [{ "finish_reason": why, "index": 0, "delta": {} }],
+            "id": REPLY_ID,
+            "timings": { "predicted_n": written },
+        })));
         steps.push(Step::Event(json!("[DONE]")));
         steps
     }
+
+    /// Waits until the reply is asked to end its reasoning.
+    fn wait_for_reasoning_end(&self) {
+        for _ in 0..1_000 {
+            if self.reasoning_ended.load(Ordering::SeqCst) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.note(&json!("never asked to end its reasoning"));
+    }
+
+    /// Sends a reply in chunks, as the real server does. Fails when the
+    /// other side has closed the connection.
+    fn stream(&self, connection: &mut TcpStream, steps: &[Step]) -> io::Result<()> {
+        connection.set_nodelay(true)?;
+        connection.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+              Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        )?;
+        for step in steps {
+            let text = match step {
+                // `[DONE]` is not JSON: it is sent without its quotes.
+                Step::Event(Value::String(text)) => format!("data: {text}\n\n"),
+                Step::Event(event) => format!("data: {event}\n\n"),
+                Step::SignOfLife => ":\n\n".to_owned(),
+                Step::WaitForReasoningEnd => {
+                    self.wait_for_reasoning_end();
+                    continue;
+                }
+                other => {
+                    run(other);
+                    continue;
+                }
+            };
+            connection.write_all(format!("{:x}\r\n{text}\r\n", text.len()).as_bytes())?;
+        }
+        connection.write_all(b"0\r\n\r\n")
+    }
+}
+
+/// The id of every reply, as only one is written at a time.
+const REPLY_ID: &str = "chatcmpl-fake";
+
+fn count_from(first: u32) -> impl Iterator<Item = String> {
+    (first..).map(|number| format!(" {number},"))
 }
 
 /// An event that carries a piece of the reply.
 fn delta(delta: &Value) -> Value {
-    json!({ "choices": [{ "finish_reason": null, "index": 0, "delta": delta }] })
+    json!({ "choices": [{ "finish_reason": null, "index": 0, "delta": delta }], "id": REPLY_ID })
 }
 
 fn error(message: &str, kind: &str) -> Value {
@@ -344,28 +478,4 @@ fn respond(connection: &mut TcpStream, status: u16, body: &Value) {
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-}
-
-/// Sends a reply in chunks, as the real server does. Fails when the other
-/// side has closed the connection.
-fn stream(connection: &mut TcpStream, steps: &[Step]) -> io::Result<()> {
-    connection.set_nodelay(true)?;
-    connection.write_all(
-        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
-          Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
-    )?;
-    for step in steps {
-        let text = match step {
-            // `[DONE]` is not JSON: it is sent without its quotes.
-            Step::Event(Value::String(text)) => format!("data: {text}\n\n"),
-            Step::Event(event) => format!("data: {event}\n\n"),
-            Step::SignOfLife => ":\n\n".to_owned(),
-            other => {
-                run(other);
-                continue;
-            }
-        };
-        connection.write_all(format!("{:x}\r\n{text}\r\n", text.len()).as_bytes())?;
-    }
-    connection.write_all(b"0\r\n\r\n")
 }

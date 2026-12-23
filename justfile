@@ -40,7 +40,16 @@ test-safetensors *cargo_args:
     @test -n "${LIBRIA_TEST_SAFETENSORS_MODEL:-}" || { echo "Set LIBRIA_TEST_SAFETENSORS_MODEL to the folder of a safetensors chat model (see crates/libria-candle/README.md)." >&2; exit 1; }
     cargo test --release -p libria-candle --test contract {{cargo_args}} -- --ignored
 
-# Both models' paths, as the two recipes above read them. In a development
+# LIBRIA_TEST_THINKING_MODEL is a GGUF model that thinks, such as
+# Qwen3.8-27B; LIBRIA_TEST_SAFETENSORS_THINKING_MODEL is the folder of a
+# safetensors one. Either may be left out: the engine of the other is tried.
+# Run the tests that need a real model that thinks before it answers.
+test-thinking: engine
+    @test -n "${LIBRIA_TEST_THINKING_MODEL:-}${LIBRIA_TEST_SAFETENSORS_THINKING_MODEL:-}" || { echo "Set LIBRIA_TEST_THINKING_MODEL to a GGUF model that thinks, LIBRIA_TEST_SAFETENSORS_THINKING_MODEL to the folder of a safetensors one, or both." >&2; exit 1; }
+    test -z "${LIBRIA_TEST_THINKING_MODEL:-}" || cargo test -p libria-llama-server --test thinking_model -- --ignored
+    test -z "${LIBRIA_TEST_SAFETENSORS_THINKING_MODEL:-}" || cargo test --release -p libria-candle --test thinking_model -- --ignored
+
+# Both models' paths, as `test-model` and `test-safetensors` read them. In a development
 # build, like `just dev`: the workspace optimises candle even there.
 # Run the desktop test that chats with a GGUF model, then a safetensors one.
 test-both-formats: engine

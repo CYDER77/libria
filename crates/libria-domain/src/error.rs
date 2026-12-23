@@ -19,6 +19,14 @@ pub enum DomainError {
     /// only the model can be stopped before finishing.
     #[error("only an assistant reply can be interrupted")]
     InterruptedNonAssistantMessage,
+    /// A message other than an assistant reply was given a reasoning: only
+    /// the model's is kept.
+    #[error("only an assistant reply can have a reasoning")]
+    ReasoningInNonAssistantMessage,
+    /// The last message was asked to go on, but it is not a reply cut by
+    /// its length.
+    #[error("the last message is not a reply that can go on")]
+    NoReplyToContinue,
     /// A system message was found among the user and assistant messages;
     /// the system prompt has a place of its own.
     #[error("a system message is among the conversation's messages")]

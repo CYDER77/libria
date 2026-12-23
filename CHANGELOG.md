@@ -71,6 +71,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reason when they can, and its last lines are shown as technical details,
   folded, to copy into a bug report. They name the model's file, never the
   user's folders.
+- A reasoning model's thinking is kept and shown apart from its answer:
+  folded above it, with the seconds it lasts while the model thinks, and a
+  click to read it, even live. Under the message field, a switch turns it
+  off for the conversation, with a model that obeys, such as Qwen3.8. With
+  GGUF models, "Skip to the answer" cuts it short, and it stops at 1,024
+  tokens, half a reply, so that the answer keeps room (not with gpt-oss,
+  whose replies the pinned llama.cpp then breaks). An earlier reasoning goes back to the model only if its template reads it, and while
+  there is room for a full reply.
+- A reply cut by a limit says which: its length (2,048 tokens), with a
+  button to go on in the same message, or a full context window, with a
+  button to start a new conversation. Both used to look finished.
+- The conversations' file gains a migration: a reply's reasoning, why it was
+  cut, and each conversation's choice to let the model think. The reasoning
+  of older replies, kept between `<think>` tags, moves out of their text.
+- In `libria-candle`: reasoning told from the answer by `<think>` and
+  `</think>`, and replies that go on. DeepSeek-R1-Distill-Qwen-1.5B, which
+  thinks, does not work yet: its numbers outgrow F16.
+- `just test-thinking`: the rules of a model that thinks, on real ones.
 - LibrIA has its logo: as the app's icon, beside its name in the top bar,
   and on the first screen. On Linux, `just install-launcher` adds the app
   to the desktop's applications, which Wayland needs to show the icon of
@@ -92,6 +110,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The commands `import_model` and `load_model` fail with an object: the
   code, what the message needs (a name, two sizes), the technical details,
   and for a load whether the model before is kept (`modelKept`).
+- In `libria-application`: `InferenceEngine::generate` returns why the
+  reply ended (`StopReason`); each chunk comes with its part of the reply
+  (`ReplyPart`), to `ReplyListener` too, and is answered by what to do next
+  (`NextStep`). The port gains `thinking_controls`. New use cases:
+  `continue_reply` and `set_thinking`; new `GenerationQueue::end_reasoning`.
+- In the desktop app: `load_model` resolves with what can be asked of the
+  model's thinking, `create_conversation` takes the choice to think, a
+  message has a `reasoning` and an `interruption` in place of
+  `interrupted`, and a chunk of a reply is `{ part, text }`. New commands:
+  `continue_reply`, `end_reasoning` and `set_thinking`.
 - In `libria-domain`: the temperature and the top-p of `GenerationParams`
   are optional, and left out by default, so that an engine can apply what
   the model recommends. `libria-candle` cannot tell, and keeps 0.8 and

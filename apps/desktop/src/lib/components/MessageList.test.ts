@@ -1,8 +1,12 @@
 import { render, screen } from '@testing-library/svelte'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import userEvent from '@testing-library/user-event'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { ChatMessage } from '../chat/session.svelte'
 import { i18n } from '../i18n'
+import { en } from '../i18n/en'
+import { fr } from '../i18n/fr'
+import { storedMessage } from '../testing/fake-backend'
 import MessageList from './MessageList.svelte'
 
 beforeEach(() => {
@@ -12,10 +16,16 @@ beforeEach(() => {
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 function message(role: 'user' | 'assistant', text: string, streaming = false): ChatMessage {
-  return { role, text, interrupted: false, streaming }
+  return { ...storedMessage(role, text), streaming, thinkingSince: null }
 }
 
-const callbacks = { onOpenLink: vi.fn(), onCopy: vi.fn() }
+const callbacks = {
+  onOpenLink: vi.fn(),
+  onCopy: vi.fn(),
+  onEndReasoning: vi.fn(),
+  onContinue: vi.fn(),
+  onNewConversation: vi.fn(),
+}
 
 // jsdom computes no layout: the list's sizes are played by hand, and each
 // rendered message makes it 100 pixels taller.
@@ -99,5 +109,163 @@ describe('the message list', () => {
 
     expect(screen.getByRole('log').getAttribute('aria-busy')).toBe('true')
     expect(screen.getByRole('status').textContent).toContain(i18n.m.chat.writing)
+  })
+})
+
+describe('the reasoning of a reply', () => {
+  const question = message('user', '17 × 23 ?')
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  /** The reply while the model thinks, for `seconds` already. */
+  function thinking(seconds: number): ChatMessage {
+    return {
+      ...message('assistant', '', true),
+      reasoning: 'Let me **compute**.',
+      thinkingSince: Date.now() - seconds * 1_000,
+    }
+  }
+
+  it('is folded above the answer, and opens with a click', async () => {
+    const reply = { ...message('assistant', '391'), reasoning: 'Let me **compute**.' }
+    render(MessageList, { props: { messages: [question, reply], ...callbacks } })
+
+    expect(screen.queryByText('compute')).toBeNull()
+    await userEvent.click(screen.getByText(en.chat.reasoning))
+
+    const shown = await screen.findByText('compute')
+    // Rendered from Markdown, as the answer is.
+    expect(shown.tagName).toBe('STRONG')
+    const following = shown.compareDocumentPosition(screen.getByText('391'))
+    expect(following & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
+  it('is not mentioned when the model did not think', () => {
+    render(MessageList, {
+      props: { messages: [question, message('assistant', '391')], ...callbacks },
+    })
+
+    expect(screen.queryByText(en.chat.reasoning)).toBeNull()
+  })
+
+  it('says for how long the model has been thinking, second after second', async () => {
+    vi.useFakeTimers()
+    render(MessageList, { props: { messages: [question, thinking(12)], ...callbacks } })
+
+    expect(screen.getByText(en.chat.thinkingFor(12))).toBeDefined()
+    expect(screen.getByRole('status').textContent).toContain(en.chat.thinking)
+
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(screen.getByText(en.chat.thinkingFor(14))).toBeDefined()
+  })
+
+  it('stays open, once opened, when the answer comes', async () => {
+    const { rerender } = render(MessageList, {
+      props: { messages: [question, thinking(1)], ...callbacks },
+    })
+    await userEvent.click(screen.getByText(en.chat.thinkingFor(1)))
+    await screen.findByText('compute')
+
+    await rerender({
+      messages: [question, { ...message('assistant', '391'), reasoning: 'Let me **compute**.' }],
+    })
+
+    expect(screen.getByText('compute')).toBeDefined()
+  })
+
+  it('is folded again in the conversation the user switches to', async () => {
+    const reply = { ...message('assistant', '391'), reasoning: 'Let me **compute**.' }
+    const { rerender } = render(MessageList, {
+      props: { conversation: 'a', messages: [question, reply], ...callbacks },
+    })
+    await userEvent.click(screen.getByText(en.chat.reasoning))
+    await screen.findByText('compute')
+
+    await rerender({ conversation: 'b', messages: [question, { ...reply }] })
+
+    expect(screen.queryByText('compute')).toBeNull()
+  })
+
+  it('can be cut short while it lasts, when the model obeys', async () => {
+    const { rerender } = render(MessageList, {
+      props: { messages: [question, thinking(1)], canEndReasoning: false, ...callbacks },
+    })
+    expect(screen.queryByRole('button', { name: en.chat.skipToAnswer })).toBeNull()
+
+    await rerender({ canEndReasoning: true })
+    await userEvent.click(screen.getByRole('button', { name: en.chat.skipToAnswer }))
+
+    expect(callbacks.onEndReasoning).toHaveBeenCalledOnce()
+  })
+})
+
+describe('a reply cut before its end', () => {
+  const cut = (interruption: ChatMessage['interruption']): ChatMessage => ({
+    ...message('assistant', 'Once upon'),
+    interruption,
+  })
+  const TOO_LONG = { kind: 'max_tokens' as const, tokens: 2_048 }
+  const FULL = { kind: 'full_context' as const, tokens: 4_096 }
+
+  it('names its length as the limit, and can go on', async () => {
+    render(MessageList, {
+      props: { messages: [message('user', 'A story'), cut(TOO_LONG)], canContinue: true, ...callbacks },
+    })
+
+    expect(screen.getByText(en.chat.cutByLength('2,048'))).toBeDefined()
+    await userEvent.click(screen.getByRole('button', { name: en.chat.continue }))
+
+    expect(callbacks.onContinue).toHaveBeenCalledOnce()
+  })
+
+  it('writes the limit as the language does', () => {
+    i18n.locale = 'fr'
+    render(MessageList, {
+      props: { messages: [message('user', 'Une histoire'), cut(TOO_LONG)], ...callbacks },
+    })
+
+    const tokens = new Intl.NumberFormat('fr').format(2_048)
+    expect(document.body.textContent).toContain(fr.chat.cutByLength(tokens))
+  })
+
+  it('cannot go on while nothing can write it', () => {
+    render(MessageList, {
+      props: { messages: [message('user', 'A story'), cut(TOO_LONG)], canContinue: false, ...callbacks },
+    })
+
+    expect(screen.getByRole('button', { name: en.chat.continue })).toHaveProperty('disabled', true)
+  })
+
+  it('names the context window as the limit, and offers a new conversation', async () => {
+    render(MessageList, {
+      props: { messages: [message('user', 'A story'), cut(FULL)], ...callbacks },
+    })
+
+    expect(screen.getByText(en.chat.cutByContext('4,096'))).toBeDefined()
+    expect(screen.queryByRole('button', { name: en.chat.continue })).toBeNull()
+    await userEvent.click(screen.getByRole('button', { name: en.conversations.new }))
+
+    expect(callbacks.onNewConversation).toHaveBeenCalledOnce()
+  })
+
+  it('offers nothing when the user stopped it, nor once the conversation went on', () => {
+    render(MessageList, {
+      props: {
+        messages: [
+          message('user', 'A story'),
+          cut(TOO_LONG),
+          message('user', 'Another'),
+          cut({ kind: 'stopped' }),
+        ],
+        canContinue: true,
+        ...callbacks,
+      },
+    })
+
+    expect(screen.getByText(en.chat.cutByLength('2,048'))).toBeDefined()
+    expect(screen.getByText(en.chat.interrupted)).toBeDefined()
+    expect(screen.queryByRole('button')).toBeNull()
   })
 })

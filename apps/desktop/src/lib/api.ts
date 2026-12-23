@@ -329,9 +329,40 @@ export type Role = 'system' | 'user' | 'assistant'
 /** One message of the conversation. Mirrors `MessageView`. */
 export interface MessageView {
   role: Role
+  /** Empty for a reply cut while the model still thought. */
   text: string
-  /** Whether the model was stopped before finishing this reply. */
-  interrupted: boolean
+  /** What the model thought before it answered, if it did. */
+  reasoning: string | null
+  /** Why the model did not finish this reply, if it did not. */
+  interruption: Interruption | null
+}
+
+/**
+ * Why a reply ended before the model had finished it: the user stopped it
+ * (or something failed), it had as many tokens as a reply may have, or the
+ * conversation filled the model's context window. Mirrors
+ * `InterruptionView`.
+ */
+export type Interruption =
+  | { kind: 'stopped' }
+  | { kind: 'max_tokens'; tokens: number }
+  | { kind: 'full_context'; tokens: number }
+
+/** A part of a reply: what the model thinks, or what it answers. Mirrors `ReplyPartView`. */
+export type ReplyPart = 'reasoning' | 'answer'
+
+/** A piece of the reply being written. Mirrors `ChunkView`. */
+export interface ReplyChunk {
+  part: ReplyPart
+  text: string
+}
+
+/** What can be asked of the thinking of the model loaded. Mirrors `ThinkingControlsView`. */
+export interface ThinkingControls {
+  /** Whether it can be told not to think. */
+  canBeTurnedOff: boolean
+  /** Whether it can be asked to stop thinking and answer. */
+  canBeEnded: boolean
 }
 
 /**
@@ -348,6 +379,8 @@ export interface ConversationView {
   /** Null until it has one. */
   title: string | null
   state: GenerationState
+  /** Whether the model may think before its next replies here. */
+  thinking: boolean
   messages: MessageView[]
 }
 
@@ -447,8 +480,11 @@ export function importModel(path: string): Promise<LocalModelView> {
   return invoke('import_model', { path })
 }
 
-/** Loads the model of the library at `path`; resolves once it is loaded, or rejects with a `LoadFailure`. */
-export function loadModel(path: string): Promise<void> {
+/**
+ * Loads the model of the library at `path`; resolves once it is loaded,
+ * with what can be asked of its thinking, or rejects with a `LoadFailure`.
+ */
+export function loadModel(path: string): Promise<ThinkingControls> {
   return invoke('load_model', { path })
 }
 
@@ -519,9 +555,9 @@ export function cancelDownload(repository: string, file: string): Promise<void> 
   return invoke('cancel_download', { repository, file })
 }
 
-/** Starts a new, empty conversation. */
-export function createConversation(): Promise<ConversationView> {
-  return invoke('create_conversation')
+/** Starts a new, empty conversation, where the model thinks before it answers if `thinking`. */
+export function createConversation(thinking: boolean): Promise<ConversationView> {
+  return invoke('create_conversation', { thinking })
 }
 
 /** Every conversation, the most recently updated first. */
@@ -547,15 +583,37 @@ export function deleteConversation(conversationId: string): Promise<void> {
 /**
  * Sends `text` in the conversation and calls `onChunk` with each piece of
  * the reply, in order. The reply may wait behind other conversations
- * first. Resolves once the reply has ended (finished, stopped or failed),
- * or once it was withdrawn before starting.
+ * first. Resolves once the reply has ended (finished, stopped, cut or
+ * failed), or once it was withdrawn before starting.
  */
 export function sendMessage(
   conversationId: string,
   text: string,
-  onChunk: (chunk: string) => void,
+  onChunk: (chunk: ReplyChunk) => void,
 ): Promise<void> {
-  return invoke('send_message', { conversationId, text, onChunk: new Channel<string>(onChunk) })
+  return invoke('send_message', { conversationId, text, onChunk: new Channel<ReplyChunk>(onChunk) })
+}
+
+/**
+ * Has the model go on with the conversation's last reply, which its length
+ * had cut, and calls `onChunk` with each piece of the rest, as
+ * `sendMessage` does.
+ */
+export function continueReply(
+  conversationId: string,
+  onChunk: (chunk: ReplyChunk) => void,
+): Promise<void> {
+  return invoke('continue_reply', { conversationId, onChunk: new Channel<ReplyChunk>(onChunk) })
+}
+
+/** Asks the conversation's reply being written to end its reasoning and answer. */
+export function endReasoning(conversationId: string): Promise<void> {
+  return invoke('end_reasoning', { conversationId })
+}
+
+/** Lets the model think before its next replies in the conversation, or tells it not to. */
+export function setThinking(conversationId: string, thinking: boolean): Promise<void> {
+  return invoke('set_thinking', { conversationId, thinking })
 }
 
 /**
@@ -638,6 +696,9 @@ export const tauriBackend: Backend = {
   renameConversation,
   deleteConversation,
   sendMessage,
+  continueReply,
+  endReasoning,
+  setThinking,
   stopGeneration,
   openConversation,
   onGenerationStateChange,

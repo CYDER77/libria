@@ -24,19 +24,20 @@ use libria_application::downloads::{
 };
 use libria_application::ports::{
     Clock, ConversationRepository, DownloadList, EngineDescription, IdGenerator, InferenceEngine,
-    ModelDownloader, ModelLibrary, ReplyListener, SystemMemory,
+    ModelDownloader, ModelLibrary, ReplyListener, SystemMemory, ThinkingControls,
 };
 use libria_application::queue::{GenerationQueue, StateChange};
 use libria_application::use_cases::{self, FileJudge, ReplyJob, WrittenReply};
 use libria_domain::{
     ConversationId, DownloadProgress, EngineAbilities, GenerationParams, LocalModel, RemotePackage,
+    ReplyPart,
 };
 
 use crate::error_code::code_of;
 use crate::pacing::{PROGRESS_INTERVAL, ProgressPacer};
 use crate::{
     ConversationSummaryView, ConversationView, DownloadView, ErrorCode, LoadFailureView,
-    LocalModelView, ModelFailureView,
+    LocalModelView, ModelFailureView, ThinkingControlsView,
 };
 
 /// A handle to the threads that own the inference engine and the
@@ -54,8 +55,8 @@ pub struct ChatWorker {
     requests: Sender<Request>,
 }
 
-/// Receives each piece of a reply as soon as it is written.
-type ChunkSink = Box<dyn FnMut(&str) + Send>;
+/// Receives each piece of a reply, with its part, as soon as it is written.
+type ChunkSink = Box<dyn FnMut(ReplyPart, &str) + Send>;
 
 /// Where the coordinator posts the outcome of a request.
 type Answer<T, E = ErrorCode> = Sender<Result<T, E>>;
@@ -81,7 +82,7 @@ enum Request {
     },
     LoadModel {
         path: PathBuf,
-        answer: Answer<(), LoadFailureView>,
+        answer: Answer<ThinkingControlsView, LoadFailureView>,
     },
     ListModels {
         answer: Answer<Vec<LocalModelView>>,
@@ -99,6 +100,7 @@ enum Request {
         answer: Answer<Vec<DownloadView>>,
     },
     CreateConversation {
+        thinking: bool,
         answer: Answer<ConversationView>,
     },
     ListConversations {
@@ -122,6 +124,19 @@ enum Request {
         text: String,
         waiter: Waiter,
     },
+    ContinueReply {
+        id: ConversationId,
+        waiter: Waiter,
+    },
+    EndReasoning {
+        id: ConversationId,
+        answer: Answer<()>,
+    },
+    SetThinking {
+        id: ConversationId,
+        thinking: bool,
+        answer: Answer<()>,
+    },
     StopGeneration {
         id: ConversationId,
         answer: Answer<()>,
@@ -132,11 +147,12 @@ enum Request {
     },
     /// From the engine thread: a load has ended.
     ModelLoaded {
-        outcome: Result<(), ApplicationError>,
+        /// What can be asked of the thinking of the model loaded.
+        outcome: Result<ThinkingControls, ApplicationError>,
         /// After a failure, whether the engine still holds the model loaded
         /// before.
         model_kept: bool,
-        answer: Answer<(), LoadFailureView>,
+        answer: Answer<ThinkingControlsView, LoadFailureView>,
     },
     /// From the engine thread: a reply has been written, or stopped.
     ReplyWritten(WrittenReply<Waiter>),
@@ -170,7 +186,7 @@ enum DownloadAction {
 enum EngineJob {
     Load {
         model: LocalModel,
-        answer: Answer<(), LoadFailureView>,
+        answer: Answer<ThinkingControlsView, LoadFailureView>,
     },
     Write(ReplyJob<Waiter>),
 }
@@ -183,8 +199,8 @@ struct Waiter {
 }
 
 impl ReplyListener for Waiter {
-    fn on_chunk(&mut self, chunk: &str) {
-        (self.on_chunk)(chunk);
+    fn on_chunk(&mut self, part: ReplyPart, chunk: &str) {
+        (self.on_chunk)(part, chunk);
     }
 
     fn on_end(self, outcome: Result<(), ApplicationError>) {
@@ -317,12 +333,13 @@ impl ChatWorker {
     }
 
     /// Loads the model of the library whose file is at `path` in place of
-    /// the current model, and returns once it is loaded. Refused with
+    /// the current model, and returns once it is loaded, with what can be
+    /// asked of its thinking. Refused with
     /// [`ErrorCode::ModelNotInLibrary`] when no model of the library has
     /// this path, and with [`ErrorCode::ModelInUse`] while a reply is
     /// queued or being written. The failure says whether the current model
     /// stays loaded.
-    pub fn load_model(&self, path: PathBuf) -> Result<(), LoadFailureView> {
+    pub fn load_model(&self, path: PathBuf) -> Result<ThinkingControlsView, LoadFailureView> {
         self.ask(|answer| Request::LoadModel { path, answer })
     }
 
@@ -376,9 +393,10 @@ impl ChatWorker {
         self.ask(|answer| Request::Download { action, answer })
     }
 
-    /// Starts a new, empty conversation and returns it.
-    pub fn create_conversation(&self) -> Result<ConversationView, ErrorCode> {
-        self.ask(|answer| Request::CreateConversation { answer })
+    /// Starts a new, empty conversation, where the model thinks before it
+    /// answers if `thinking`, and returns it.
+    pub fn create_conversation(&self, thinking: bool) -> Result<ConversationView, ErrorCode> {
+        self.ask(|answer| Request::CreateConversation { thinking, answer })
     }
 
     /// Every conversation, the most recently updated first.
@@ -406,20 +424,52 @@ impl ChatWorker {
 
     /// Appends the user's `text` to the conversation `id` and has the model
     /// reply, after the replies asked for before it, handing each piece of
-    /// the reply to `on_chunk` as soon as it is written. Returns once the
-    /// reply has ended (finished, stopped or failed), or once it was
-    /// withdrawn before starting.
+    /// the reply to `on_chunk`, with its part, as soon as it is written.
+    /// Returns once the reply has ended (finished, stopped, cut or failed),
+    /// or once it was withdrawn before starting.
     pub fn send_message(
         &self,
         id: ConversationId,
         text: String,
-        on_chunk: impl FnMut(&str) + Send + 'static,
+        on_chunk: impl FnMut(ReplyPart, &str) + Send + 'static,
     ) -> Result<(), ErrorCode> {
         let on_chunk: ChunkSink = Box::new(on_chunk);
         self.ask(|answer| Request::SendMessage {
             id,
             text,
             waiter: Waiter { on_chunk, answer },
+        })
+    }
+
+    /// Has the model go on with its last reply in the conversation `id`,
+    /// which its length had cut, in its turn and with `on_chunk` as in
+    /// [`ChatWorker::send_message`].
+    pub fn continue_reply(
+        &self,
+        id: ConversationId,
+        on_chunk: impl FnMut(ReplyPart, &str) + Send + 'static,
+    ) -> Result<(), ErrorCode> {
+        let on_chunk: ChunkSink = Box::new(on_chunk);
+        self.ask(|answer| Request::ContinueReply {
+            id,
+            waiter: Waiter { on_chunk, answer },
+        })
+    }
+
+    /// Asks the reply being written in the conversation `id` to end its
+    /// reasoning and answer. Does nothing when none is, or when the model
+    /// cannot be asked, and returns at once.
+    pub fn end_reasoning(&self, id: ConversationId) -> Result<(), ErrorCode> {
+        self.ask(|answer| Request::EndReasoning { id, answer })
+    }
+
+    /// Lets the model think before its next replies in the conversation
+    /// `id`, or tells it not to; one being written goes on as it began.
+    pub fn set_thinking(&self, id: ConversationId, thinking: bool) -> Result<(), ErrorCode> {
+        self.ask(|answer| Request::SetThinking {
+            id,
+            thinking,
+            answer,
         })
     }
 
@@ -570,8 +620,8 @@ impl Coordinator {
             }
             Request::DownloadFinished(finished) => self.finish_download(finished),
             Request::TransferStopped { id } => self.downloads.transfer_stopped(id),
-            Request::CreateConversation { answer } => {
-                let _ = answer.send(self.create_conversation());
+            Request::CreateConversation { thinking, answer } => {
+                let _ = answer.send(self.create_conversation(thinking));
             }
             Request::ListConversations { answer } => {
                 let _ = answer.send(self.list_conversations());
@@ -596,6 +646,21 @@ impl Coordinator {
                 &text,
                 waiter,
             ),
+            Request::ContinueReply { id, waiter } => {
+                use_cases::continue_reply(&mut self.queue, self.repository.as_ref(), id, waiter);
+            }
+            Request::EndReasoning { id, answer } => {
+                self.queue.end_reasoning(id);
+                let _ = answer.send(Ok(()));
+            }
+            Request::SetThinking {
+                id,
+                thinking,
+                answer,
+            } => {
+                let set = use_cases::set_thinking(self.repository.as_mut(), id, thinking);
+                let _ = answer.send(set.map_err(code_of));
+            }
             Request::StopGeneration { id, answer } => {
                 self.queue.cancel(id);
                 let _ = answer.send(Ok(()));
@@ -628,7 +693,7 @@ impl Coordinator {
 
     /// Hands the model of the library at `path` to the engine, unless there
     /// is none or the queue refuses a load now.
-    fn load_model(&mut self, path: &Path, answer: Answer<(), LoadFailureView>) {
+    fn load_model(&mut self, path: &Path, answer: Answer<ThinkingControlsView, LoadFailureView>) {
         match self.model_to_load(path) {
             Ok(model) => self.to_engine(EngineJob::Load { model, answer }),
             Err(refused) => {
@@ -642,9 +707,9 @@ impl Coordinator {
     /// is loaded.
     fn end_load(
         &mut self,
-        outcome: Result<(), ApplicationError>,
+        outcome: Result<ThinkingControls, ApplicationError>,
         model_kept: bool,
-    ) -> Result<(), LoadFailureView> {
+    ) -> Result<ThinkingControlsView, LoadFailureView> {
         self.queue.end_model_load();
         let new_model = self.loading.take();
         if outcome.is_ok() {
@@ -652,7 +717,9 @@ impl Coordinator {
         } else if !model_kept {
             self.loaded = None;
         }
-        outcome.map_err(|error| self.load_failure(error))
+        outcome
+            .map(ThinkingControlsView::from)
+            .map_err(|error| self.load_failure(error))
     }
 
     fn load_failure(&self, error: ApplicationError) -> LoadFailureView {
@@ -781,11 +848,12 @@ impl Coordinator {
         self.downloads.downloads().map(DownloadView::from).collect()
     }
 
-    fn create_conversation(&mut self) -> Result<ConversationView, ErrorCode> {
+    fn create_conversation(&mut self, thinking: bool) -> Result<ConversationView, ErrorCode> {
         let conversation = use_cases::create_conversation(
             self.repository.as_mut(),
             self.clock.as_ref(),
             self.ids.as_mut(),
+            thinking,
         )
         .map_err(code_of)?;
         Ok(ConversationView::new(
@@ -882,7 +950,8 @@ fn run_engine(
 fn do_job(engine: &mut dyn InferenceEngine, job: EngineJob) -> Request {
     match job {
         EngineJob::Load { model, answer } => {
-            let outcome = use_cases::load_model(engine, &model);
+            let outcome =
+                use_cases::load_model(engine, &model).map(|()| engine.thinking_controls());
             Request::ModelLoaded {
                 model_kept: outcome.is_err() && engine.loaded_model().is_some(),
                 outcome,
@@ -895,7 +964,6 @@ fn do_job(engine: &mut dyn InferenceEngine, job: EngineJob) -> Request {
 
 #[cfg(test)]
 mod tests {
-    use std::ops::ControlFlow;
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -911,7 +979,7 @@ mod tests {
     };
     use libria_application::ports::{
         DownloadError, DownloadList, DownloadListener, DownloadOutcome, InferenceError,
-        ModelLibrary, RepositoryError, SavedDownload,
+        ModelLibrary, NextStep, OnChunk, RepositoryError, SavedDownload, StopReason,
     };
     use libria_application::queue::GenerationState;
     use libria_domain::{
@@ -926,7 +994,9 @@ mod tests {
     use super::*;
     use crate::views::ModelOriginView;
     use crate::views::parse_id;
-    use crate::{DownloadStateView, FormatView, GenerationStateView, MessageView, RoleView};
+    use crate::{
+        DownloadStateView, FormatView, GenerationStateView, InterruptionView, MessageView, RoleView,
+    };
 
     /// How long a test waits for a request that should be answered at once.
     const TIME_LIMIT: Duration = Duration::from_secs(5);
@@ -1050,24 +1120,28 @@ mod tests {
     }
 
     fn new_conversation(worker: &ChatWorker) -> ConversationId {
-        parse_id(&worker.create_conversation().unwrap().id).unwrap()
+        parse_id(&worker.create_conversation(true).unwrap().id).unwrap()
     }
 
     /// A chunk sink that hands every chunk over to the test, and the end
     /// where the test reads them.
-    fn collecting_sink() -> (impl FnMut(&str) + Send + 'static, Receiver<String>) {
+    fn collecting_sink() -> (
+        impl FnMut(ReplyPart, &str) + Send + 'static,
+        Receiver<String>,
+    ) {
         let (sender, received) = mpsc::channel();
-        let sink = move |chunk: &str| sender.send(chunk.to_owned()).unwrap();
+        let sink = move |_: ReplyPart, chunk: &str| sender.send(chunk.to_owned()).unwrap();
         (sink, received)
     }
 
-    fn ignore_chunks(_chunk: &str) {}
+    fn ignore_chunks(_part: ReplyPart, _chunk: &str) {}
 
-    fn message(role: RoleView, text: &str, interrupted: bool) -> MessageView {
+    fn message(role: RoleView, text: &str, interruption: Option<InterruptionView>) -> MessageView {
         MessageView {
             role,
             text: text.to_owned(),
-            interrupted,
+            reasoning: None,
+            interruption,
         }
     }
 
@@ -1109,7 +1183,7 @@ mod tests {
         let second = worker.clone();
         let mut request = Some(request);
         let (sender, outcome) = mpsc::channel();
-        let sink = move |_: &str| {
+        let sink = move |_: ReplyPart, _: &str| {
             if let Some(request) = request.take() {
                 let second = second.clone();
                 sender
@@ -1141,7 +1215,7 @@ mod tests {
         let conversation = new_conversation(&worker);
         let (sink, chunks) = collecting_sink();
 
-        assert_eq!(worker.load_model(some_model_path()), Ok(()));
+        assert!(worker.load_model(some_model_path()).is_ok());
         assert_eq!(
             worker.send_message(conversation, "Hi".to_owned(), sink),
             Ok(())
@@ -1163,8 +1237,8 @@ mod tests {
         assert_eq!(
             opened.messages,
             [
-                message(RoleView::User, "Hi", false),
-                message(RoleView::Assistant, "Hello!", false),
+                message(RoleView::User, "Hi", None),
+                message(RoleView::Assistant, "Hello!", None),
             ]
         );
         assert_eq!(opened.title.as_deref(), Some("Hi"));
@@ -1175,7 +1249,7 @@ mod tests {
     fn a_new_conversation_is_empty_idle_and_listed() {
         let worker = worker_replying(&["Hi"]);
 
-        let created = worker.create_conversation().unwrap();
+        let created = worker.create_conversation(true).unwrap();
 
         assert!(created.messages.is_empty());
         assert_eq!(created.title, None);
@@ -1284,7 +1358,7 @@ mod tests {
         let result = worker.send_message(
             conversation,
             "Tell me a story".to_owned(),
-            move |chunk: &str| {
+            move |_: ReplyPart, chunk: &str| {
                 sender.send(chunk.to_owned()).unwrap();
                 stopper.stop_generation(conversation).unwrap();
             },
@@ -1295,7 +1369,11 @@ mod tests {
         let opened = worker.open_conversation(conversation).unwrap();
         assert_eq!(
             opened.messages.last(),
-            Some(&message(RoleView::Assistant, "Once", true))
+            Some(&message(
+                RoleView::Assistant,
+                "Once",
+                Some(InterruptionView::Stopped)
+            ))
         );
     }
 
@@ -1347,7 +1425,7 @@ mod tests {
                 worker.list_conversations().map(|list| list.len()),
                 worker.open_conversation(writing).map(|view| view.state),
                 worker.rename_conversation(other, "Renamed".to_owned()),
-                worker.create_conversation().map(|_| ()),
+                worker.create_conversation(true).map(|_| ()),
             )
         });
 
@@ -1388,8 +1466,8 @@ mod tests {
         let (mut first_sink, first_chunks) = collecting_sink();
         let mut pending = Some((second_request, once_queued));
         let (outcome_sender, second_outcome) = mpsc::channel();
-        let sink = move |chunk: &str| {
-            first_sink(chunk);
+        let sink = move |part: ReplyPart, chunk: &str| {
+            first_sink(part, chunk);
             if let Some((second_request, once_queued)) = pending.take() {
                 let outcome_sender = outcome_sender.clone();
                 thread::spawn(move || outcome_sender.send(second_request()));
@@ -1477,6 +1555,130 @@ mod tests {
         );
     }
 
+    /// An engine whose model thinks "Hmm", ".", then answers "Hi", "!".
+    fn thinker() -> FakeEngine {
+        let controls = ThinkingControls {
+            can_be_turned_off: true,
+            can_be_ended: true,
+        };
+        FakeEngine::replying(&["Hi", "!"]).thinking(&["Hmm", "."], controls)
+    }
+
+    #[test]
+    fn a_loaded_model_says_what_can_be_asked_of_its_thinking() {
+        let worker = worker_with(thinker(), FakeConversationRepository::default());
+
+        let controls = worker.load_model(some_model_path()).unwrap();
+
+        assert!(controls.can_be_turned_off);
+        assert!(controls.can_be_ended);
+    }
+
+    #[test]
+    fn each_piece_of_a_reply_comes_with_its_part_and_the_reasoning_is_kept_apart() {
+        let worker = worker_with(thinker(), FakeConversationRepository::default());
+        let conversation = new_conversation(&worker);
+        let (sender, pieces) = mpsc::channel();
+
+        worker
+            .send_message(conversation, "Hello".to_owned(), move |part, text| {
+                sender.send((part, text.to_owned())).unwrap();
+            })
+            .unwrap();
+
+        assert_eq!(
+            pieces.try_iter().collect::<Vec<_>>(),
+            [
+                (ReplyPart::Reasoning, "Hmm".to_owned()),
+                (ReplyPart::Reasoning, ".".to_owned()),
+                (ReplyPart::Answer, "Hi".to_owned()),
+                (ReplyPart::Answer, "!".to_owned()),
+            ]
+        );
+        let opened = worker.open_conversation(conversation).unwrap();
+        assert_eq!(opened.messages[1].reasoning.as_deref(), Some("Hmm."));
+        assert_eq!(opened.messages[1].text, "Hi!");
+    }
+
+    #[test]
+    fn asked_to_end_its_reasoning_the_model_answers() {
+        let worker = worker_with(thinker(), FakeConversationRepository::default());
+        let conversation = new_conversation(&worker);
+        let hurried = worker.clone();
+
+        worker
+            .send_message(conversation, "Hello".to_owned(), move |part, _| {
+                if part == ReplyPart::Reasoning {
+                    hurried.end_reasoning(conversation).unwrap();
+                }
+            })
+            .unwrap();
+
+        let opened = worker.open_conversation(conversation).unwrap();
+        assert_eq!(opened.messages[1].reasoning.as_deref(), Some("Hmm"));
+        assert_eq!(opened.messages[1].text, "Hi!");
+    }
+
+    #[test]
+    fn whether_to_think_is_chosen_for_each_conversation() {
+        let worker = worker_with(thinker(), FakeConversationRepository::default());
+        let created = worker.create_conversation(false).unwrap();
+        let conversation = parse_id(&created.id).unwrap();
+        let reasoning_of_the_reply = || {
+            worker
+                .send_message(conversation, "Hello".to_owned(), ignore_chunks)
+                .unwrap();
+            let mut messages = worker.open_conversation(conversation).unwrap().messages;
+            messages.pop().unwrap().reasoning
+        };
+
+        assert!(!created.thinking);
+        assert_eq!(reasoning_of_the_reply(), None);
+        worker.set_thinking(conversation, true).unwrap();
+        assert_eq!(reasoning_of_the_reply().as_deref(), Some("Hmm."));
+        assert!(worker.open_conversation(conversation).unwrap().thinking);
+    }
+
+    #[test]
+    fn a_reply_cut_by_its_length_goes_on_in_the_same_message() {
+        // Longer than a reply may be.
+        let words = vec!["word "; 3_000];
+        let worker = loaded_worker_replying(&words);
+        let conversation = new_conversation(&worker);
+        worker
+            .send_message(conversation, "A story".to_owned(), ignore_chunks)
+            .unwrap();
+        let cut = worker.open_conversation(conversation).unwrap().messages;
+        let (sink, chunks) = collecting_sink();
+
+        worker.continue_reply(conversation, sink).unwrap();
+
+        let limit = GenerationParams::default().max_tokens.value();
+        assert_eq!(
+            cut[1].interruption,
+            Some(InterruptionView::MaxTokens { tokens: limit })
+        );
+        let opened = worker.open_conversation(conversation).unwrap();
+        assert_eq!(opened.messages.len(), 2);
+        let rest: String = chunks.try_iter().collect();
+        assert_eq!(opened.messages[1].text, format!("{}{rest}", cut[1].text));
+    }
+
+    #[test]
+    fn a_reply_that_was_not_cut_does_not_go_on() {
+        let worker = loaded_worker_replying(&["Hi"]);
+        let conversation = new_conversation(&worker);
+        worker
+            .send_message(conversation, "Hello".to_owned(), ignore_chunks)
+            .unwrap();
+
+        // The page never offers it.
+        assert_eq!(
+            worker.continue_reply(conversation, ignore_chunks),
+            Err(ErrorCode::Internal)
+        );
+    }
+
     #[test]
     fn deleting_the_conversation_being_answered_stops_its_reply() {
         let worker = loaded_worker_replying(&["Once", " upon", " a time"]);
@@ -1487,7 +1689,7 @@ mod tests {
         let result = worker.send_message(
             conversation,
             "Tell me a story".to_owned(),
-            move |chunk: &str| {
+            move |_: ReplyPart, chunk: &str| {
                 sender.send(chunk.to_owned()).unwrap();
                 deleter.delete_conversation(conversation).unwrap();
             },
@@ -1606,7 +1808,7 @@ mod tests {
             ErrorCode::ModelNotInLibrary
         );
         // Not left loading: the model of the library still loads.
-        assert_eq!(worker.load_model(some_model_path()), Ok(()));
+        assert!(worker.load_model(some_model_path()).is_ok());
     }
 
     #[test]
@@ -1628,7 +1830,7 @@ mod tests {
                 origin: ModelOriginView::Imported,
             }
         );
-        assert_eq!(worker.load_model(file_to_import()), Ok(()));
+        assert!(worker.load_model(file_to_import()).is_ok());
         assert_eq!(
             worker.send_message(conversation, "Hi".to_owned(), ignore_chunks),
             Ok(())
@@ -1706,7 +1908,7 @@ mod tests {
             worker.import_model(file_to_import()).map(|_| ()),
             Err(ErrorCode::EngineStopped.into())
         );
-        assert_eq!(worker.create_conversation().map(|_| ()), stopped);
+        assert_eq!(worker.create_conversation(true).map(|_| ()), stopped);
         assert_eq!(worker.list_conversations().map(|_| ()), stopped);
         assert_eq!(worker.open_conversation(id).map(|_| ()), stopped);
         assert_eq!(worker.rename_conversation(id, "Title".to_owned()), stopped);
@@ -1740,12 +1942,16 @@ mod tests {
             None
         }
 
+        fn thinking_controls(&self) -> ThinkingControls {
+            ThinkingControls::default()
+        }
+
         fn generate(
             &mut self,
             _messages: &[Message],
             _params: GenerationParams,
-            _on_chunk: &mut dyn FnMut(&str) -> ControlFlow<()>,
-        ) -> Result<(), InferenceError> {
+            _on_chunk: &mut OnChunk<'_>,
+        ) -> Result<StopReason, InferenceError> {
             panic!("a bug in the engine")
         }
     }
@@ -1794,16 +2000,20 @@ mod tests {
             None
         }
 
+        fn thinking_controls(&self) -> ThinkingControls {
+            ThinkingControls::default()
+        }
+
         fn generate(
             &mut self,
             _messages: &[Message],
             _params: GenerationParams,
-            on_chunk: &mut dyn FnMut(&str) -> ControlFlow<()>,
-        ) -> Result<(), InferenceError> {
-            while on_chunk("word ").is_continue() {
+            on_chunk: &mut OnChunk<'_>,
+        ) -> Result<StopReason, InferenceError> {
+            while on_chunk(ReplyPart::Answer, "word ") != NextStep::Stop {
                 thread::sleep(Duration::from_millis(1));
             }
-            Ok(())
+            Ok(StopReason::Cancelled)
         }
     }
 
@@ -1835,15 +2045,19 @@ mod tests {
             None
         }
 
+        fn thinking_controls(&self) -> ThinkingControls {
+            ThinkingControls::default()
+        }
+
         fn generate(
             &mut self,
             _messages: &[Message],
             _params: GenerationParams,
-            _on_chunk: &mut dyn FnMut(&str) -> ControlFlow<()>,
-        ) -> Result<(), InferenceError> {
+            _on_chunk: &mut OnChunk<'_>,
+        ) -> Result<StopReason, InferenceError> {
             let _ = self.reading.send(());
             let _ = self.release.recv_timeout(TIME_LIMIT);
-            Ok(())
+            Ok(StopReason::Finished)
         }
     }
 
@@ -1868,7 +2082,7 @@ mod tests {
         let (started, has_started) = mpsc::channel();
         let sender = worker.clone();
         let request = thread::spawn(move || {
-            sender.send_message(conversation, "Tell me a story".to_owned(), move |_| {
+            sender.send_message(conversation, "Tell me a story".to_owned(), move |_, _| {
                 // The test stops listening after the first piece.
                 let _ = started.send(());
             })
@@ -1894,7 +2108,7 @@ mod tests {
             .load(conversation)
             .unwrap();
         let reply = stored.messages().last().unwrap();
-        assert!(reply.is_interrupted());
+        assert!(reply.interruption().is_some());
         assert!(reply.text().starts_with("word "), "{:?}", reply.text());
     }
 

@@ -41,7 +41,7 @@ impl App {
     }
 
     fn new_conversation(&mut self) -> ConversationId {
-        create_conversation(&mut self.repository, &self.clock, &mut self.ids)
+        create_conversation(&mut self.repository, &self.clock, &mut self.ids, true)
             .unwrap()
             .id()
     }

@@ -1,7 +1,8 @@
 use std::fmt;
-use std::ops::ControlFlow;
 
-use libria_application::ports::{InferenceEngine, InferenceError, SystemMemory};
+use libria_application::ports::{
+    InferenceEngine, InferenceError, OnChunk, StopReason, SystemMemory, ThinkingControls,
+};
 use libria_domain::{
     GenerationParams, MemoryShortage, Message, ModelDescriptor, ModelFormat, Reason,
 };
@@ -124,8 +125,9 @@ impl InferenceEngine for LlamaServerEngine {
     fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), InferenceError> {
         let file = self.checked(model, 0)?;
         self.loaded = None;
+        let template = file.facts.chat_template.as_ref();
         self.loaded = Some(LoadedModel {
-            server: Server::start(&self.program, model.path(), self.settings)?,
+            server: Server::start(&self.program, model.path(), template, self.settings)?,
             descriptor: model.clone(),
             held_bytes: self.memory_taken_by(&file),
         });
@@ -141,12 +143,20 @@ impl InferenceEngine for LlamaServerEngine {
         self.loaded.as_ref().map(|loaded| &loaded.descriptor)
     }
 
+    /// What the server found the model's chat template does.
+    fn thinking_controls(&self) -> ThinkingControls {
+        self.loaded
+            .as_ref()
+            .map(|loaded| loaded.server.thinking_controls())
+            .unwrap_or_default()
+    }
+
     fn generate(
         &mut self,
         messages: &[Message],
         params: GenerationParams,
-        on_chunk: &mut dyn FnMut(&str) -> ControlFlow<()>,
-    ) -> Result<(), InferenceError> {
+        on_chunk: &mut OnChunk<'_>,
+    ) -> Result<StopReason, InferenceError> {
         let loaded = self.loaded.as_mut().ok_or(InferenceError::NoModelLoaded)?;
         let outcome = loaded.server.write_reply(messages, params, on_chunk);
         if matches!(

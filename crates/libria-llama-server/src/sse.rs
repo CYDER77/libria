@@ -9,17 +9,26 @@ use serde::Deserialize;
 /// One event of a reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReplyEvent {
-    /// Pieces of the reply, either of them possibly empty.
-    Piece {
-        /// Of the model's reasoning.
-        reasoning: String,
-        /// Of its answer.
-        answer: String,
-    },
+    /// A piece of the reply.
+    Piece(Piece),
     /// The reply is complete.
     Done,
     /// The server failed in the middle of the reply; its reason.
     Failed(String),
+}
+
+/// A piece of a reply, either of its texts possibly empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Piece {
+    /// The reply's own name, by which the server is asked to change it.
+    pub(crate) id: String,
+    /// Of the model's reasoning.
+    pub(crate) reasoning: String,
+    /// Of its answer.
+    pub(crate) answer: String,
+    /// The server stopped the model here, after this many tokens; it gives
+    /// one name to every limit.
+    pub(crate) cut_after: Option<u32>,
 }
 
 /// An error as the server states it, alone or in a stream.
@@ -61,18 +70,28 @@ fn parse(data: &[u8]) -> io::Result<ReplyEvent> {
         return Ok(ReplyEvent::Failed(error.message));
     }
     // One reply is asked for, so there is one choice.
-    let delta = chunk.choices.into_iter().next().unwrap_or_default().delta;
-    Ok(ReplyEvent::Piece {
-        reasoning: delta.reasoning_content.unwrap_or_default(),
-        answer: delta.content.unwrap_or_default(),
-    })
+    let choice = chunk.choices.into_iter().next().unwrap_or_default();
+    let cut = choice.finish_reason.as_deref() == Some(CUT);
+    Ok(ReplyEvent::Piece(Piece {
+        id: chunk.id,
+        reasoning: choice.delta.reasoning_content.unwrap_or_default(),
+        answer: choice.delta.content.unwrap_or_default(),
+        cut_after: cut.then_some(chunk.timings.predicted_n),
+    }))
 }
+
+/// Why a reply that a limit ended has finished.
+const CUT: &str = "length";
 
 /// The JSON of an event, without what LibrIA has no use for.
 #[derive(Debug, Deserialize)]
 struct Chunk {
     #[serde(default)]
+    id: String,
+    #[serde(default)]
     choices: Vec<Choice>,
+    #[serde(default)]
+    timings: Timings,
     error: Option<ServerError>,
 }
 
@@ -80,6 +99,14 @@ struct Chunk {
 struct Choice {
     #[serde(default)]
     delta: Delta,
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct Timings {
+    /// How many tokens the model wrote.
+    #[serde(default)]
+    predicted_n: u32,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -113,10 +140,12 @@ mod tests {
     }
 
     fn piece(reasoning: &str, answer: &str) -> ReplyEvent {
-        ReplyEvent::Piece {
+        ReplyEvent::Piece(Piece {
+            id: "chatcmpl-a1".to_owned(),
             reasoning: reasoning.to_owned(),
             answer: answer.to_owned(),
-        }
+            cut_after: None,
+        })
     }
 
     #[test]
@@ -124,11 +153,11 @@ mod tests {
         // Taken from build b13368, the fields LibrIA ignores shortened.
         let stream = concat!(
             ":\n\n",
-            "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}],\"created\":1}\n\n",
-            "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"reasoning_content\":\"Easy.\"}}]}\n\n",
+            "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}],\"created\":1,\"id\":\"chatcmpl-a1\"}\n\n",
+            "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"reasoning_content\":\"Easy.\"}}],\"id\":\"chatcmpl-a1\"}\n\n",
             ":\n\n",
-            "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"À Paris\"}}]}\n\n",
-            "data: {\"choices\":[{\"finish_reason\":\"stop\",\"index\":0,\"delta\":{}}],\"timings\":{\"cache_n\":0}}\n\n",
+            "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"À Paris\"}}],\"id\":\"chatcmpl-a1\"}\n\n",
+            "data: {\"choices\":[{\"finish_reason\":\"stop\",\"index\":0,\"delta\":{}}],\"id\":\"chatcmpl-a1\",\"timings\":{\"cache_n\":0,\"predicted_n\":3}}\n\n",
             "data: [DONE]\n\n",
         );
 
@@ -142,6 +171,18 @@ mod tests {
                 ReplyEvent::Done,
             ]
         );
+    }
+
+    #[test]
+    fn a_reply_ended_by_a_limit_says_after_how_many_tokens() {
+        let stream = "data: {\"choices\":[{\"finish_reason\":\"length\",\"index\":0,\"delta\":{}}],\"id\":\"chatcmpl-a1\",\"timings\":{\"predicted_n\":466}}\n\n";
+
+        let cut = Piece {
+            id: "chatcmpl-a1".to_owned(),
+            cut_after: Some(466),
+            ..Piece::default()
+        };
+        assert_eq!(events(stream), [ReplyEvent::Piece(cut)]);
     }
 
     #[test]

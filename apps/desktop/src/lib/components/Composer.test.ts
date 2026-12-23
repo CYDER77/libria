@@ -10,12 +10,19 @@ beforeEach(() => {
   i18n.locale = 'en'
 })
 
-function renderComposer({ enabled = true, generating = false } = {}) {
+function renderComposer({
+  enabled = true,
+  generating = false,
+  thinking = null as boolean | null,
+} = {}) {
   const onSend = vi.fn<(text: string) => void>()
   const onStop = vi.fn<() => void>()
-  const result = render(Composer, { props: { enabled, generating, onSend, onStop } })
+  const onThinking = vi.fn<(thinking: boolean) => void>()
+  const result = render(Composer, {
+    props: { enabled, generating, thinking, onSend, onStop, onThinking },
+  })
   const field = screen.getByRole('textbox', { name: en.chat.message })
-  return { ...result, field, onSend, onStop }
+  return { ...result, field, onSend, onStop, onThinking }
 }
 
 describe('writing a message', () => {
@@ -116,5 +123,28 @@ describe('while a reply is being written', () => {
 
     expect(screen.getByRole('button', { name: en.chat.send })).toBeDefined()
     expect(document.activeElement).toBe(field)
+  })
+})
+
+describe('the switch of the model’s reasoning', () => {
+  const theSwitch = () => screen.queryByRole('switch', { name: en.chat.reasoning })
+
+  it('is not there when the model cannot be told not to think', () => {
+    renderComposer({ thinking: null })
+
+    expect(theSwitch()).toBeNull()
+  })
+
+  it('shows the choice and asks for the other one', async () => {
+    const { onThinking, rerender } = renderComposer({ thinking: true })
+    expect(theSwitch()).toHaveProperty('checked', true)
+
+    await userEvent.click(theSwitch() as HTMLElement)
+    expect(onThinking).toHaveBeenLastCalledWith(false)
+
+    await rerender({ thinking: false })
+    expect(theSwitch()).toHaveProperty('checked', false)
+    await userEvent.click(theSwitch() as HTMLElement)
+    expect(onThinking).toHaveBeenLastCalledWith(true)
   })
 })

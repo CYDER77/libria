@@ -1,26 +1,66 @@
 <!--
   One message of the conversation: who wrote it, in the left margin, and
-  its text. The user's text is shown as written; the model's is Markdown.
+  its text. The user's text is shown as written; the model's is Markdown,
+  under its reasoning. A reply cut by a limit names it, and the last one
+  offers a way to go on.
 -->
 <script lang="ts">
   import type { ChatMessage } from '../chat/session.svelte'
   import { i18n } from '../i18n'
   import Markdown from './Markdown.svelte'
+  import Reasoning from './Reasoning.svelte'
 
   interface Props {
     /** The message to show. */
     message: ChatMessage
     /** Whether this reply, still to be written, waits for the model to be free. */
     waiting?: boolean
+    /** Whether it is the last message: the only one that can go on. */
+    last?: boolean
+    /** Whether the model, while it thinks, can be asked for its answer. */
+    canEndReasoning?: boolean
+    /** Whether the model can go on now with a reply cut by its length. */
+    canContinue?: boolean
+    /** Asks the model, still thinking, for its answer. */
+    onEndReasoning: () => void
+    /** Has the model go on with this reply. */
+    onContinue: () => void
+    /** Starts a new conversation. */
+    onNewConversation: () => void
     /** Opens a web link in the user's browser. */
     onOpenLink: (url: string) => Promise<void>
     /** Puts text on the clipboard. */
     onCopy: (text: string) => Promise<void>
   }
 
-  let { message, waiting = false, onOpenLink, onCopy }: Props = $props()
+  let {
+    message,
+    waiting = false,
+    last = false,
+    canEndReasoning = false,
+    canContinue = false,
+    onEndReasoning,
+    onContinue,
+    onNewConversation,
+    onOpenLink,
+    onCopy,
+  }: Props = $props()
 
   const fromUser = $derived(message.role === 'user')
+  const thinking = $derived(message.thinkingSince !== null)
+  const interruption = $derived(message.interruption)
+  /** What the model is doing, while it writes this reply. */
+  const activity = $derived.by(() => {
+    if (thinking) {
+      return i18n.m.chat.thinking
+    }
+    return waiting ? i18n.m.chat.waiting : i18n.m.chat.writing
+  })
+
+  /** `tokens` as the language writes numbers. */
+  function count(tokens: number): string {
+    return new Intl.NumberFormat(i18n.locale).format(tokens)
+  }
 </script>
 
 <li class="turn" class:from-user={fromUser}>
@@ -29,20 +69,45 @@
     {#if fromUser}
       <p class="plain">{message.text}</p>
     {:else}
+      {#if message.reasoning !== null}
+        <Reasoning
+          source={message.reasoning}
+          since={message.thinkingSince}
+          canEnd={canEndReasoning}
+          onEnd={onEndReasoning}
+          {onOpenLink}
+          {onCopy}
+        />
+      {/if}
       {#if message.text !== ''}
         <Markdown source={message.text} {onOpenLink} {onCopy} />
       {/if}
       {#if message.streaming}
-        <p class="writing" role="status">
+        <!-- While the model thinks, the reasoning above shows it already. -->
+        <p class="writing" class:visually-hidden={thinking} role="status">
           <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
           <!-- Spelled out until the first words arrive, then only for screen readers. -->
-          <span class:visually-hidden={message.text !== ''}>
-            {waiting ? i18n.m.chat.waiting : i18n.m.chat.writing}
-          </span>
+          <span class:visually-hidden={message.text !== ''}>{activity}</span>
         </p>
       {/if}
-      {#if message.interrupted}
-        <p class="interrupted">{i18n.m.chat.interrupted}</p>
+      {#if interruption !== null}
+        <div class="cut">
+          {#if interruption.kind === 'stopped'}
+            <p>{i18n.m.chat.interrupted}</p>
+          {:else if interruption.kind === 'max_tokens'}
+            <p>{i18n.m.chat.cutByLength(count(interruption.tokens))}</p>
+            {#if last}
+              <button type="button" disabled={!canContinue} onclick={onContinue}>
+                {i18n.m.chat.continue}
+              </button>
+            {/if}
+          {:else}
+            <p>{i18n.m.chat.cutByContext(count(interruption.tokens))}</p>
+            {#if last}
+              <button type="button" onclick={onNewConversation}>{i18n.m.conversations.new}</button>
+            {/if}
+          {/if}
+        </div>
       {/if}
     {/if}
   </div>
@@ -124,11 +189,37 @@
     }
   }
 
-  .interrupted {
-    margin: 0.6rem 0 0;
+  .cut {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem 1rem;
+    margin-top: 0.6rem;
     color: var(--text-muted);
     font-size: 0.85rem;
+  }
+
+  .cut p {
+    margin: 0;
     font-style: italic;
+  }
+
+  .cut button {
+    padding: 0.25rem 0.8rem;
+    background: transparent;
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    color: var(--text);
+    cursor: pointer;
+  }
+
+  .cut button:hover:not(:disabled) {
+    background: var(--surface-sunken);
+  }
+
+  .cut button:disabled {
+    color: var(--text-muted);
+    cursor: default;
   }
 
   /* In a narrow conversation, the name goes above the text. */

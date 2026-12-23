@@ -4,23 +4,22 @@
 use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, TcpListener};
-use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use libria_application::ports::InferenceError;
-use libria_domain::{GenerationParams, Message};
+use libria_application::ports::{InferenceError, NextStep, OnChunk, StopReason, ThinkingControls};
+use libria_domain::{ChatTemplate, GenerationParams, MaxTokens, Message, ReplyPart, Role};
 
 use crate::capabilities::engine_name;
 use crate::client::{Answer, Client, is_timeout};
 use crate::command::{self, ApiKey};
 use crate::log::{LastLines, ServerLog};
-use crate::reasoning::ReplyText;
 use crate::refusal::reason_in;
-use crate::request::chat_request;
-use crate::sse::{ReplyEvent, error_in, next_event};
+use crate::request::{Prompt, chat_request};
+use crate::sse::{Piece, ReplyEvent, error_in, next_event};
+use crate::template::{TemplateAbilities, context_size_in, reasoning_can_be_ended};
 use crate::tied_child::TiedChild;
 use crate::{LlamaServerSettings, ServerProgram};
 
@@ -39,6 +38,12 @@ pub(crate) struct Server {
     log: ServerLog,
     client: Client,
     settings: LlamaServerSettings,
+    /// The size of the context window, in tokens: the one asked for, or
+    /// what the model was trained for if it is less.
+    context_size: u32,
+    template: TemplateAbilities,
+    /// Whether the reasoning can be ended before the model ends it.
+    reasoning_can_be_ended: bool,
     /// The folders of the model and of the engine, which its log names.
     folders: [PathBuf; 2],
 }
@@ -53,17 +58,26 @@ impl fmt::Debug for Server {
 }
 
 impl Server {
-    /// Starts `program`, already checked, with the model at `model`, and
-    /// waits until it can write replies.
+    /// Starts `program`, already checked, with the model at `model`, whose
+    /// chat template is `template`, and waits until it can write replies.
     pub(crate) fn start(
         program: &ServerProgram,
         model: &Path,
+        template: Option<&ChatTemplate>,
         settings: LlamaServerSettings,
     ) -> Result<Self, InferenceError> {
         let key = ApiKey::random().map_err(|error| failure(&error))?;
         let port = free_port().map_err(|error| failure(&error))?;
-        let mut command =
-            command::serve(program, std::env::vars_os(), model, port, &key, &settings);
+        let reasoning_can_be_ended = reasoning_can_be_ended(template);
+        let mut command = command::serve(
+            program,
+            std::env::vars_os(),
+            model,
+            port,
+            &key,
+            &settings,
+            reasoning_can_be_ended,
+        );
         let (output, server_output) = io::pipe().map_err(|error| failure(&error))?;
         let server_errors = server_output.try_clone().map_err(|e| failure(&e))?;
         command
@@ -76,10 +90,34 @@ impl Server {
             log: ServerLog::follow(output).map_err(|error| failure(&error))?,
             client: Client::new(port, &key, settings.silence_timeout),
             settings,
+            context_size: settings.context_size.get(),
+            template: TemplateAbilities::default(),
+            reasoning_can_be_ended,
             folders: [model, &program.executable].map(folder_of),
         };
         server.wait_until_ready()?;
+        server.learn_about_the_model();
         Ok(server)
+    }
+
+    /// Asks the server, now ready, what LibrIA must know of its model to
+    /// write to it. What it does not say keeps its first value: the model
+    /// can chat all the same.
+    fn learn_about_the_model(&mut self) {
+        self.template = TemplateAbilities::of(&self.client);
+        match self.client.properties() {
+            Ok(properties) => {
+                self.context_size = context_size_in(&properties).unwrap_or(self.context_size);
+            }
+            Err(error) => tracing::warn!("could not read the server's properties: {error}"),
+        }
+    }
+
+    pub(crate) fn thinking_controls(&self) -> ThinkingControls {
+        ThinkingControls {
+            can_be_turned_off: self.template.obeys_thinking,
+            can_be_ended: self.reasoning_can_be_ended,
+        }
     }
 
     fn wait_until_ready(&mut self) -> Result<(), InferenceError> {
@@ -102,40 +140,104 @@ impl Server {
         }
     }
 
-    /// Has the model write the reply that follows `messages`.
+    /// Has the model write the reply that follows `messages`, or go on with
+    /// the last one.
     pub(crate) fn write_reply(
         &mut self,
         messages: &[Message],
         params: GenerationParams,
-        on_chunk: &mut dyn FnMut(&str) -> ControlFlow<()>,
-    ) -> Result<(), InferenceError> {
+        on_chunk: &mut OnChunk<'_>,
+    ) -> Result<StopReason, InferenceError> {
         if let Some(status) = self.process.status() {
             return Err(self.crash(status));
         }
-        let request = chat_request(messages, params).map_err(|error| failure(&error))?;
+        let prompt = self.prompt(messages, params);
+        let request = chat_request(prompt, params, self.reasoning_can_be_ended)
+            .map_err(|error| failure(&error))?;
         let mut reply = match self.client.ask(request) {
             Ok(Answer::Reply(reply)) => reply,
             Ok(Answer::Refusal(status, body)) => return Err(refused_request(status, &body)),
             Err(error) => return Err(self.lost(&error)),
         };
-        let mut text = ReplyText::default();
+        let mut end = StopReason::Finished;
+        let mut may_end_reasoning = self.reasoning_can_be_ended;
         loop {
-            let (reasoning, answer) = match next_event(&mut reply) {
-                Ok(Some(ReplyEvent::Piece { reasoning, answer })) => (reasoning, answer),
-                Ok(Some(ReplyEvent::Done)) => return Ok(()),
+            let piece = match next_event(&mut reply) {
+                Ok(Some(ReplyEvent::Piece(piece))) => piece,
+                Ok(Some(ReplyEvent::Done)) => return Ok(end),
                 Ok(Some(ReplyEvent::Failed(why))) => return Err(failure(&why)),
                 Ok(None) => return Err(self.lost(&io::ErrorKind::UnexpectedEof.into())),
                 Err(error) => return Err(self.lost(&error)),
             };
-            let reasoning = (!reasoning.is_empty()).then(|| text.reasoning(&reasoning));
-            let answer = (!answer.is_empty()).then(|| text.answer(&answer));
-            for chunk in reasoning.iter().chain(&answer) {
-                if on_chunk(chunk).is_break() {
-                    // Dropping the reply closes the connection, on which the
-                    // server stops writing after a token or two.
-                    return Ok(());
+            match hand_over(&piece, on_chunk) {
+                NextStep::GoOn => {}
+                NextStep::EndReasoning if may_end_reasoning => {
+                    // Asked once: the pieces already on their way may well
+                    // bring the same answer.
+                    may_end_reasoning = false;
+                    self.end_reasoning(&piece.id);
                 }
+                NextStep::EndReasoning => {}
+                // Dropping the reply closes the connection, on which the
+                // server stops writing after a token or two.
+                NextStep::Stop => return Ok(StopReason::Cancelled),
             }
+            if let Some(tokens) = piece.cut_after {
+                end = self.limit_met(tokens, params.max_tokens);
+            }
+        }
+    }
+
+    /// What the model reads. A template that gives it its earlier reasoning
+    /// again gets it, as the model was trained with, unless the reply would
+    /// then lack room: a few long reasonings fill the context window.
+    fn prompt<'messages>(
+        &self,
+        messages: &'messages [Message],
+        params: GenerationParams,
+    ) -> Prompt<'messages> {
+        let thinking = self.template.obeys_thinking.then_some(params.thinking);
+        let answers_alone = Prompt::new(messages, false, thinking);
+        if !self.template.rereads_reasoning || !holds_earlier_reasoning(messages) {
+            return answers_alone;
+        }
+        let whole = Prompt::new(messages, true, thinking);
+        match self.tokens_of(&whole) {
+            Ok(tokens) if self.leaves_room(tokens, params.max_tokens) => whole,
+            Ok(_) => answers_alone,
+            Err(error) => {
+                tracing::warn!("could not measure the conversation: {error}");
+                answers_alone
+            }
+        }
+    }
+
+    fn tokens_of(&self, prompt: &Prompt<'_>) -> io::Result<usize> {
+        self.client
+            .count_tokens(&self.client.apply_template(prompt)?)
+    }
+
+    /// Whether a reply of `max_tokens` fits after a prompt of `tokens`.
+    fn leaves_room(&self, tokens: usize, max_tokens: MaxTokens) -> bool {
+        let tokens = u32::try_from(tokens).unwrap_or(u32::MAX);
+        tokens.saturating_add(max_tokens.value()) <= self.context_size
+    }
+
+    /// Which limit ended a reply of `tokens`: when the length asked for was
+    /// not reached, the context window was full.
+    fn limit_met(&self, tokens: u32, max_tokens: MaxTokens) -> StopReason {
+        if tokens < max_tokens.value() {
+            StopReason::FullContext(self.context_size)
+        } else {
+            StopReason::MaxTokens
+        }
+    }
+
+    /// Asks the server to end the reasoning of the reply `id`. A failure is
+    /// only logged: the model goes on thinking, up to its budget.
+    fn end_reasoning(&self, id: &str) {
+        if let Err(error) = self.client.end_reasoning(id) {
+            tracing::warn!("could not end the model's reasoning: {error}");
         }
     }
 
@@ -194,6 +296,35 @@ impl Drop for Server {
         let status = self.process.stop(self.settings.stop_timeout);
         tracing::debug!(?status, "llama-server stopped");
     }
+}
+
+/// Hands over the two texts of `piece`, those that are not empty, and
+/// returns what to do next.
+fn hand_over(piece: &Piece, on_chunk: &mut OnChunk<'_>) -> NextStep {
+    let mut next = NextStep::GoOn;
+    for (part, text) in [
+        (ReplyPart::Reasoning, &piece.reasoning),
+        (ReplyPart::Answer, &piece.answer),
+    ] {
+        if !text.is_empty() {
+            next = on_chunk(part, text);
+        }
+        if next == NextStep::Stop {
+            break;
+        }
+    }
+    next
+}
+
+/// Whether a reply before the last message came with its reasoning. That of
+/// the last one, which the model goes on with, is always sent.
+fn holds_earlier_reasoning(messages: &[Message]) -> bool {
+    let Some((_, earlier)) = messages.split_last() else {
+        return false;
+    };
+    earlier
+        .iter()
+        .any(|message| message.role() == Role::Assistant && message.reasoning().is_some())
 }
 
 fn folder_of(file: &Path) -> PathBuf {

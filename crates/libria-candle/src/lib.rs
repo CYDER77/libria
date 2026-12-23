@@ -11,9 +11,7 @@
 //! features.
 //!
 //! ```no_run
-//! use std::ops::ControlFlow;
-//!
-//! use libria_application::ports::{InferenceEngine, SystemMemory};
+//! use libria_application::ports::{InferenceEngine, NextStep, SystemMemory};
 //! use libria_candle::{CandleEngine, CandleSettings};
 //! use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat, Role};
 //!
@@ -40,9 +38,9 @@
 //! engine.load_model(&model)?;
 //!
 //! let messages = [Message::new(Role::User, "Bonjour !")?];
-//! engine.generate(&messages, GenerationParams::default(), &mut |chunk: &str| {
+//! engine.generate(&messages, GenerationParams::default(), &mut |_part, chunk| {
 //!     print!("{chunk}");
-//!     ControlFlow::Continue(())
+//!     NextStep::GoOn
 //! })?;
 //! # Ok(())
 //! # }
@@ -58,6 +56,8 @@ mod folder;
 mod generation;
 mod limits;
 mod memory;
+mod prompt;
+mod reasoning;
 mod sampling;
 mod settings;
 mod stop_tokens;

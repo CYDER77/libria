@@ -1,7 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { readStored } from '../storage'
-import { CONVERSATION_ID, FakeBackend, importedModel } from '../testing/fake-backend'
+import {
+  CONVERSATION_ID,
+  FakeBackend,
+  importedModel,
+  storedMessage,
+} from '../testing/fake-backend'
 import { ChatSession, LAST_CONVERSATION_KEY } from './session.svelte'
 
 /** Lets pending promise callbacks run. */
@@ -24,6 +29,14 @@ async function loadAModel() {
   await flush()
   backend.finishLoading()
   await loading
+}
+
+/** What the session says of the first model once it is loaded: it cannot be asked not to think. */
+const READY = {
+  status: 'ready',
+  file: MODEL.name,
+  path: MODEL.path,
+  thinking: { canBeTurnedOff: false, canBeEnded: false },
 }
 
 /**
@@ -63,7 +76,7 @@ describe('using a model', () => {
     backend.finishLoading()
     await loading
 
-    expect(session.model).toEqual({ status: 'ready', file: MODEL.name, path: MODEL.path })
+    expect(session.model).toEqual(READY)
   })
 
   it('keeps the model loaded before when the worker refused the new one before loading it', async () => {
@@ -78,7 +91,7 @@ describe('using a model', () => {
     })
     await loading
 
-    expect(session.model).toEqual({ status: 'ready', file: MODEL.name, path: MODEL.path })
+    expect(session.model).toEqual(READY)
     expect(session.canSend).toBe(true)
     expect(session.failure).toMatchObject({
       code: 'not_enough_memory',
@@ -140,7 +153,7 @@ describe('using a model', () => {
     await flush()
 
     expect(backend.loads).toEqual([MODEL.path])
-    expect(session.model).toEqual({ status: 'ready', file: MODEL.name, path: MODEL.path })
+    expect(session.model).toEqual(READY)
   })
 
   it('reports an unexpected failure as internal', async () => {
@@ -216,8 +229,8 @@ describe('sending a message', () => {
 
     expect(session.replying).toBe(true)
     expect(session.messages).toEqual([
-      { role: 'user', text: 'Bonjour', interrupted: false, streaming: false },
-      { role: 'assistant', text: '', interrupted: false, streaming: true },
+      { ...storedMessage('user', 'Bonjour'), streaming: false, thinkingSince: null },
+      { ...storedMessage('assistant', ''), streaming: true, thinkingSince: null },
     ])
   })
 
@@ -240,8 +253,8 @@ describe('sending a message', () => {
 
     expect(session.replying).toBe(false)
     expect(session.messages).toEqual([
-      { role: 'user', text: 'Bonjour', interrupted: false, streaming: false },
-      { role: 'assistant', text: 'Salut !', interrupted: false, streaming: false },
+      { ...storedMessage('user', 'Bonjour'), streaming: false, thinkingSince: null },
+      { ...storedMessage('assistant', 'Salut !'), streaming: false, thinkingSince: null },
     ])
   })
 
@@ -251,7 +264,7 @@ describe('sending a message', () => {
     backend.finishReply()
     await sending
 
-    backend.lastOnChunk?.(' encore')
+    backend.lastOnChunk?.({ part: 'answer', text: ' encore' })
 
     expect(session.messages.at(-1)?.text).toBe('Salut')
   })
@@ -265,10 +278,9 @@ describe('sending a message', () => {
     expect(session.error).toBe('context_too_long')
     expect(session.replying).toBe(false)
     expect(session.messages.at(-1)).toEqual({
-      role: 'assistant',
-      text: 'Sal',
-      interrupted: true,
+      ...storedMessage('assistant', 'Sal', { interruption: { kind: 'stopped' } }),
       streaming: false,
+      thinkingSince: null,
     })
   })
 
@@ -295,15 +307,244 @@ describe('stopping a reply', () => {
     // The reply goes on until the worker has actually stopped.
     expect(session.replying).toBe(true)
 
-    backend.finishReply({ interrupted: true })
+    backend.finishReply({ interruption: { kind: 'stopped' } })
     await sending
 
     expect(session.replying).toBe(false)
     expect(session.messages.at(-1)).toMatchObject({
       text: 'Il était une fois',
-      interrupted: true,
+      interruption: { kind: 'stopped' },
     })
   })
+})
+
+describe('a model that thinks', () => {
+  /** The time the session reads, in milliseconds. */
+  let time: number
+
+  beforeEach(async () => {
+    time = 5_000
+    session = new ChatSession(backend, () => time)
+    backend.thinkingControls = { canBeTurnedOff: true, canBeEnded: true }
+    await loadAModel()
+  })
+
+  it('has its reasoning kept apart from its answer, and timed until it answers', async () => {
+    const { sending } = await startSending('17 × 23 ?')
+    expect(session.messages.at(-1)).toMatchObject({ reasoning: null, thinkingSince: null })
+
+    backend.emit('17 × 20', { part: 'reasoning' })
+    time = 9_000
+    backend.emit(' = 340.', { part: 'reasoning' })
+    expect(session.messages.at(-1)).toMatchObject({
+      reasoning: '17 × 20 = 340.',
+      text: '',
+      thinkingSince: 5_000,
+    })
+
+    backend.emit('391')
+    expect(session.messages.at(-1)).toMatchObject({ text: '391', thinkingSince: null })
+
+    backend.finishReply()
+    await sending
+    expect(session.messages.at(-1)).toMatchObject({ reasoning: '17 × 20 = 340.', text: '391' })
+  })
+
+  it('is no longer thinking once its reply failed and cannot be read again', async () => {
+    backend.openConversation = () => Promise.reject('engine_stopped')
+    const { sending } = await startSending('17 × 23 ?')
+    backend.emit('17 × 20', { part: 'reasoning' })
+    backend.failReply('engine_stopped')
+    await sending
+
+    expect(session.messages.at(-1)).toMatchObject({ streaming: false, thinkingSince: null })
+  })
+
+  it('can be asked for its answer while it thinks, when it obeys', async () => {
+    expect(session.canEndReasoning).toBe(false)
+    const { sending } = await startSending('17 × 23 ?')
+    expect(session.canEndReasoning).toBe(false)
+
+    backend.emit('17 × 20', { part: 'reasoning' })
+    expect(session.canEndReasoning).toBe(true)
+    await session.endReasoning()
+    expect(backend.endedReasonings).toEqual([CONVERSATION_ID])
+
+    backend.emit('391')
+    expect(session.canEndReasoning).toBe(false)
+    backend.finishReply()
+    await sending
+  })
+
+  it('cannot be asked for its answer when it would not obey', async () => {
+    backend.thinkingControls = { canBeTurnedOff: true, canBeEnded: false }
+    await loadAModel()
+    await startSending('17 × 23 ?')
+
+    backend.emit('17 × 20', { part: 'reasoning' })
+
+    expect(session.canEndReasoning).toBe(false)
+  })
+
+  it('reports an answer that could not be asked for', async () => {
+    backend.endReasoning = () => Promise.reject('engine_stopped')
+    await startSending('17 × 23 ?')
+
+    await session.endReasoning()
+
+    expect(session.error).toBe('engine_stopped')
+  })
+})
+
+describe('choosing whether the model thinks', () => {
+  beforeEach(async () => {
+    backend.thinkingControls = { canBeTurnedOff: true, canBeEnded: true }
+    await loadAModel()
+  })
+
+  it('is offered only for a model that obeys', async () => {
+    expect(session.thinking).toBe(true)
+
+    backend.thinkingControls = { canBeTurnedOff: false, canBeEnded: true }
+    await loadAModel()
+
+    expect(session.thinking).toBeNull()
+  })
+
+  it('is remembered for a conversation not started yet, and starts it that way', async () => {
+    await session.setThinking(false)
+    expect(session.thinking).toBe(false)
+    expect(backend.created).toBe(0)
+
+    const { sending } = await startSending('Bonjour')
+    backend.finishReply()
+    await sending
+
+    expect(backend.conversation().thinking).toBe(false)
+    expect(session.thinking).toBe(false)
+  })
+
+  it('belongs to each conversation', async () => {
+    const quick = backend.addConversation({ thinking: false })
+    const slow = backend.addConversation()
+
+    await session.openConversation(quick)
+    expect(session.thinking).toBe(false)
+    await session.openConversation(slow)
+    expect(session.thinking).toBe(true)
+
+    await session.setThinking(false)
+    expect(backend.conversation(slow).thinking).toBe(false)
+    session.newConversation()
+    expect(session.thinking).toBe(true)
+  })
+
+  it('is kept when it changes while the conversation is being started', async () => {
+    const sending = session.send('Bonjour')
+    await session.setThinking(false)
+    await flush()
+    backend.finishReply()
+    await sending
+
+    expect(backend.conversation().thinking).toBe(false)
+    expect(session.thinking).toBe(false)
+  })
+
+  it('goes back to what the worker holds when the change is refused', async () => {
+    const id = backend.addConversation()
+    await session.openConversation(id)
+    backend.thinkingFailure = 'storage_failure'
+
+    await session.setThinking(false)
+
+    expect(session.thinking).toBe(true)
+    expect(session.error).toBe('storage_failure')
+  })
+})
+
+describe('a reply cut by a limit', () => {
+  const cut = (more = {}) =>
+    storedMessage('assistant', 'Il était', {
+      interruption: { kind: 'max_tokens', tokens: 2_048 },
+      ...more,
+    })
+
+  async function openCutReply(reply = cut()): Promise<string> {
+    const id = backend.addConversation({ messages: [storedMessage('user', 'Raconte'), reply] })
+    await session.openConversation(id)
+    return id
+  }
+
+  it('goes on in the same message', async () => {
+    await loadAModel()
+    const id = await openCutReply()
+    expect(session.canContinue).toBe(true)
+
+    const continuing = session.continueReply()
+    await flush()
+    expect(backend.continued).toEqual([id])
+    expect(session.replying).toBe(true)
+    expect(session.canContinue).toBe(false)
+    expect(session.messages.at(-1)).toMatchObject({ streaming: true, interruption: null })
+
+    backend.emit(' une fois')
+    expect(session.messages).toHaveLength(2)
+    expect(session.messages.at(-1)?.text).toBe('Il était une fois')
+
+    backend.finishReply()
+    await continuing
+    expect(session.replying).toBe(false)
+    expect(session.messages.at(-1)).toMatchObject({
+      text: 'Il était une fois',
+      interruption: null,
+      streaming: false,
+    })
+  })
+
+  it('goes on with the reasoning it was cut in', async () => {
+    await loadAModel()
+    await openCutReply(cut({ text: '', reasoning: '17 ×' }))
+
+    const continuing = session.continueReply()
+    await flush()
+    backend.emit(' 20', { part: 'reasoning' })
+
+    expect(session.messages.at(-1)?.reasoning).toBe('17 × 20')
+    backend.finishReply()
+    await continuing
+  })
+
+  it('shows the cut reply again when it could not go on', async () => {
+    await loadAModel()
+    await openCutReply()
+    backend.continueReply = () => Promise.reject('context_too_long')
+
+    await session.continueReply()
+
+    expect(session.error).toBe('context_too_long')
+    expect(session.messages.at(-1)).toMatchObject({ text: 'Il était', streaming: false })
+    expect(session.canContinue).toBe(true)
+  })
+
+  it('cannot go on without a model', async () => {
+    const id = await openCutReply()
+
+    expect(session.canContinue).toBe(false)
+    await session.continueReply()
+
+    expect(backend.continued).toEqual([])
+    expect(backend.conversation(id).state).toBe('idle')
+  })
+
+  it.each([{ kind: 'stopped' as const }, { kind: 'full_context' as const, tokens: 4_096 }, null])(
+    'is the only one that can go on: not one ended by %o',
+    async (interruption) => {
+      await loadAModel()
+      await openCutReply(cut({ interruption }))
+
+      expect(session.canContinue).toBe(false)
+    },
+  )
 })
 
 describe('when the worker cannot answer', () => {
@@ -319,10 +560,9 @@ describe('when the worker cannot answer', () => {
     expect(session.error).toBe('engine_stopped')
     expect(session.replying).toBe(false)
     expect(session.messages.at(-1)).toEqual({
-      role: 'assistant',
-      text: 'Sal',
-      interrupted: false,
+      ...storedMessage('assistant', 'Sal'),
       streaming: false,
+      thinkingSince: null,
     })
   })
 
@@ -360,10 +600,7 @@ describe('the error banner', () => {
 
 /** A question of the user and the model's answer, as stored. */
 function exchange(question: string, answer: string) {
-  return [
-    { role: 'user' as const, text: question, interrupted: false },
-    { role: 'assistant' as const, text: answer, interrupted: false },
-  ]
+  return [storedMessage('user', question), storedMessage('assistant', answer)]
 }
 
 /** The ids of the conversations listed, in order. */

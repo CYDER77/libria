@@ -1,7 +1,8 @@
-use std::ops::ControlFlow;
+use libria_application::ports::{InferenceError, NextStep, OnChunk, StopReason};
+use libria_domain::ReplyPart;
 
-use libria_application::ports::InferenceError;
-
+use crate::limits::ReplyBudget;
+use crate::reasoning::ReasoningSplitter;
 use crate::text_stream::TextStream;
 
 /// One step of the model: it reads the tokens it is given, placed from the
@@ -17,53 +18,65 @@ pub(crate) type Decode<'a> = dyn Fn(&[u32]) -> Result<String, InferenceError> + 
 /// `next_token` runs the model: it reads the tokens it is given, placed
 /// from the position it is given, after those it read before, and returns
 /// the token that comes next. It reads the whole prompt first, then each
-/// token it wrote, one at a time. `decode` turns tokens into text.
+/// token it wrote, one at a time. `decode` turns tokens into text, and
+/// `splitter` tells the reasoning from the answer in it.
 ///
-/// Stops on one of the `stop_tokens`, which is not text, after `budget`
-/// tokens, or as soon as `on_chunk` returns `Break`; each of these ends
-/// with `Ok`. A failure of the model or of the decoder ends the reply with
-/// it.
+/// Stops on one of the `stop_tokens`, which is not text, once `budget` is
+/// spent, or as soon as `on_chunk` says so, and returns which. The end of the
+/// reasoning cannot be asked for: that answer is taken as "go on". A failure
+/// of the model or of the decoder ends the reply with it.
 pub(crate) fn write_reply(
     next_token: &mut NextToken<'_>,
     prompt: &[u32],
-    budget: usize,
+    budget: ReplyBudget,
     stop_tokens: &[u32],
     decode: &Decode<'_>,
-    on_chunk: &mut dyn FnMut(&str) -> ControlFlow<()>,
-) -> Result<(), InferenceError> {
+    mut splitter: ReasoningSplitter,
+    on_chunk: &mut OnChunk<'_>,
+) -> Result<StopReason, InferenceError> {
     let mut text = TextStream::default();
     let mut input = prompt.to_vec();
     let mut position = 0;
-    for _ in 0..budget {
+    let mut end = budget.spent;
+    for _ in 0..budget.tokens {
         let token = next_token(&input, position)?;
         if stop_tokens.contains(&token) {
+            end = StopReason::Finished;
             break;
         }
-        if send(on_chunk, &text.push(token, decode)?).is_break() {
-            return Ok(());
+        let pieces = splitter.push(&text.push(token, decode)?);
+        if send(on_chunk, pieces) == NextStep::Stop {
+            return Ok(StopReason::Cancelled);
         }
         position += input.len();
         input = vec![token];
     }
-    // The stream ends here whatever the caller answers, so its answer to
-    // this last piece does not matter.
-    let _ = send(on_chunk, &text.finish(decode)?);
-    Ok(())
+    // The reply ends here whatever the caller answers, so its answer to
+    // these last pieces does not matter.
+    send(on_chunk, splitter.push(&text.finish(decode)?));
+    send(on_chunk, splitter.finish());
+    Ok(end)
 }
 
-/// Hands a piece of text to the caller. Empty pieces are skipped: a token
-/// that only starts a character has no text to show yet.
-fn send(on_chunk: &mut dyn FnMut(&str) -> ControlFlow<()>, piece: &str) -> ControlFlow<()> {
-    if piece.is_empty() {
-        ControlFlow::Continue(())
-    } else {
-        on_chunk(piece)
+/// Hands pieces of text to the caller, until it says to stop.
+fn send(
+    on_chunk: &mut OnChunk<'_>,
+    pieces: impl IntoIterator<Item = (ReplyPart, String)>,
+) -> NextStep {
+    for (part, text) in pieces {
+        if on_chunk(part, &text) == NextStep::Stop {
+            return NextStep::Stop;
+        }
     }
+    NextStep::GoOn
 }
 
 #[cfg(test)]
 mod tests {
+    use libria_domain::Reply;
+
     use super::*;
+    use crate::reasoning::ReplyStart;
 
     /// The end token of the fake model.
     const END: u32 = 1_000;
@@ -106,24 +119,34 @@ mod tests {
         model: &mut FakeModel,
         budget: usize,
         stop_after: usize,
-    ) -> (Result<(), InferenceError>, Vec<String>) {
+    ) -> (Result<StopReason, InferenceError>, Vec<String>) {
         let mut chunks = Vec::new();
         let outcome = write_reply(
             &mut |input, position| model.next_token(input, position),
             &[7, 8, 9],
-            budget,
+            budget_of(budget),
             &[END],
             &bytes,
-            &mut |chunk| {
+            ReasoningSplitter::new(ReplyStart::Answer),
+            &mut |part, chunk| {
+                assert_eq!(part, ReplyPart::Answer);
                 chunks.push(chunk.to_owned());
                 if chunks.len() < stop_after {
-                    ControlFlow::Continue(())
+                    NextStep::GoOn
                 } else {
-                    ControlFlow::Break(())
+                    NextStep::Stop
                 }
             },
         );
         (outcome, chunks)
+    }
+
+    /// A budget of `tokens`, spent for lack of room in a window of 64.
+    fn budget_of(tokens: usize) -> ReplyBudget {
+        ReplyBudget {
+            tokens,
+            spent: StopReason::FullContext(64),
+        }
     }
 
     #[test]
@@ -132,7 +155,7 @@ mod tests {
 
         let (outcome, chunks) = write(&mut model, 10, usize::MAX);
 
-        assert_eq!(outcome, Ok(()));
+        assert_eq!(outcome, Ok(StopReason::Finished));
         assert_eq!(chunks, ["a", "b"]);
         assert_eq!(
             model.reads,
@@ -144,7 +167,10 @@ mod tests {
     fn the_reply_ends_on_an_end_token_which_is_not_text() {
         let mut model = FakeModel::writing(b"");
 
-        assert_eq!(write(&mut model, 10, usize::MAX), (Ok(()), vec![]));
+        assert_eq!(
+            write(&mut model, 10, usize::MAX),
+            (Ok(StopReason::Finished), vec![])
+        );
     }
 
     #[test]
@@ -153,18 +179,18 @@ mod tests {
 
         let (outcome, chunks) = write(&mut model, 3, usize::MAX);
 
-        assert_eq!(outcome, Ok(()));
+        assert_eq!(outcome, Ok(StopReason::FullContext(64)));
         assert_eq!(chunks, ["a", "b", "c"]);
         assert_eq!(model.reads.len(), 3);
     }
 
     #[test]
-    fn the_reply_stops_as_soon_as_the_caller_says_break() {
+    fn the_reply_stops_as_soon_as_the_caller_says_so() {
         let mut model = FakeModel::writing(b"abcdef");
 
         let (outcome, chunks) = write(&mut model, 10, 2);
 
-        assert_eq!(outcome, Ok(()));
+        assert_eq!(outcome, Ok(StopReason::Cancelled));
         assert_eq!(chunks, ["a", "b"]);
         assert_eq!(model.reads.len(), 2);
     }
@@ -175,7 +201,10 @@ mod tests {
 
         assert_eq!(
             write(&mut model, 10, usize::MAX),
-            (Ok(()), vec!["é".to_owned(), "!".to_owned()])
+            (
+                Ok(StopReason::Finished),
+                vec!["é".to_owned(), "!".to_owned()]
+            )
         );
     }
 
@@ -185,7 +214,10 @@ mod tests {
 
         assert_eq!(
             write(&mut model, 2, usize::MAX),
-            (Ok(()), vec!["a".to_owned(), "\u{FFFD}".to_owned()])
+            (
+                Ok(StopReason::FullContext(64)),
+                vec!["a".to_owned(), "\u{FFFD}".to_owned()]
+            )
         );
     }
 
@@ -197,16 +229,64 @@ mod tests {
         let outcome = write_reply(
             &mut |_, _| Err(failure.clone()),
             &[7],
-            10,
+            budget_of(10),
             &[END],
             &bytes,
-            &mut |chunk| {
+            ReasoningSplitter::new(ReplyStart::Answer),
+            &mut |_, chunk| {
                 chunks.push(chunk.to_owned());
-                ControlFlow::Continue(())
+                NextStep::GoOn
             },
         );
 
         assert_eq!(outcome, Err(failure));
         assert_eq!(chunks, Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_reasoning_is_handed_over_apart_from_the_answer() {
+        let mut model = FakeModel::writing(b"<think>\nEasy.\n</think>\n\nParis.");
+        let mut reply = Reply::default();
+
+        let outcome = write_reply(
+            &mut |input, position| model.next_token(input, position),
+            &[7],
+            budget_of(100),
+            &[END],
+            &bytes,
+            ReasoningSplitter::new(ReplyStart::Unknown),
+            &mut |part, chunk| {
+                reply.add(part, chunk);
+                // It cannot be ended here: the model goes on as it wants.
+                NextStep::EndReasoning
+            },
+        );
+
+        assert_eq!(outcome, Ok(StopReason::Finished));
+        assert_eq!(reply.reasoning, "Easy.");
+        assert_eq!(reply.answer, "Paris.");
+    }
+
+    #[test]
+    fn what_was_held_back_is_handed_over_when_the_reply_ends() {
+        // The start of a mark, until the model writes on.
+        let mut model = FakeModel::writing(b"<thin");
+        let mut reply = Reply::default();
+
+        write_reply(
+            &mut |input, position| model.next_token(input, position),
+            &[7],
+            budget_of(100),
+            &[END],
+            &bytes,
+            ReasoningSplitter::new(ReplyStart::Unknown),
+            &mut |part, chunk| {
+                reply.add(part, chunk);
+                NextStep::GoOn
+            },
+        )
+        .unwrap();
+
+        assert_eq!(reply, "<thin".into());
     }
 }

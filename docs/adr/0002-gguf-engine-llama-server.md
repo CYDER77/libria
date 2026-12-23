@@ -332,7 +332,8 @@ From the spike:
   refusal only in its log;
 - stream with `reasoning_content` apart, stop a reply by closing the
   stream, and leave `reasoning_end` aside until it works for every
-  reasoning format.
+  reasoning format (used since task 4b.7 for the formats where it works,
+  see the end).
 
 This is a structural decision, meant to last. Shipping llama.cpp's own
 archives is the way to start, not necessarily the way to stay (below).
@@ -532,3 +533,30 @@ The desktop app runs GGUF models with `libria-llama-server` only;
   and needs neither `cmake` nor `clang`.
 - **The companion check is one rule** (`HeaderFacts::refusal`, in the
   domain), on a header read by `libria-gguf`, at import as at load.
+
+## What the reasoning needed (2026-12-23, task 4b.7)
+
+- **Reasoning sent back.** No header field says whether a template reads an
+  earlier reply's `reasoning_content`; the server is asked, once ready, by
+  laying out a short conversation (`/apply-template`). Qwen3.8 and Inkling 2
+  read it, gpt-oss and Qwen2.5 do not. It is sent only then, and only while
+  a full reply still fits after it: with 4,096 tokens, two long reasonings
+  would otherwise fill the window.
+- **Reasoning turned off:** the same trial tells it, the two prompts being
+  the same when the template ignores `enable_thinking`. Of the four, only
+  Qwen3.8 obeys.
+- **A budget is a start option** (`--reasoning-budget`), 1,024 tokens for
+  replies of 2,048. Qwen3.8-27B `UD-IQ1_S`, going round in circles on
+  17 × 23, was stopped there and answered.
+- **Ending the reasoning needs a word.** Ended on demand with nothing more,
+  that model went on thinking in its answer, `</think>` included, in 2
+  replies of 12; with a sentence before the mark
+  (`--reasoning-budget-message`, which applies on demand too), in none of 8.
+- **`reasoning_end` is used after all**, against the decision above, but not
+  for the harmony format, told by its `<|channel|>` mark: on gpt-oss it
+  broke 3 replies of 5, and the budget alone 1 of 5. **A workaround tied to
+  this build**, to try again at each update.
+- **`length` stands for two limits**, `max_tokens` and the full window; the
+  tokens written (`timings.predicted_n`) tell them apart.
+- **A reply goes on** with `continue_final_message`, which wants
+  `add_generation_prompt` false, from its answer or from its reasoning.

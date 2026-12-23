@@ -249,6 +249,11 @@
                 conversation={session.openId}
                 messages={session.messages}
                 waiting={session.waiting}
+                canEndReasoning={session.canEndReasoning}
+                canContinue={session.canContinue}
+                onEndReasoning={() => session.endReasoning()}
+                onContinue={() => session.continueReply()}
+                onNewConversation={newConversation}
                 onOpenLink={(url) => backend.openLink(url)}
                 onCopy={(text) => backend.copyText(text)}
               />
@@ -269,8 +274,10 @@
               bind:this={composer}
               enabled={session.model.status === 'ready'}
               generating={session.replying}
+              thinking={session.thinking}
               onSend={(text) => session.send(text)}
               onStop={() => session.stop()}
+              onThinking={(thinking) => session.setThinking(thinking)}
             />
           </footer>
         </div>

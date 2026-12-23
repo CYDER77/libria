@@ -27,7 +27,7 @@ mod tests {
     use super::*;
     use crate::fakes::{FakeConversationRepository, FakeReplyListener};
     use crate::ports::RepositoryError;
-    use crate::queue::GenerationState;
+    use crate::queue::{GenerationState, Turn};
     use crate::use_cases::{list_conversations, open_conversation};
 
     fn some_id() -> ConversationId {
@@ -84,7 +84,7 @@ mod tests {
         let mut repository = repository_with_a_conversation();
         let mut queue = GenerationQueue::new();
         let listener = FakeReplyListener::default();
-        queue.push(some_id(), listener.clone());
+        queue.push(some_id(), Turn::Reply, listener.clone());
 
         delete(&mut repository, &mut queue).unwrap();
 
@@ -96,7 +96,7 @@ mod tests {
     fn deleting_a_conversation_stops_the_reply_being_written_for_it() {
         let mut repository = repository_with_a_conversation();
         let mut queue = GenerationQueue::new();
-        queue.push(some_id(), FakeReplyListener::default());
+        queue.push(some_id(), Turn::Reply, FakeReplyListener::default());
         let running = queue.start_next().unwrap();
 
         delete(&mut repository, &mut queue).unwrap();
@@ -109,7 +109,7 @@ mod tests {
         let mut repository = FakeConversationRepository::default();
         let mut queue = GenerationQueue::new();
         let listener = FakeReplyListener::default();
-        queue.push(some_id(), listener.clone());
+        queue.push(some_id(), Turn::Reply, listener.clone());
 
         let result = delete(&mut repository, &mut queue);
 

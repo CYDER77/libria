@@ -85,6 +85,12 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
   message stays, with no reply), or asks the one being written to stop:
   the engine checks between two chunks, and the text so far is kept as
   an interrupted reply. Neither touches the other conversations.
+- **Thinking.** A model's reasoning reaches the page apart from its answer.
+  `end_reasoning` asks the reply being written for its answer, and
+  `set_thinking` changes a conversation's choice for its next replies; the
+  page offers each only when `load_model` said the model obeys. A reply cut
+  by its length goes on, in the same message, with `continue_reply`, which
+  waits its turn like a message.
 - **The catalogue** (`Catalogue`, in `catalogue.rs`) searches Hugging
   Face and lists a repository's files on Tauri's thread pool for
   blocking work, never on the coordinator: the network may take seconds.
@@ -188,7 +194,7 @@ of the model's main file in it.
 |-----------------------|-------------------------------------------------------|---------------------------------|
 | `startup_problem`     | none                                                  | `null`, or why the app opened without its conversations |
 | `import_model`        | `path`: string, a file or folder chosen by the user   | a model of the library          |
-| `load_model`          | `path`: string, of a model of the library             | nothing, once loaded            |
+| `load_model`          | `path`: string, of a model of the library             | what can be asked of its thinking, once loaded |
 | `list_models`         | none                                                  | the models of the library       |
 | `remove_model`        | `path`: string, of a model of the library             | nothing                         |
 | `search_models`       | `text`: string, `format`: `gguf`, `safetensors` or null, `after`: the previous page's `next` | a page of repositories |
@@ -199,16 +205,24 @@ of the model's main file in it.
 | `pause_download`      | `repository`, `file`                                  | nothing, at once                |
 | `resume_download`     | `repository`, `file`                                  | nothing, at once                |
 | `cancel_download`     | `repository`, `file`                                  | nothing, at once                |
-| `create_conversation` | none                                                  | a conversation                  |
+| `create_conversation` | `thinking`: boolean                                   | a conversation                  |
 | `list_conversations`  | none                                                  | summaries, most recent first    |
 | `open_conversation`   | `conversationId`                                      | a conversation                  |
 | `rename_conversation` | `conversationId`, `title`: string                     | nothing                         |
 | `delete_conversation` | `conversationId`                                      | nothing                         |
 | `send_message`        | `conversationId`, `text`: string, `onChunk`: Channel  | nothing, once the reply ends    |
+| `continue_reply`      | `conversationId`, `onChunk`: Channel                  | nothing, once the reply ends    |
+| `end_reasoning`       | `conversationId`                                      | nothing, at once                |
+| `set_thinking`        | `conversationId`, `thinking`: boolean                 | nothing                         |
 | `stop_generation`     | `conversationId`                                      | nothing, at once                |
 
-A conversation is `{ id, title, state, messages: [{ role, text,
-interrupted }] }` and a summary `{ id, title, updatedAt, state }`, where
+A conversation is `{ id, title, state, thinking, messages: [{ role, text,
+reasoning, interruption }] }`, where `reasoning` is null when the model did
+not think, and `interruption` is null, `{ kind: "stopped" }`, or `{ kind,
+tokens }` with `kind` `max_tokens` or `full_context` for the limit that cut
+the reply. `onChunk` receives `{ part, text }`, `part` being `reasoning` or
+`answer`. What can be asked of a model's thinking is `{ canBeTurnedOff,
+canBeEnded }`. A summary is `{ id, title, updatedAt, state }`, where
 `title` is null until there is one, `updatedAt` counts milliseconds since
 the Unix epoch, and `state` is `idle`, `queued` or `generating`. A
 model of the library is `{ path, name, format, sizeBytes, addedAt,
@@ -368,7 +382,7 @@ src/
     components/            TopBar, Brand, Logo, LanguageSwitch, Sidebar,
                            ConversationItem, ConfirmDialog,
                            ModelEmptyState, MessageList, MessageItem,
-                           Markdown, ErrorBanner, Composer,
+                           Reasoning, Markdown, ErrorBanner, Composer,
                            StartupProblem, ModelsView, MyModels,
                            DownloadRow, Discover, RepositoryView,
                            LicenceDialog

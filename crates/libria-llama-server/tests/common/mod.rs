@@ -5,13 +5,14 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
-use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use libria_application::fakes::FakeSystemMemory;
-use libria_application::ports::{InferenceEngine, InferenceError, SystemMemory};
-use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat, Role};
+use libria_application::ports::{
+    InferenceEngine, InferenceError, NextStep, StopReason, SystemMemory,
+};
+use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat, ReplyPart, Role};
 use libria_gguf::test_support::GgufBytes;
 use libria_llama_server::{LlamaServerEngine, LlamaServerSettings, ServerProgram};
 use serde_json::Value;
@@ -98,10 +99,15 @@ impl FakeInstall {
 
     /// The same, in a file of this name.
     pub fn model_named(&self, name: &str) -> ScriptedModel {
+        self.model_with_template(name, "{{ messages }}")
+    }
+
+    /// The same, with this chat template in its header.
+    pub fn model_with_template(&self, name: &str, template: &str) -> ScriptedModel {
         let path = self.model_path(name);
         let header = GgufBytes::default()
             .text("general.architecture", "qwen2")
-            .text("tokenizer.chat_template", "{{ messages }}")
+            .text("tokenizer.chat_template", template)
             .tensor("token_embd.weight")
             .tensor("blk.0.attn_q.weight");
         fs::write(&path, header.build_file()).unwrap();
@@ -110,9 +116,7 @@ impl FakeInstall {
 
     /// A model with which the fake server follows `script`.
     pub fn model_with(&self, script: &Value) -> ScriptedModel {
-        let model = self.model();
-        fs::write(model.beside("script.json"), script.to_string()).unwrap();
-        model
+        self.model().following(script)
     }
 }
 
@@ -122,6 +126,12 @@ pub struct ScriptedModel {
 }
 
 impl ScriptedModel {
+    /// The same model, with which the fake server follows `script`.
+    pub fn following(self, script: &Value) -> Self {
+        fs::write(self.beside("script.json"), script.to_string()).unwrap();
+        self
+    }
+
     pub fn descriptor(&self) -> ModelDescriptor {
         ModelDescriptor::new("Tiny", &self.path, ModelFormat::Gguf).unwrap()
     }
@@ -148,8 +158,14 @@ impl ScriptedModel {
 
     /// The bodies of the chat requests, oldest first.
     pub fn requests(&self) -> Vec<Value> {
+        self.requests_to("/v1/chat/completions")
+    }
+
+    /// The bodies of the requests to `path`, oldest first.
+    pub fn requests_to(&self, path: &str) -> Vec<Value> {
         let requests = self.noted("request");
-        requests.into_iter().map(|r| r["body"].clone()).collect()
+        let to_path = requests.into_iter().filter(|r| r["path"] == path);
+        to_path.map(|r| r["body"].clone()).collect()
     }
 
     fn noted(&self, key: &str) -> Vec<Value> {
@@ -181,18 +197,35 @@ pub fn question(text: &str) -> [Message; 1] {
     [Message::new(Role::User, text).unwrap()]
 }
 
-/// The reply to a question, and the pieces it came in.
-pub fn ask(engine: &mut LlamaServerEngine) -> (Result<(), InferenceError>, Vec<String>) {
-    let mut chunks = Vec::new();
-    let outcome = engine.generate(
+/// The reply to a question, and the pieces its answer came in.
+pub fn ask(engine: &mut LlamaServerEngine) -> (Result<StopReason, InferenceError>, Vec<String>) {
+    let (outcome, pieces) = reply_to(
+        engine,
         &question("Bonjour !"),
         GenerationParams::default(),
-        &mut |chunk| {
-            chunks.push(chunk.to_owned());
-            ControlFlow::Continue(())
-        },
+        |_| NextStep::GoOn,
     );
-    (outcome, chunks)
+    let answer = pieces.into_iter().filter(|(p, _)| *p == ReplyPart::Answer);
+    (outcome, answer.map(|(_, text)| text).collect())
+}
+
+/// A piece of a reply, with the part it belongs to.
+pub type Piece = (ReplyPart, String);
+
+/// The reply to `messages`, and every piece it came in. `next` says what
+/// to do after each part.
+pub fn reply_to(
+    engine: &mut LlamaServerEngine,
+    messages: &[Message],
+    params: GenerationParams,
+    mut next: impl FnMut(ReplyPart) -> NextStep,
+) -> (Result<StopReason, InferenceError>, Vec<Piece>) {
+    let mut pieces = Vec::new();
+    let outcome = engine.generate(messages, params, &mut |part, text| {
+        pieces.push((part, text.to_owned()));
+        next(part)
+    });
+    (outcome, pieces)
 }
 
 /// Whether a process of this number runs (one that has ended but that its

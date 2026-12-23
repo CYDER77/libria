@@ -10,9 +10,11 @@ import type {
   GenerationStateChange,
   LocalModelView,
   ModelFormat,
+  ReplyChunk,
   RepositoryFiles,
   SearchPage,
   StartupProblem,
+  ThinkingControls,
   Verdict,
 } from './api'
 
@@ -34,9 +36,9 @@ export interface Backend {
   importModel(path: string): Promise<LocalModelView>
   /**
    * Loads the model of the library at `path`; resolves once it is loaded,
-   * or rejects with a `LoadFailure`.
+   * with what can be asked of its thinking, or rejects with a `LoadFailure`.
    */
-  loadModel(path: string): Promise<void>
+  loadModel(path: string): Promise<ThinkingControls>
   /** Every model of the library, in the order they were added. */
   listModels(): Promise<LocalModelView[]>
   /** Takes the model at `path` out of the library, deleting its files if downloaded. */
@@ -70,8 +72,8 @@ export interface Backend {
    * Resolves with the function that stops listening.
    */
   onLibraryChange(handler: () => void): Promise<() => void>
-  /** Starts a new, empty conversation. */
-  createConversation(): Promise<ConversationView>
+  /** Starts a new, empty conversation, where the model thinks before it answers if `thinking`. */
+  createConversation(thinking: boolean): Promise<ConversationView>
   /** Every conversation, the most recently updated first. */
   listConversations(): Promise<ConversationSummary[]>
   /** Gives the conversation the title the user chose. */
@@ -85,8 +87,14 @@ export interface Backend {
   sendMessage(
     conversationId: string,
     text: string,
-    onChunk: (chunk: string) => void,
+    onChunk: (chunk: ReplyChunk) => void,
   ): Promise<void>
+  /** Has the model go on with the last reply, cut by its length, as `sendMessage` streams one. */
+  continueReply(conversationId: string, onChunk: (chunk: ReplyChunk) => void): Promise<void>
+  /** Asks the reply being written to end its reasoning and answer. */
+  endReasoning(conversationId: string): Promise<void>
+  /** Lets the model think before its next replies in the conversation, or tells it not to. */
+  setThinking(conversationId: string, thinking: boolean): Promise<void>
   /** Asks the conversation's reply to stop. */
   stopGeneration(conversationId: string): Promise<void>
   /** The conversation as the worker holds it: the reference. */

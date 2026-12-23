@@ -60,10 +60,28 @@ against someone who can change both the folder and the app.
 - **Cancelling** closes the connection, on which the server stops writing
   after a token or two. It is possible between two pieces of text, not yet
   while the model reads a long conversation.
-- **Reasoning**, which the server gives apart whatever marks the model
-  uses, is put in the text between `<think>` and `</think>`, and taken out
-  again when the conversation is sent back. A workaround: the port has one
-  stream of text until task 4b.7.
+- **Reasoning** comes apart from the answer (`reasoning_content`) whatever
+  marks the model uses, and is handed over apart. Once the server is ready,
+  its template is tried on a short conversation (`/apply-template`), which
+  tells two things no header says:
+  - whether it reads the reasoning of earlier replies again. Only then is it
+    sent back, in its own field, and only while `max_tokens` still fit in
+    the context window after it; otherwise the answers go alone;
+  - whether it obeys `enable_thinking`: only then can the user turn the
+    reasoning off.
+- **A budget** (`reasoning_budget`, 1,024 tokens, half a reply) ends the
+  reasoning, so that the answer keeps room; so does the user, through
+  `/v1/chat/completions/control`. The server then adds a sentence that
+  tells the model to answer (`END_OF_REASONING`): without it, Qwen3.8-27B in
+  1 bit went on thinking in its answer, 2 times out of 12, and none of 8
+  with it. **Not for the harmony format** (gpt-oss), told by its
+  `<|channel|>` mark: the pinned build then breaks some replies, a
+  workaround to try again with each build.
+- **Why a reply ended:** the server says `length` for both limits. When it
+  wrote fewer tokens than `max_tokens`, the context window was full.
+- **Going on with a reply** its length had cut: it is sent as the last
+  message, with `continue_final_message`, from its answer or, if it was
+  still thinking, from its reasoning.
 - The server sends a sign of life every 10 seconds while it reads a long
   conversation, so `silence_timeout` (60 seconds) without a byte means that
   it hangs.
@@ -140,6 +158,9 @@ much of the model fits there. The measures are in
 - `just test-model`: the same contract with the real server, installed if
   it is not, and the model `LIBRIA_TEST_MODEL` names. `LIBRIA_ENGINE=cpu`
   picks another variant than the usual one.
+- `just test-thinking`: the rules of a model that thinks, with the one
+  `LIBRIA_TEST_THINKING_MODEL` names. Run with Qwen3.8-27B, gpt-oss-20b and
+  Inkling-2-Mini.
 - The Windows code: `cargo check --target x86_64-pc-windows-gnu -p
   libria-llama-server --tests`, after `rustup target add
   x86_64-pc-windows-gnu`.

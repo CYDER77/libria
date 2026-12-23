@@ -205,8 +205,10 @@ impl From<DomainError> for ErrorCode {
             // means the path names no file.
             DomainError::EmptyModelName | DomainError::EmptyModelPath => Self::InvalidModelPath,
             // The commands never end a reply themselves and always use the
-            // default generation settings, which are valid.
+            // default generation settings, which are valid; and the page
+            // offers to go on only with a reply that can.
             DomainError::NoReplyInProgress
+            | DomainError::NoReplyToContinue
             | DomainError::InvalidTemperature
             | DomainError::InvalidTopP
             | DomainError::InvalidMaxTokens
@@ -215,9 +217,9 @@ impl From<DomainError> for ErrorCode {
             DomainError::TitleTooLong => Self::TitleTooLong,
             // Only a store rebuilding a conversation meets these, and it
             // reports them as a storage failure.
-            DomainError::InterruptedNonAssistantMessage | DomainError::MisplacedSystemMessage => {
-                Self::Internal
-            }
+            DomainError::InterruptedNonAssistantMessage
+            | DomainError::ReasoningInNonAssistantMessage
+            | DomainError::MisplacedSystemMessage => Self::Internal,
             // Met when the page names a repository or a file: text that is
             // no repository id, or no file name, names nothing there.
             DomainError::InvalidRepositoryId => Self::RepositoryNotFound,

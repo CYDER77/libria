@@ -15,7 +15,8 @@ use libria_application::fakes::{
     FakeSystemMemory,
 };
 use libria_desktop::{
-    ChatWorker, MessageView, RoleView, WorkerEvents, WorkerPorts, engines, server_program,
+    ChatWorker, InterruptionView, MessageView, RoleView, WorkerEvents, WorkerPorts, engines,
+    server_program,
 };
 use libria_domain::ConversationId;
 use libria_llama_server::LlamaServerDescription;
@@ -49,7 +50,7 @@ fn loaded_worker() -> (ChatWorker, ConversationId, TempDir) {
     let worker = ChatWorker::spawn(ports, WorkerEvents::default()).unwrap();
     worker.import_model(path.clone()).unwrap();
     worker.load_model(path).unwrap();
-    let created = worker.create_conversation().unwrap();
+    let created = worker.create_conversation(true).unwrap();
     let id = ConversationId::from_uuid(Uuid::parse_str(&created.id).unwrap());
     (worker, id, folder)
 }
@@ -73,7 +74,7 @@ fn a_reply_from_a_real_model_is_streamed_and_kept() {
         .send_message(
             id,
             "What is the capital of France? Answer in one short sentence.".to_owned(),
-            move |chunk: &str| sender.send(chunk.to_owned()).unwrap(),
+            move |_, chunk| sender.send(chunk.to_owned()).unwrap(),
         )
         .unwrap();
 
@@ -82,7 +83,7 @@ fn a_reply_from_a_real_model_is_streamed_and_kept() {
     assert!(streamed.contains("Paris"), "unexpected reply: {streamed:?}");
     assert_eq!(reply.role, RoleView::Assistant);
     assert_eq!(reply.text, streamed);
-    assert!(!reply.interrupted);
+    assert_eq!(reply.interruption, None);
 }
 
 #[test]
@@ -96,7 +97,7 @@ fn a_real_reply_stops_when_asked() {
         .send_message(
             id,
             "Write a long story about a lighthouse keeper.".to_owned(),
-            move |chunk: &str| {
+            move |_, chunk| {
                 sender.send(chunk.to_owned()).unwrap();
                 stopper.stop_generation(id).unwrap();
             },
@@ -107,5 +108,5 @@ fn a_real_reply_stops_when_asked() {
     let reply = last_message(&worker, id);
     assert_eq!(streamed.len(), 1, "chunks after the stop: {streamed:?}");
     assert_eq!(reply.text, streamed.concat());
-    assert!(reply.interrupted);
+    assert_eq!(reply.interruption, Some(InterruptionView::Stopped));
 }

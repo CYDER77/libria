@@ -164,9 +164,9 @@ Version 0.4.0 is deliberately small. In particular:
   while the model still reads a long conversation, before its first
   word. There is no "ask again" button: send a message again, and the
   model gets both.
-- **A reply cut short by a limit looks complete.** A reply stops at 2048
-  tokens, or earlier when the context window is full; it is then shown
-  as finished, not as "Stopped before the end".
+- **A full conversation cannot go on.** A reply cut at 2048 tokens says so
+  and continues with a button, but one that fills the context window (4096
+  tokens) only offers a new conversation.
 - **Safetensors models: Qwen2 and Qwen2.5 only.** Discover greys the
   models of other architectures, and they are refused when
   they load. Safetensors weights are not quantized: a 7-billion-weight
@@ -195,8 +195,14 @@ Version 0.4.0 is deliberately small. In particular:
   marked "not checked"; another file of the repository may turn out not
   to work, which LibrIA then finds in the first megabytes of its
   download.
-- **A model's reasoning is shown as part of its answer**, between
-  `<think>` and `</think>`, and counts in the length of the reply.
+- **A model's reasoning counts in the length of the reply.** It is folded
+  above the answer and, with most GGUF models, stops at 1024 tokens so that
+  the answer keeps room; with gpt-oss and with safetensors models nothing
+  stops it early.
+- **Some safetensors models write only "!".** The numbers of
+  DeepSeek-R1-Distill-Qwen-1.5B outgrow the 16-bit format LibrIA converts
+  weights to; other Qwen2 models may do the same. Their GGUF versions are
+  not concerned.
 - **Safetensors models run on the CPU only.** `libria-candle` can use a
   GPU (its `cuda` and `metal` features), but the desktop app does not
   enable them yet.
@@ -235,7 +241,8 @@ The code follows a hexagonal (ports and adapters) architecture:
 
 - `crates/libria-domain`: entities and business rules, no I/O:
   conversations (turn-taking rules, title, creation and update times,
-  last model used), messages, generation settings, model descriptors,
+  last model used), messages (a reply's reasoning apart from its answer,
+  and why it was cut), generation settings, model descriptors,
   the model catalogue's repositories and files (quantization read from
   the file name, SHA-256), the models on disk, an estimate of
   whether a model fits in memory, and the compatibility verdict: whether
@@ -243,7 +250,8 @@ The code follows a hexagonal (ports and adapters) architecture:
   and what the engines can run.
 - `crates/libria-application`: use cases (load a model; create, list,
   open, rename and delete a conversation; send a message and stream the
-  reply; search the model catalogue, list a repository's files, download
+  reply, have a reply that was cut go on, choose whether the model
+  thinks; search the model catalogue, list a repository's files, download
   a model file, keep and restore the downloads, import and remove a
   model on disk, reconcile the library with the disk, delete abandoned
   downloads), the generation queue that lets several conversations
@@ -307,6 +315,9 @@ just fetch-engine # download and verify the pinned llama-server again
 just test-model   # tests with a real model, read from LIBRIA_TEST_MODEL
 just test-safetensors  # tests with a real safetensors model folder,
                        # read from LIBRIA_TEST_SAFETENSORS_MODEL
+just test-thinking     # tests with real models that think, read from
+                       # LIBRIA_TEST_THINKING_MODEL (GGUF) and
+                       # LIBRIA_TEST_SAFETENSORS_THINKING_MODEL
 just test-both-formats  # chats with a GGUF model, then a safetensors
                         # one, in the desktop worker (both variables)
 just test-hub     # tests against the real Hugging Face hub (network)

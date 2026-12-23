@@ -1,10 +1,11 @@
 use std::cell::Cell;
-use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
-use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat};
+use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat, ReplyPart, Role};
 
-use crate::ports::{InferenceEngine, InferenceError};
+use crate::ports::{
+    InferenceEngine, InferenceError, NextStep, OnChunk, StopReason, ThinkingControls,
+};
 
 /// An inference engine that replies with scripted chunks, can be told to
 /// fail, and records every call, so use cases can be tested without a model.
@@ -13,8 +14,11 @@ use crate::ports::{InferenceEngine, InferenceError};
 /// or `-ing` method makes it stricter, as a real engine is.
 #[derive(Debug, Default)]
 pub struct FakeEngine {
+    reasoning: Vec<String>,
+    thinking_controls: ThinkingControls,
     chunks: Vec<String>,
     echo: bool,
+    counts: bool,
     generate_failure: Option<InferenceError>,
     load_failure: Option<InferenceError>,
     refused_paths: Vec<(PathBuf, InferenceError)>,
@@ -53,6 +57,26 @@ impl FakeEngine {
         Self {
             echo: true,
             ..Self::default()
+        }
+    }
+
+    /// The same engine, whose model thinks before each reply, in these
+    /// chunks, unless it is told not to and `controls` lets it be.
+    pub fn thinking(self, reasoning: &[&str], controls: ThinkingControls) -> Self {
+        Self {
+            reasoning: reasoning.iter().map(|chunk| chunk.to_string()).collect(),
+            thinking_controls: controls,
+            ..self
+        }
+    }
+
+    /// The same engine, but asked to count, or to go on counting, it does so
+    /// for ever, one number per chunk; asked for a long story, it writes one
+    /// that has no end.
+    pub fn counting_when_asked(self) -> Self {
+        Self {
+            counts: true,
+            ..self
         }
     }
 
@@ -102,7 +126,8 @@ impl FakeEngine {
 
     /// The same engine, but its context window holds `words` words: a
     /// conversation of more words is refused with
-    /// [`InferenceError::ContextTooLong`].
+    /// [`InferenceError::ContextTooLong`], and a reply ends once the two,
+    /// each chunk counting as a word, fill it.
     pub fn with_context_window(self, words: usize) -> Self {
         Self {
             context_window: Some(words),
@@ -147,22 +172,40 @@ impl FakeEngine {
             .map(|(_, error)| error.clone())
     }
 
-    /// Whether `messages` hold more words than the context window.
-    fn overflows_context(&self, messages: &[Message]) -> bool {
+    /// How many chunks fit in the context window after `messages`; `None`
+    /// when they do not fit themselves.
+    fn room_after(&self, messages: &[Message]) -> Option<usize> {
         let words: usize = messages
             .iter()
             .map(|message| message.text().split_whitespace().count())
             .sum();
-        self.context_window.is_some_and(|window| words > window)
+        self.context_window
+            .map_or(Some(usize::MAX), |window| window.checked_sub(words))
     }
 
-    /// The chunks of the reply that follows `messages`.
-    fn reply_to(&self, messages: &[Message]) -> Vec<String> {
-        if !self.echo {
-            return self.chunks.clone();
+    /// The chunks of the answer that follows `messages`.
+    fn answer_to(&self, messages: &[Message]) -> Box<dyn Iterator<Item = String>> {
+        let last = messages.last();
+        let text = last.map(Message::text).unwrap_or_default();
+        if self.echo {
+            let words: Vec<String> = text.split_inclusive(' ').map(str::to_owned).collect();
+            return Box::new(words.into_iter());
         }
-        let last = messages.last().map(Message::text).unwrap_or_default();
-        last.split_inclusive(' ').map(str::to_owned).collect()
+        let goes_on = last.is_some_and(|last| last.role() == Role::Assistant);
+        if self.counts && (goes_on || text.starts_with("Count")) {
+            let numbers = text.split(|character: char| !character.is_ascii_digit());
+            let mut counted = numbers.filter_map(|number| number.parse::<u32>().ok());
+            let first = if goes_on {
+                counted.next_back().map_or(1, |number| number + 1)
+            } else {
+                1
+            };
+            return Box::new((first..).map(|number| format!(" {number},")));
+        }
+        if self.counts && text.contains("long story") {
+            return Box::new(std::iter::repeat_with(|| "and then ".to_owned()));
+        }
+        Box::new(self.chunks.clone().into_iter())
     }
 }
 
@@ -201,12 +244,16 @@ impl InferenceEngine for FakeEngine {
         self.loaded_model.as_ref()
     }
 
+    fn thinking_controls(&self) -> ThinkingControls {
+        self.thinking_controls
+    }
+
     fn generate(
         &mut self,
         messages: &[Message],
         params: GenerationParams,
-        on_chunk: &mut dyn FnMut(&str) -> ControlFlow<()>,
-    ) -> Result<(), InferenceError> {
+        on_chunk: &mut OnChunk<'_>,
+    ) -> Result<StopReason, InferenceError> {
         self.generate_calls.push(GenerateCall {
             messages: messages.to_vec(),
             params,
@@ -214,19 +261,49 @@ impl InferenceEngine for FakeEngine {
         if self.requires_loaded_model && self.loaded_model.is_none() {
             return Err(InferenceError::NoModelLoaded);
         }
-        if self.overflows_context(messages) {
-            return Err(InferenceError::ContextTooLong);
-        }
+        let room = self
+            .room_after(messages)
+            .ok_or(InferenceError::ContextTooLong)?;
         // A real engine writes at most one chunk per token.
-        let most_chunks = usize::try_from(params.max_tokens.value()).unwrap_or(usize::MAX);
-        for chunk in self.reply_to(messages).iter().take(most_chunks) {
-            if on_chunk(chunk).is_break() {
-                return Ok(());
+        let max_tokens = usize::try_from(params.max_tokens.value()).unwrap_or(usize::MAX);
+        let (most_chunks, limit) = if room < max_tokens {
+            let window = self.context_window.unwrap_or_default();
+            let window = u32::try_from(window).unwrap_or(u32::MAX);
+            (room, StopReason::FullContext(window))
+        } else {
+            (max_tokens, StopReason::MaxTokens)
+        };
+
+        // A reply that goes on in its answer is done with its reasoning.
+        let answering = messages
+            .last()
+            .is_some_and(|last| last.role() == Role::Assistant && !last.text().is_empty());
+        let told_not_to = !params.thinking && self.thinking_controls.can_be_turned_off;
+        let thinks = !answering && !told_not_to;
+        let reasoning = self.reasoning.iter().filter(|_| thinks).cloned();
+        let reasoning = reasoning.map(|chunk| (ReplyPart::Reasoning, chunk));
+        let answer = self
+            .answer_to(messages)
+            .map(|chunk| (ReplyPart::Answer, chunk));
+        let mut chunks = reasoning.chain(answer);
+        let (mut written, mut reasoning_ended) = (0, false);
+        for (part, chunk) in chunks.by_ref() {
+            if part == ReplyPart::Reasoning && reasoning_ended {
+                continue;
+            }
+            if written == most_chunks {
+                return Ok(limit);
+            }
+            written += 1;
+            match on_chunk(part, &chunk) {
+                NextStep::GoOn => {}
+                NextStep::EndReasoning => reasoning_ended = self.thinking_controls.can_be_ended,
+                NextStep::Stop => return Ok(StopReason::Cancelled),
             }
         }
         match &self.generate_failure {
             Some(error) => Err(error.clone()),
-            None => Ok(()),
+            None => Ok(StopReason::Finished),
         }
     }
 }
@@ -264,6 +341,7 @@ impl crate::contract::inference_engine::EngineBench for FakeEngineBench {
             "sa ",
             "tour.",
         ])
+        .counting_when_asked()
         .requiring_a_loaded_model()
         .running_only(ModelFormat::Gguf)
         .holding(1_000)
@@ -294,6 +372,7 @@ impl crate::contract::inference_engine::EngineBench for FakeEngineBench {
 
 #[cfg(test)]
 mod tests {
+    use crate::contract::thinking_model;
     use libria_domain::{MaxTokens, ModelFormat, Role};
 
     use super::*;
@@ -308,16 +387,27 @@ mod tests {
     }
 
     #[test]
+    fn a_thinking_engine_follows_the_contract_of_the_models_that_think() {
+        let controls = ThinkingControls {
+            can_be_turned_off: true,
+            can_be_ended: true,
+        };
+        let mut engine = FakeEngine::replying(&["42", "."]).thinking(&["Hmm. "; 50], controls);
+
+        thinking_model::every_rule(&mut engine);
+    }
+
+    #[test]
     fn it_hands_over_its_scripted_chunks_in_order() {
         let mut engine = FakeEngine::replying(&["Hel", "lo", "!"]);
         let mut received = Vec::new();
 
-        let result = engine.generate(&[], GenerationParams::default(), &mut |chunk: &str| {
+        let result = engine.generate(&[], GenerationParams::default(), &mut |_, chunk| {
             received.push(chunk.to_owned());
-            ControlFlow::Continue(())
+            NextStep::GoOn
         });
 
-        assert_eq!(result, Ok(()));
+        assert_eq!(result, Ok(StopReason::Finished));
         assert_eq!(received, ["Hel", "lo", "!"]);
     }
 
@@ -331,34 +421,30 @@ mod tests {
         ];
         let mut received = Vec::new();
 
-        let result = engine.generate(
-            &messages,
-            GenerationParams::default(),
-            &mut |chunk: &str| {
-                received.push(chunk.to_owned());
-                ControlFlow::Continue(())
-            },
-        );
+        let result = engine.generate(&messages, GenerationParams::default(), &mut |_, chunk| {
+            received.push(chunk.to_owned());
+            NextStep::GoOn
+        });
 
-        assert_eq!(result, Ok(()));
+        assert_eq!(result, Ok(StopReason::Finished));
         assert_eq!(received, ["Hello ", "there, ", "model"]);
     }
 
     #[test]
-    fn it_stops_as_soon_as_the_sink_says_break() {
+    fn it_stops_as_soon_as_it_is_told_to() {
         let mut engine = FakeEngine::replying(&["Once", " upon", " a time"]);
         let mut received = Vec::new();
 
-        let result = engine.generate(&[], GenerationParams::default(), &mut |chunk: &str| {
+        let result = engine.generate(&[], GenerationParams::default(), &mut |_, chunk| {
             received.push(chunk.to_owned());
             if received.len() == 2 {
-                ControlFlow::Break(())
+                NextStep::Stop
             } else {
-                ControlFlow::Continue(())
+                NextStep::GoOn
             }
         });
 
-        assert_eq!(result, Ok(()));
+        assert_eq!(result, Ok(StopReason::Cancelled));
         assert_eq!(received, ["Once", " upon"]);
     }
 
@@ -368,9 +454,9 @@ mod tests {
             FakeEngine::replying(&["Hel"]).then_failing(InferenceError::ContextTooLong);
         let mut received = Vec::new();
 
-        let result = engine.generate(&[], GenerationParams::default(), &mut |chunk: &str| {
+        let result = engine.generate(&[], GenerationParams::default(), &mut |_, chunk| {
             received.push(chunk.to_owned());
-            ControlFlow::Continue(())
+            NextStep::GoOn
         });
 
         assert_eq!(result, Err(InferenceError::ContextTooLong));
@@ -391,9 +477,9 @@ mod tests {
     fn when_told_to_it_refuses_to_reply_until_a_model_is_loaded() {
         let mut engine = FakeEngine::replying(&["Hi"]).requiring_a_loaded_model();
         let mut received = Vec::new();
-        let mut collect = |chunk: &str| {
+        let mut collect = |_: ReplyPart, chunk: &str| {
             received.push(chunk.to_owned());
-            ControlFlow::Continue(())
+            NextStep::GoOn
         };
 
         let before_loading = engine.generate(&[], GenerationParams::default(), &mut collect);
@@ -401,7 +487,7 @@ mod tests {
         let after_loading = engine.generate(&[], GenerationParams::default(), &mut collect);
 
         assert_eq!(before_loading, Err(InferenceError::NoModelLoaded));
-        assert_eq!(after_loading, Ok(()));
+        assert_eq!(after_loading, Ok(StopReason::Finished));
         assert_eq!(received, ["Hi"]);
     }
 
@@ -411,9 +497,7 @@ mod tests {
             FakeEngine::failing_to_load(InferenceError::ModelNotFound).requiring_a_loaded_model();
 
         let _ = engine.load_model(&some_model());
-        let result = engine.generate(&[], GenerationParams::default(), &mut |_: &str| {
-            ControlFlow::Continue(())
-        });
+        let result = engine.generate(&[], GenerationParams::default(), &mut |_, _| NextStep::GoOn);
 
         assert_eq!(result, Err(InferenceError::NoModelLoaded));
     }
@@ -447,9 +531,7 @@ mod tests {
         engine.load_model(&some_model()).unwrap();
 
         engine.unload_model();
-        let result = engine.generate(&[], GenerationParams::default(), &mut |_: &str| {
-            ControlFlow::Continue(())
-        });
+        let result = engine.generate(&[], GenerationParams::default(), &mut |_, _| NextStep::GoOn);
 
         assert_eq!(engine.loaded_model(), None);
         assert_eq!(result, Err(InferenceError::NoModelLoaded));
@@ -466,7 +548,7 @@ mod tests {
 
         engine.load_model(&some_model()).unwrap();
         engine
-            .generate(&messages, params, &mut |_: &str| ControlFlow::Continue(()))
+            .generate(&messages, params, &mut |_, _| NextStep::GoOn)
             .unwrap();
 
         assert_eq!(engine.load_calls(), [some_model()]);

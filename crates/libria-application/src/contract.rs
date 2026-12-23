@@ -13,3 +13,4 @@ pub mod inference_engine;
 pub mod model_catalog;
 pub mod model_downloader;
 pub mod model_library;
+pub mod thinking_model;

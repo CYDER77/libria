@@ -12,16 +12,6 @@ Most models downloaded by 2026-12-03 did not work: the
 gives each reason, and the [prompts](#prompts) section has a task
 prompt for each item, in the suggested order.
 
-- **Tell the model's reasoning from its answer.** Reasoning models
-  (Qwen3.8, Ornith, Inkling 2) write their thinking before the answer.
-  Today it is shown, stored and sent back as part of the answer, uses
-  up `max_tokens` and fills the context window (diagnosis, point 4).
-  Approach (task 4b.7): a reply has an optional reasoning apart from its
-  text, stored in a column of its own; llama-server already gives it apart
-  whatever marks the model uses, and `libria-llama-server` puts it back
-  between `<think>` and `</think>` only for want of a place in the port;
-  the chat screen folds the reasoning away; later turns send back only the
-  answer.
 - **Flag coarse quantizations.** The file list gives each file its size
   and its fit in memory, and since task 4b.6 warns about those of 2 bits
   or less, but does not say how much a model loses, nor which file to
@@ -125,6 +115,13 @@ them; the spike that backs it is on the `spike/safetensors` branch
   others with their architecture, and the engine refuses them at load. Add
   one family at a time, each with a real-model test. LoRA adapters
   (milestone 6) are merged at load time, as the spike does.
+- **End a safetensors model's reasoning early.** With candle, a model that
+  thinks may spend its whole reply on it: there is no reasoning budget and
+  no "Skip to the answer" button, which GGUF models have. Approach: the
+  engine writes the end mark itself (`</think>`, after a sentence that
+  says so, as `END_OF_REASONING` does for llama-server), when asked
+  (`NextStep::EndReasoning`) or once the budget is spent, then lets the
+  model go on; `thinking_controls` then says that it can be ended.
 - **Count F32 weights at F16 in the memory fit.** The file list
   estimates a safetensors model's memory from its weights as stored, but
   candle converts them to F16 at load: a model stored in F32 (rare among
@@ -134,11 +131,6 @@ them; the spike that backs it is on the `spike/safetensors` branch
 
 ## Conversations
 
-- **Tell a reply cut by a limit from a finished one.** When generation
-  stops at `max_tokens` or because the context window is full, the port
-  returns `Ok` and the reply is recorded as complete. Have
-  `InferenceEngine::generate` return why it stopped, and record such a
-  reply as interrupted.
 - **Editable generation settings.** Temperature, top_p and `max_tokens`
   always use their defaults.
 
@@ -185,7 +177,10 @@ companion file, and a model that cannot fit with the memory it needs.
 Since task 4b.6 the files refused are no longer downloaded: Discover greys
 those the hub tells enough of, and the first megabytes of the others stop
 their download.
-Point 4 stands.
+Since task 4b.7 (2026-12-23) the reasoning of point 4 is kept and shown
+apart from the answer, has a budget of half the reply, and is sent back
+only to a model whose template reads it, while there is room; a reply cut
+by a limit says so, and can go on.
 
 1. **Vision projectors offered as models.** Six `mmproj-….gguf` files
    (5.8 GB: five of Qwen3.8-Flash-Next, one of Inkling 2) are the image
@@ -249,52 +244,7 @@ Task prompts for the model-support items, ready to paste, in the
 suggested order. They rely on CLAUDE.md for the method and the
 definition of done. Remove a prompt along with its item.
 
-### 1. Tell the model's reasoning from its answer
-
-```text
-Task: show a reasoning model's thinking apart from its answer, and
-stop it from using up the reply's budget and the conversation's
-context (ROADMAP.md, item "Tell the model's reasoning from its
-answer", diagnosis point 4).
-
-Context: Qwen3.8-27B (architecture `qwen35`), Ornith-1.5-9B (same
-family) and Inkling 2 think before they answer. With Qwen3.8-27B
-`UD-Q2_K_XL` the stored replies (libria-dev.db) start with "<think>"
-and run to 5,600 to 7,900 characters, reasoning and answer in one
-text. The second reply of one conversation stopped at `max_tokens`
-(2,048 tokens) before its answer; the third stopped when the
-4,096-token window was full, and the conversation now takes 4,101
-tokens, so the next message cannot fit. The model writes about 5
-tokens a second on this CPU.
-Qwen3.8's own template (`tokenizer.chat_template` in the file) wraps
-the reasoning as "<think>\n…\n</think>\n\n", reads earlier reasoning
-from a separate `reasoning_content` field, keeps it in later turns
-unless `preserve_thinking` is false, and can turn thinking off
-(`enable_thinking`). llama-server runs that template and gives the
-reasoning apart whatever marks the model uses (Inkling 2 has its own,
-`<|content_thinking|>`).
-
-Wanted, to agree with me before coding:
-- the domain: a reply has an optional reasoning apart from its text,
-  stored in its own column (a new migration script);
-- the adapters tell reasoning from answer while streaming, and
-  `ReplyListener` hears which part each chunk belongs to:
-  libria-llama-server gets them apart (`reasoning_content`) and only has
-  to stop writing the `<think>` tags (reasoning.rs); libria-candle runs
-  no reasoning model yet;
-- the chat screen streams the reasoning folded away above the answer
-  (i18n);
-- later turns send back only the answer, which also keeps the context
-  small.
-
-Ask me before coding: the shape of a reply with reasoning in the
-domain; whether the reasoning counts against `max_tokens`; whether to
-send it back. Related items: "Tell a reply cut by a limit from a
-finished one", "Editable generation settings" (which could let the user
-turn thinking off: the server passes `enable_thinking` to the template).
-```
-
-### 2. Flag coarse quantizations
+### 1. Flag coarse quantizations
 
 ```text
 Task: in a repository's file list, help the user avoid quantizations
@@ -319,7 +269,7 @@ Ask me before coding: the levels and their names; whether Unsloth's
 nothing fits.
 ```
 
-### 3. Download models split into several files
+### 2. Download models split into several files
 
 ```text
 Task: download a model split into several files (ROADMAP.md, item

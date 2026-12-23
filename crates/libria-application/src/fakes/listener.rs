@@ -1,6 +1,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use libria_domain::ReplyPart;
+
 use crate::ApplicationError;
 use crate::ports::ReplyListener;
 
@@ -16,12 +18,18 @@ pub struct FakeReplyListener {
 
 #[derive(Debug, Default)]
 struct Heard {
+    reasoning: Vec<String>,
     chunks: Vec<String>,
     end: Option<Result<(), ApplicationError>>,
 }
 
 impl FakeReplyListener {
-    /// Every piece of the reply heard, oldest first.
+    /// Every piece of the reasoning heard, oldest first.
+    pub fn reasoning(&self) -> Vec<String> {
+        self.heard.borrow().reasoning.clone()
+    }
+
+    /// Every piece of the answer heard, oldest first.
     pub fn chunks(&self) -> Vec<String> {
         self.heard.borrow().chunks.clone()
     }
@@ -33,8 +41,13 @@ impl FakeReplyListener {
 }
 
 impl ReplyListener for FakeReplyListener {
-    fn on_chunk(&mut self, chunk: &str) {
-        self.heard.borrow_mut().chunks.push(chunk.to_owned());
+    fn on_chunk(&mut self, part: ReplyPart, chunk: &str) {
+        let mut heard = self.heard.borrow_mut();
+        let chunks = match part {
+            ReplyPart::Reasoning => &mut heard.reasoning,
+            ReplyPart::Answer => &mut heard.chunks,
+        };
+        chunks.push(chunk.to_owned());
     }
 
     fn on_end(self, outcome: Result<(), ApplicationError>) {
@@ -59,10 +72,12 @@ mod tests {
         let kept = FakeReplyListener::default();
         let mut handed_over = kept.clone();
 
-        handed_over.on_chunk("Hel");
-        handed_over.on_chunk("lo");
+        handed_over.on_chunk(ReplyPart::Reasoning, "Hmm");
+        handed_over.on_chunk(ReplyPart::Answer, "Hel");
+        handed_over.on_chunk(ReplyPart::Answer, "lo");
         handed_over.on_end(Err(ApplicationError::EmptyReply));
 
+        assert_eq!(kept.reasoning(), ["Hmm"]);
         assert_eq!(kept.chunks(), ["Hel", "lo"]);
         assert_eq!(kept.end(), Some(Err(ApplicationError::EmptyReply)));
     }

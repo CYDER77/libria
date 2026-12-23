@@ -1,22 +1,26 @@
 use std::fmt;
 use std::num::NonZeroU32;
-use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use candle_core::safetensors::MmapedSafetensors;
 use candle_core::{Device, Tensor};
 use candle_nn::VarBuilder;
-use libria_application::ports::{InferenceEngine, InferenceError, SystemMemory};
+use libria_application::ports::{
+    InferenceEngine, InferenceError, OnChunk, StopReason, SystemMemory, ThinkingControls,
+};
 use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat};
 use tokenizers::Tokenizer;
 
 use crate::architecture::{Architecture, Model};
-use crate::chat_template::ChatTemplate;
+use crate::chat_template::{ChatTemplate, Rendering};
 use crate::errors::{failure, from_candle};
 use crate::folder::{
     CHAT_TEMPLATE, CONFIG, GENERATION_CONFIG, ModelFolder, TOKENIZER, TOKENIZER_CONFIG,
 };
+use crate::limits::ReplyBudget;
 use crate::memory::{WeightsSize, check_fits, count, needed_bytes};
+use crate::prompt::Prompt;
+use crate::reasoning::{ReasoningSplitter, ReplyStart};
 use crate::stop_tokens::stop_tokens;
 use crate::{CandleSettings, device, generation, limits, sampling};
 
@@ -130,12 +134,24 @@ impl InferenceEngine for CandleEngine {
         self.loaded.as_ref().map(|loaded| &loaded.descriptor)
     }
 
+    /// What the model's chat template can tell it. Its reasoning cannot be
+    /// ended on demand yet.
+    fn thinking_controls(&self) -> ThinkingControls {
+        ThinkingControls {
+            can_be_turned_off: self
+                .loaded
+                .as_ref()
+                .is_some_and(|loaded| loaded.template.obeys_thinking()),
+            can_be_ended: false,
+        }
+    }
+
     fn generate(
         &mut self,
         messages: &[Message],
         params: GenerationParams,
-        on_chunk: &mut dyn FnMut(&str) -> ControlFlow<()>,
-    ) -> Result<(), InferenceError> {
+        on_chunk: &mut OnChunk<'_>,
+    ) -> Result<StopReason, InferenceError> {
         self.loaded
             .as_mut()
             .ok_or(InferenceError::NoModelLoaded)?
@@ -263,10 +279,9 @@ impl LoadedModel {
         &mut self,
         messages: &[Message],
         params: GenerationParams,
-        on_chunk: &mut dyn FnMut(&str) -> ControlFlow<()>,
-    ) -> Result<(), InferenceError> {
-        let prompt = self.prompt_tokens(messages)?;
-        let budget = limits::reply_budget(prompt.len(), self.context_size, params.max_tokens)?;
+        on_chunk: &mut OnChunk<'_>,
+    ) -> Result<StopReason, InferenceError> {
+        let (prompt, budget, start) = self.prompt(messages, params)?;
         let Self {
             model,
             device,
@@ -300,6 +315,7 @@ impl LoadedModel {
             budget,
             stop_tokens,
             &decode,
+            ReasoningSplitter::new(start),
             on_chunk,
         );
         // What the model kept of this reply would only take memory: the
@@ -308,9 +324,34 @@ impl LoadedModel {
         written
     }
 
-    /// The tokens of the prompt the model reads for `messages`.
-    fn prompt_tokens(&self, messages: &[Message]) -> Result<Vec<u32>, InferenceError> {
-        let prompt = self.template.render(messages)?;
+    /// The tokens the model reads for `messages`, how long its reply may
+    /// be, and where it starts. The reasoning of earlier replies is left
+    /// out when the reply would then lack room: a few long ones fill the
+    /// context window.
+    fn prompt(
+        &self,
+        messages: &[Message],
+        params: GenerationParams,
+    ) -> Result<(Vec<u32>, ReplyBudget, ReplyStart), InferenceError> {
+        let read = |with_reasoning: bool| {
+            let rendering = Rendering {
+                thinking: params.thinking,
+                with_reasoning,
+            };
+            let prompt = Prompt::new(&self.template, messages, rendering)?;
+            let tokens = self.tokens_of(prompt.text)?;
+            let budget = limits::reply_budget(tokens.len(), self.context_size, params.max_tokens)?;
+            Ok((tokens, budget, prompt.start))
+        };
+        match read(true) {
+            Ok(whole) if whole.1.spent == StopReason::MaxTokens => Ok(whole),
+            Ok(_) | Err(InferenceError::ContextTooLong) => read(false),
+            Err(other) => Err(other),
+        }
+    }
+
+    /// The tokens of a prompt.
+    fn tokens_of(&self, prompt: String) -> Result<Vec<u32>, InferenceError> {
         // The template writes markers such as `<|im_start|>`, which the
         // tokenizer reads as the special tokens they stand for; it adds no
         // start-of-text token of its own, since the template writes it

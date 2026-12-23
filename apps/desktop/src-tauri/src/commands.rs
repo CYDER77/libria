@@ -12,6 +12,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use libria_domain::ReplyPart;
 use tauri::State;
 use tauri::async_runtime::spawn_blocking;
 use tauri::ipc::Channel;
@@ -19,9 +20,10 @@ use tauri::ipc::Channel;
 use crate::startup::StartupReport;
 use crate::views::{parse_id, parse_key};
 use crate::{
-    Catalogue, ChatWorker, ConversationSummaryView, ConversationView, DownloadRequestView,
-    DownloadView, ErrorCode, FormatView, LoadFailureView, LocalModelView, ModelFailureView,
-    RepositoryFilesView, SearchPageView, StartupProblemView, VerdictView,
+    Catalogue, ChatWorker, ChunkView, ConversationSummaryView, ConversationView,
+    DownloadRequestView, DownloadView, ErrorCode, FormatView, LoadFailureView, LocalModelView,
+    ModelFailureView, RepositoryFilesView, SearchPageView, StartupProblemView,
+    ThinkingControlsView, VerdictView,
 };
 
 /// Resolves with why the app opened without its conversations, or `null`
@@ -46,13 +48,14 @@ pub async fn import_model(
 }
 
 /// Loads the model of the library whose file or folder is at `path` in
-/// place of the current model. Resolves once the model is loaded; the
-/// failure says whether the current one stays loaded.
+/// place of the current model. Resolves once the model is loaded, with what
+/// can be asked of its thinking; the failure says whether the current one
+/// stays loaded.
 #[tauri::command]
 pub async fn load_model(
     path: PathBuf,
     worker: State<'_, ChatWorker>,
-) -> Result<(), LoadFailureView> {
+) -> Result<ThinkingControlsView, LoadFailureView> {
     let worker = worker.inner().clone();
     in_blocking_pool(move || worker.load_model(path)).await
 }
@@ -167,13 +170,15 @@ pub async fn cancel_download(
     in_blocking_pool(move || worker.cancel_download(key)).await
 }
 
-/// Starts a new, empty conversation and resolves with it.
+/// Starts a new, empty conversation, where the model thinks before it
+/// answers if `thinking`, and resolves with it.
 #[tauri::command]
 pub async fn create_conversation(
+    thinking: bool,
     worker: State<'_, ChatWorker>,
 ) -> Result<ConversationView, ErrorCode> {
     let worker = worker.inner().clone();
-    in_blocking_pool(move || worker.create_conversation()).await
+    in_blocking_pool(move || worker.create_conversation(thinking)).await
 }
 
 /// Resolves with every conversation, the most recently updated first.
@@ -222,24 +227,67 @@ pub async fn delete_conversation(
 }
 
 /// Sends the user's `text` in the conversation `conversation_id` and
-/// streams the reply through `on_chunk`, one piece of text per message, in
-/// order. The reply may wait behind other conversations first. Resolves
+/// streams the reply through `on_chunk`, one piece per message, in order,
+/// each with the part of the reply it belongs to. The reply may wait behind other conversations first. Resolves
 /// once the reply has ended, or once it was withdrawn before starting.
 #[tauri::command]
 pub async fn send_message(
     conversation_id: String,
     text: String,
-    on_chunk: Channel<String>,
+    on_chunk: Channel<ChunkView>,
     worker: State<'_, ChatWorker>,
 ) -> Result<(), ErrorCode> {
     let id = parse_id(&conversation_id)?;
     let worker = worker.inner().clone();
-    let forward = move |chunk: &str| {
+    in_blocking_pool(move || worker.send_message(id, text, forward_to(on_chunk))).await
+}
+
+/// Has the model go on with its last reply in the conversation
+/// `conversation_id`, which its length had cut, and streams the rest
+/// through `on_chunk` as `send_message` does.
+#[tauri::command]
+pub async fn continue_reply(
+    conversation_id: String,
+    on_chunk: Channel<ChunkView>,
+    worker: State<'_, ChatWorker>,
+) -> Result<(), ErrorCode> {
+    let id = parse_id(&conversation_id)?;
+    let worker = worker.inner().clone();
+    in_blocking_pool(move || worker.continue_reply(id, forward_to(on_chunk))).await
+}
+
+/// Hands each piece of a reply to the page.
+fn forward_to(on_chunk: Channel<ChunkView>) -> impl FnMut(ReplyPart, &str) + Send + 'static {
+    move |part, text| {
         // Fails only when the window is gone, and then no one is left to
-        // show the chunk to.
-        let _ = on_chunk.send(chunk.to_owned());
-    };
-    in_blocking_pool(move || worker.send_message(id, text, forward)).await
+        // show the piece to.
+        let _ = on_chunk.send(ChunkView::new(part, text));
+    }
+}
+
+/// Asks the reply being written in the conversation `conversation_id` to
+/// end its reasoning and answer. Resolves at once.
+#[tauri::command]
+pub async fn end_reasoning(
+    conversation_id: String,
+    worker: State<'_, ChatWorker>,
+) -> Result<(), ErrorCode> {
+    let id = parse_id(&conversation_id)?;
+    let worker = worker.inner().clone();
+    in_blocking_pool(move || worker.end_reasoning(id)).await
+}
+
+/// Lets the model think before its next replies in the conversation
+/// `conversation_id`, or tells it not to.
+#[tauri::command]
+pub async fn set_thinking(
+    conversation_id: String,
+    thinking: bool,
+    worker: State<'_, ChatWorker>,
+) -> Result<(), ErrorCode> {
+    let id = parse_id(&conversation_id)?;
+    let worker = worker.inner().clone();
+    in_blocking_pool(move || worker.set_thinking(id, thinking)).await
 }
 
 /// Withdraws the reply that waits in the conversation `conversation_id`,

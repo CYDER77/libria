@@ -1,15 +1,14 @@
-use std::ops::ControlFlow;
-
 use libria_domain::{
-    Conversation, ConversationId, DomainError, GenerationParams, Message, ModelDescriptor, Role,
-    Timestamp,
+    Conversation, ConversationId, DomainError, GenerationParams, Interruption, Message,
+    ModelDescriptor, Reply, ReplyPart, Role, Timestamp,
 };
 
 use crate::ApplicationError;
 use crate::ports::{
-    Clock, ConversationRepository, InferenceEngine, InferenceError, ReplyListener, RepositoryError,
+    Clock, ConversationRepository, InferenceEngine, InferenceError, NextStep, ReplyListener,
+    RepositoryError, StopReason,
 };
-use crate::queue::{GenerationQueue, StopSignal};
+use crate::queue::{GenerationQueue, StopSignal, Turn};
 
 /// A reply whose turn has come: everything the engine needs to write it,
 /// and the listener waiting for it. Made by [`start_next_reply`], to be
@@ -17,9 +16,11 @@ use crate::queue::{GenerationQueue, StopSignal};
 #[derive(Debug)]
 pub struct ReplyJob<L> {
     conversation: ConversationId,
+    turn: Turn,
     prompt: Vec<Message>,
     params: GenerationParams,
     stop: StopSignal,
+    end_reasoning: StopSignal,
     listener: L,
 }
 
@@ -35,17 +36,19 @@ pub struct WrittenReply<L> {
 #[derive(Debug)]
 struct Written {
     conversation: ConversationId,
+    turn: Turn,
     /// The model that wrote the reply, if one was loaded.
     model: Option<ModelDescriptor>,
-    text: String,
-    stopped: bool,
-    outcome: Result<(), InferenceError>,
+    reply: Reply,
+    /// What cut the reply, if anything did.
+    outcome: Result<Option<Interruption>, InferenceError>,
 }
 
 /// Use case, first step of a reply: takes the next reply off `queue`, unless
 /// one is being written or a model is loading, and reads its conversation
-/// for the engine. A conversation that cannot be read is skipped: its
-/// listener hears why, and the next one gets its turn.
+/// for the engine. `params` are those of every reply; whether the model may
+/// think is the conversation's own choice. A conversation that cannot be
+/// read is skipped: its listener hears why, and the next one gets its turn.
 pub fn start_next_reply<L: ReplyListener>(
     queue: &mut GenerationQueue<L>,
     repository: &dyn ConversationRepository,
@@ -56,9 +59,14 @@ pub fn start_next_reply<L: ReplyListener>(
             Ok(conversation) => {
                 return Some(ReplyJob {
                     conversation: started.conversation,
-                    prompt: prompt(&conversation),
-                    params,
+                    turn: started.turn,
+                    prompt: prompt(&conversation, started.turn),
+                    params: GenerationParams {
+                        thinking: conversation.thinking(),
+                        ..params
+                    },
                     stop: started.stop,
+                    end_reasoning: started.end_reasoning,
                     listener: started.listener,
                 });
             }
@@ -74,46 +82,55 @@ pub fn start_next_reply<L: ReplyListener>(
 /// Use case, second step of a reply: has the engine write it, handing each
 /// piece to the job's listener as soon as it exists. Stops after the piece
 /// being handed over once the job's stop signal is raised, and does not
-/// start at all when it was raised before. Touches nothing but the engine,
-/// so it can run on the engine's own thread.
+/// start at all when it was raised before; asked to end its reasoning, the
+/// model answers with what it has thought, if it can. Touches nothing but
+/// the engine, so it can run on the engine's own thread.
 pub fn write_reply<L: ReplyListener>(
     engine: &mut dyn InferenceEngine,
     job: ReplyJob<L>,
 ) -> WrittenReply<L> {
     let ReplyJob {
         conversation,
+        turn,
         prompt,
         params,
         stop,
+        end_reasoning,
         mut listener,
     } = job;
     let model = engine.loaded_model().cloned();
-    let mut text = String::new();
+    let mut reply = Reply::default();
     // Stopped before it started: not worth having the model read the
     // whole conversation for nothing.
-    let mut stopped = stop.is_raised();
-    let outcome = if stopped {
-        Ok(())
+    let stopped = if stop.is_raised() {
+        Ok(StopReason::Cancelled)
     } else {
-        engine.generate(&prompt, params, &mut |chunk: &str| {
-            text.push_str(chunk);
-            listener.on_chunk(chunk);
+        engine.generate(&prompt, params, &mut |part, chunk| {
+            reply.add(part, chunk);
+            listener.on_chunk(part, chunk);
             // Checked after the chunk is handed over, so a stopped reply
             // keeps exactly the text its listener heard.
             if stop.is_raised() {
-                stopped = true;
-                ControlFlow::Break(())
+                NextStep::Stop
+            } else if part == ReplyPart::Reasoning && end_reasoning.is_raised() {
+                NextStep::EndReasoning
             } else {
-                ControlFlow::Continue(())
+                NextStep::GoOn
             }
         })
     };
+    let outcome = stopped.map(|reason| match reason {
+        StopReason::Finished => None,
+        StopReason::Cancelled => Some(Interruption::Stopped),
+        StopReason::MaxTokens => Some(Interruption::MaxTokens(params.max_tokens.value())),
+        StopReason::FullContext(tokens) => Some(Interruption::FullContext(tokens)),
+    });
     WrittenReply {
         written: Written {
             conversation,
+            turn,
             model,
-            text,
-            stopped,
+            reply,
             outcome,
         },
         listener,
@@ -125,9 +142,10 @@ pub fn write_reply<L: ReplyListener>(
 /// the request ended.
 ///
 /// The conversation is read again first, so whatever changed while the
-/// reply was written (a new title) is kept. A stopped reply, or one cut by
-/// an engine error, keeps its text so far as an interrupted reply; either
-/// way the conversation ends ready for the next message. When the reply
+/// reply was written (a new title) is kept. A reply stopped, or cut by a
+/// limit or an engine error, keeps its text so far as an interrupted reply,
+/// which says why; either way the conversation ends ready for the next
+/// message. When the reply
 /// fails and cannot be saved either, the reply's failure is reported: it is
 /// the one the user waits to hear about. When the conversation was deleted
 /// meanwhile, the reply is dropped.
@@ -142,19 +160,25 @@ pub fn finish_reply<L: ReplyListener>(
     listener.on_end(record(repository, clock, written));
 }
 
-/// Everything the model must read to write its reply: the system prompt,
-/// if any, then every message so far.
+/// Everything the model must read to write `turn`: the system prompt, if
+/// any, then every message so far, the reply it goes on with last.
 ///
+/// An earlier reply cut before its answer is left out: it says nothing.
 /// Messages the user sent in a row, those before having got no reply (a
 /// crash, an engine error, a stop before the first word), become one: the
 /// chat templates of many models refuse a conversation where the user and
 /// the model do not take turns. The conversation kept is not changed.
-fn prompt(conversation: &Conversation) -> Vec<Message> {
+fn prompt(conversation: &Conversation, turn: Turn) -> Vec<Message> {
     let mut prompt = Vec::new();
     if let Some(system_prompt) = conversation.system_prompt() {
         prompt.push(system_prompt.clone());
     }
-    for message in conversation.messages() {
+    let last = conversation.messages().len().saturating_sub(1);
+    for (index, message) in conversation.messages().iter().enumerate() {
+        let continued = turn == Turn::Continuation && index == last;
+        if message.text().trim().is_empty() && !continued {
+            continue;
+        }
         let previous =
             prompt.pop_if(|previous| previous.role() == Role::User && message.role() == Role::User);
         prompt.push(match previous {
@@ -187,7 +211,10 @@ fn record(
     if let Some(model) = &written.model {
         conversation.record_model_used(model);
     }
-    conversation.start_reply()?;
+    match written.turn {
+        Turn::Reply => conversation.start_reply()?,
+        Turn::Continuation => conversation.continue_reply()?,
+    }
     let now = clock.now();
     let ended = end_reply(&mut conversation, written, now);
     let saved = repository.save(&conversation);
@@ -204,30 +231,38 @@ fn end_reply(
     written: Written,
     now: Timestamp,
 ) -> Result<(), ApplicationError> {
-    match written.outcome {
+    let Written { reply, outcome, .. } = written;
+    match outcome {
         Err(error) => {
-            conversation.interrupt_reply(written.text, now)?;
+            conversation.interrupt_reply(reply, Interruption::Stopped, now)?;
             Err(error.into())
         }
-        Ok(()) if written.stopped => {
-            conversation.interrupt_reply(written.text, now)?;
-            Ok(())
+        Ok(Some(why)) => {
+            // Nothing written is what a stop may leave, not a limit.
+            let empty = why != Interruption::Stopped && reply.is_blank();
+            conversation.interrupt_reply(reply, why, now)?;
+            if empty {
+                Err(ApplicationError::EmptyReply)
+            } else {
+                Ok(())
+            }
         }
-        Ok(()) => complete_reply(conversation, written.text, now),
+        Ok(None) => complete_reply(conversation, reply, now),
     }
 }
 
-/// Appends the finished reply. A blank reply cannot become a message, so
-/// the reply is closed without one and reported as empty.
+/// Appends the finished reply. One without an answer cannot be a complete
+/// message: it is reported as empty, and only what the model thought is
+/// kept.
 fn complete_reply(
     conversation: &mut Conversation,
-    reply: String,
+    reply: Reply,
     now: Timestamp,
 ) -> Result<(), ApplicationError> {
-    match conversation.complete_reply(reply, now) {
+    match conversation.complete_reply(reply.clone(), now) {
         Ok(()) => Ok(()),
         Err(DomainError::EmptyText) => {
-            conversation.interrupt_reply("", now)?;
+            conversation.interrupt_reply(reply, Interruption::Stopped, now)?;
             Err(ApplicationError::EmptyReply)
         }
         Err(other) => Err(other.into()),
@@ -240,13 +275,14 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::rc::Rc;
 
-    use libria_domain::{ModelFormat, Temperature};
+    use libria_domain::{MaxTokens, ModelFormat, Temperature};
     use uuid::Uuid;
 
     use super::*;
     use crate::fakes::{FakeClock, FakeConversationRepository, FakeEngine, FakeReplyListener};
+    use crate::ports::ThinkingControls;
     use crate::queue::GenerationState;
-    use crate::use_cases::submit_message;
+    use crate::use_cases::{continue_reply, submit_message};
 
     fn some_id() -> ConversationId {
         ConversationId::from_uuid(Uuid::from_u128(1))
@@ -268,7 +304,7 @@ mod tests {
         let reply = conversation.messages().last().expect("a last message");
         assert_eq!(reply.role(), Role::Assistant);
         assert_eq!(reply.text(), text);
-        assert!(reply.is_interrupted());
+        assert_eq!(reply.interruption(), Some(Interruption::Stopped));
     }
 
     /// The ports a reply goes through, with one stored conversation.
@@ -369,8 +405,8 @@ mod tests {
     }
 
     impl ReplyListener for StoppingListener {
-        fn on_chunk(&mut self, chunk: &str) {
-            self.heard.on_chunk(chunk);
+        fn on_chunk(&mut self, part: ReplyPart, chunk: &str) {
+            self.heard.on_chunk(part, chunk);
             if self.heard.chunks().len() == self.after {
                 self.stop_button.get().expect("a wired stop button").raise();
             }
@@ -506,18 +542,19 @@ mod tests {
         stop_button.set(stop.clone()).unwrap();
         let job = ReplyJob {
             conversation: some_id(),
+            turn: Turn::Reply,
             prompt: vec![user("Tell me a story")],
             params: GenerationParams::default(),
             stop,
+            end_reasoning: StopSignal::default(),
             listener,
         };
 
         let reply = write_reply(&mut engine, job);
 
         assert_eq!(heard.chunks(), ["Once", " upon"]);
-        assert_eq!(reply.written.text, "Once upon");
-        assert!(reply.written.stopped);
-        assert_eq!(reply.written.outcome, Ok(()));
+        assert_eq!(reply.written.reply, "Once upon".into());
+        assert_eq!(reply.written.outcome, Ok(Some(Interruption::Stopped)));
     }
 
     #[test]
@@ -615,7 +652,10 @@ mod tests {
         assert_eq!(listener.end(), Some(Ok(())));
         let stored = setup.stored();
         assert_eq!(stored.messages().len(), 4);
-        assert!(stored.messages()[1].is_interrupted());
+        assert_eq!(
+            stored.messages()[1].interruption(),
+            Some(Interruption::Stopped)
+        );
         assert_eq!(stored.messages()[3], assistant("Sorry."));
     }
 
@@ -626,9 +666,11 @@ mod tests {
         let job = setup.start();
         let crashing = ReplyJob {
             conversation: job.conversation,
+            turn: job.turn,
             prompt: job.prompt,
             params: job.params,
             stop: job.stop,
+            end_reasoning: job.end_reasoning,
             listener: Crashing,
         };
 
@@ -650,7 +692,7 @@ mod tests {
     struct Crashing;
 
     impl ReplyListener for Crashing {
-        fn on_chunk(&mut self, _chunk: &str) {
+        fn on_chunk(&mut self, _part: ReplyPart, _chunk: &str) {
             panic!("the app stops here")
         }
 
@@ -731,5 +773,240 @@ mod tests {
         );
         assert_eq!(setup.queue.state(some_id()), GenerationState::Idle);
         assert_eq!(job.conversation, other);
+    }
+
+    /// An engine whose model thinks before it answers "Paris.", and can be
+    /// asked to answer at once.
+    fn thinker() -> FakeEngine {
+        let controls = ThinkingControls {
+            can_be_turned_off: true,
+            can_be_ended: true,
+        };
+        FakeEngine::replying(&["Paris", "."]).thinking(&["The capital", " of France."], controls)
+    }
+
+    fn thought(reasoning: &str, answer: &str) -> Reply {
+        Reply {
+            reasoning: reasoning.to_owned(),
+            answer: answer.to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_listener_hears_which_part_each_chunk_belongs_to_and_both_are_stored() {
+        let mut setup = Setup::new(thinker());
+
+        let listener = setup.send("Capital of France?");
+
+        assert_eq!(listener.reasoning(), ["The capital", " of France."]);
+        assert_eq!(listener.chunks(), ["Paris", "."]);
+        assert_eq!(
+            setup.stored().messages()[1],
+            Message::reply(thought("The capital of France.", "Paris."), None).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_conversation_told_not_to_think_tells_the_engine() {
+        let mut conversation = Conversation::new(some_id(), at(1_000));
+        conversation.set_thinking(false);
+        let mut setup = Setup::holding(conversation, thinker());
+
+        let listener = setup.send("Capital of France?");
+
+        assert!(!setup.engine.generate_calls()[0].params.thinking);
+        assert!(listener.reasoning().is_empty());
+        assert_eq!(setup.stored().messages()[1], assistant("Paris."));
+    }
+
+    #[test]
+    fn asked_to_end_its_reasoning_the_model_answers_with_what_it_thought() {
+        let mut setup = Setup::new(thinker());
+        let listener = setup.submit("Capital of France?");
+        let job = setup.start();
+
+        // Before the first word: the request holds until the model thinks.
+        setup.queue.end_reasoning(some_id());
+        let reply = setup.write(job);
+        setup.finish(reply);
+
+        assert_eq!(listener.reasoning(), ["The capital"]);
+        assert_eq!(
+            setup.stored().messages()[1],
+            Message::reply(thought("The capital", "Paris."), None).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_engine_gets_the_reasoning_of_earlier_replies_apart_from_their_text() {
+        let mut setup = Setup::new(thinker());
+        setup.send("Capital of France?");
+
+        setup.send("Of Spain?");
+
+        // The engine knows whether its model reads it again.
+        assert_eq!(
+            setup.engine.generate_calls()[1].messages[1],
+            Message::reply(thought("The capital of France.", "Paris."), None).unwrap()
+        );
+    }
+
+    /// Settings that cut a reply after `max_tokens` chunks of the fake
+    /// engine.
+    fn at_most(max_tokens: u32) -> GenerationParams {
+        GenerationParams {
+            max_tokens: MaxTokens::new(max_tokens).unwrap(),
+            ..Default::default()
+        }
+    }
+
+    impl Setup {
+        /// Submits `text` and has a reply of at most `max_tokens` written.
+        fn send_with(&mut self, text: &str, params: GenerationParams) -> FakeReplyListener {
+            let listener = self.submit(text);
+            let job = self.start_with(params);
+            let reply = self.write(job);
+            self.finish(reply);
+            listener
+        }
+
+        /// Asks the model to go on with its last reply, and has it written.
+        fn go_on(&mut self, params: GenerationParams) -> FakeReplyListener {
+            let listener = FakeReplyListener::default();
+            continue_reply(
+                &mut self.queue,
+                &self.repository,
+                some_id(),
+                listener.clone(),
+            );
+            let job = self.start_with(params);
+            let reply = self.write(job);
+            self.finish(reply);
+            listener
+        }
+    }
+
+    #[test]
+    fn a_reply_cut_at_max_tokens_is_recorded_as_such_not_as_finished() {
+        let mut setup = Setup::new(FakeEngine::replying(&["Once", " upon", " a time"]));
+
+        let listener = setup.send_with("Tell me a story", at_most(2));
+
+        // Not a failure: the text is kept, and says why it stops there.
+        assert_eq!(listener.end(), Some(Ok(())));
+        assert_eq!(
+            setup.stored().messages()[1],
+            Message::reply("Once upon".into(), Some(Interruption::MaxTokens(2))).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_reply_cut_by_a_full_context_window_is_recorded_as_such() {
+        let engine = FakeEngine::replying(&["Once", " upon", " a time"]).with_context_window(6);
+        let mut setup = Setup::new(engine);
+
+        let listener = setup.send("Tell me a story");
+
+        assert_eq!(listener.end(), Some(Ok(())));
+        assert_eq!(
+            setup.stored().messages()[1],
+            Message::reply("Once upon".into(), Some(Interruption::FullContext(6))).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_reply_that_goes_on_is_given_to_the_engine_last_and_becomes_one_message() {
+        let mut setup = Setup::new(FakeEngine::replying(&["Once", " upon"]));
+        setup.send_with("Tell me a story", at_most(1));
+
+        setup.engine = FakeEngine::replying(&[" upon", " a time."]);
+        let listener = setup.go_on(GenerationParams::default());
+
+        assert_eq!(listener.chunks(), [" upon", " a time."]);
+        assert_eq!(listener.end(), Some(Ok(())));
+        let cut = Message::reply("Once".into(), Some(Interruption::MaxTokens(1))).unwrap();
+        assert_eq!(
+            setup.engine.generate_calls()[0].messages,
+            [user("Tell me a story"), cut]
+        );
+        assert_eq!(
+            setup.stored().messages(),
+            [user("Tell me a story"), assistant("Once upon a time.")]
+        );
+    }
+
+    #[test]
+    fn a_reply_cut_while_the_model_thought_goes_on_from_there() {
+        let mut setup = Setup::new(thinker());
+        setup.send_with("Capital of France?", at_most(1));
+
+        setup.engine = FakeEngine::replying(&["Paris."]);
+        setup.go_on(GenerationParams::default());
+
+        assert_eq!(
+            setup.engine.generate_calls()[0].messages[1].reasoning(),
+            Some("The capital")
+        );
+        assert_eq!(
+            setup.stored().messages()[1],
+            Message::reply(thought("The capital", "Paris."), None).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_reply_that_could_not_go_on_stays_as_it_was_and_can_be_asked_again() {
+        let mut setup = Setup::new(FakeEngine::replying(&["Once", " upon"]));
+        setup.send_with("Tell me a story", at_most(1));
+        let before = setup.stored().messages().to_vec();
+        let crash = InferenceError::EngineCrashed("signal: 11".to_owned());
+
+        setup.engine = FakeEngine::default().then_failing(crash.clone());
+        let listener = setup.go_on(GenerationParams::default());
+
+        assert_eq!(
+            listener.end(),
+            Some(Err(ApplicationError::Inference(crash)))
+        );
+        assert_eq!(setup.stored().messages(), before);
+    }
+
+    #[test]
+    fn a_reply_cut_before_its_answer_is_not_read_again_with_the_next_message() {
+        // It would be an empty message, which chat templates lay out anyhow,
+        // and leave two of the user's in a row when taken out.
+        let mut setup = Setup::new(thinker());
+        setup.send_with("Capital of France?", at_most(1));
+
+        setup.send("Quickly, please.");
+
+        assert_eq!(
+            setup.engine.generate_calls()[1].messages,
+            [user("Capital of France?\n\nQuickly, please.")]
+        );
+        assert_eq!(setup.stored().messages().len(), 4);
+    }
+
+    #[test]
+    fn a_model_that_thinks_and_never_answers_is_reported_and_its_reasoning_kept() {
+        let engine = FakeEngine::default().thinking(&["Hmm"], ThinkingControls::default());
+        let mut setup = Setup::new(engine);
+
+        let listener = setup.send("Hello");
+
+        assert_eq!(listener.end(), Some(Err(ApplicationError::EmptyReply)));
+        assert_eq!(
+            setup.stored().messages()[1],
+            Message::reply(thought("Hmm", ""), Some(Interruption::Stopped)).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_reply_cut_by_a_limit_before_any_word_is_reported_as_empty() {
+        let mut setup = Setup::new(FakeEngine::replying(&[" ", "Hi"]));
+
+        let listener = setup.send_with("Hello", at_most(1));
+
+        assert_eq!(listener.end(), Some(Err(ApplicationError::EmptyReply)));
+        assert_eq!(setup.stored().messages(), [user("Hello")]);
     }
 }

@@ -19,7 +19,9 @@ import {
   type GenerationStateChange,
   type LocalModelView,
   type MessageView,
+  type ReplyChunk,
   type StartupProblem,
+  type ThinkingControls,
 } from '../api'
 import type { Backend } from '../backend'
 import { readStored, store } from '../storage'
@@ -28,23 +30,32 @@ import { readStored, store } from '../storage'
 export const LAST_CONVERSATION_KEY = 'libria.lastConversation'
 
 /**
- * Where the model stands, as the screen shows it: its file's name, and the
- * path that names it in the library.
+ * Where the model stands, as the screen shows it: its file's name, the
+ * path that names it in the library and, once it is ready, what can be
+ * asked of its thinking.
  */
 export type ModelState =
   | { status: 'none' }
   | { status: 'loading'; file: string; path: string }
-  | { status: 'ready'; file: string; path: string }
+  | { status: 'ready'; file: string; path: string; thinking: ThinkingControls }
 
 /** A message as the screen shows it. */
 export interface ChatMessage extends MessageView {
   /** Whether the model is still writing this reply. */
   streaming: boolean
+  /**
+   * When the model started to think, in milliseconds since the Unix epoch,
+   * while it does; null before, and once it answers.
+   */
+  thinkingSince: number | null
 }
 
 function shown(message: MessageView): ChatMessage {
-  return { ...message, streaming: false }
+  return { ...message, streaming: false, thinkingSince: null }
 }
+
+/** What a message that was just sent, or a reply not begun, is made of. */
+const PLAIN = { reasoning: null, interruption: null, thinkingSince: null }
 
 /**
  * One conversation as the page holds it: its messages, with the reply
@@ -56,6 +67,8 @@ class Thread {
   messages = $state<ChatMessage[]>([])
   /** Whether a reply asked from this page has not ended yet. */
   replying = $state(false)
+  /** Whether the model may think before its next replies here. */
+  thinking = $state(true)
   /** Whether it is being read from the worker, to be shown. */
   reading = $state(false)
   /** Why its last reply, or its loading, failed. */
@@ -71,6 +84,7 @@ class Thread {
 /** The conversations with one model, as the chat screen sees them. */
 export class ChatSession {
   #backend: Backend
+  #clock: () => number
   #startupProblem = $state<StartupProblem | null>(null)
   #model = $state<ModelState>({ status: 'none' })
   #conversations = $state<ConversationSummary[]>([])
@@ -90,8 +104,10 @@ export class ChatSession {
   #stopListening: (() => void) | null = null
   #disposed = false
 
-  constructor(backend: Backend) {
+  /** A session reaching the worker through `backend`, timing the reasoning with `clock` (ms). */
+  constructor(backend: Backend, clock: () => number = () => Date.now()) {
     this.#backend = backend
+    this.#clock = clock
   }
 
   /** Why the app opened without its conversations; null when it has them. */
@@ -127,6 +143,30 @@ export class ChatSession {
   /** Whether the reply of the conversation on screen waits behind another conversation's. */
   get waiting(): boolean {
     return this.#stateOf(this.#shown.id) === 'queued'
+  }
+
+  /**
+   * Whether the model may think before its next replies in the
+   * conversation on screen; null when the model loaded cannot be told.
+   */
+  get thinking(): boolean | null {
+    return this.#controls?.canBeTurnedOff === true ? this.#shown.thinking : null
+  }
+
+  /** Whether the model thinks now, in the conversation on screen, and can be asked to answer. */
+  get canEndReasoning(): boolean {
+    const reply = this.#shown.messages.at(-1)
+    return this.#controls?.canBeEnded === true && (reply?.thinkingSince ?? null) !== null
+  }
+
+  /** Whether the model can go on now with the last reply, which its length had cut. */
+  get canContinue(): boolean {
+    return this.canSend && this.#shown.messages.at(-1)?.interruption?.kind === 'max_tokens'
+  }
+
+  /** What can be asked of the thinking of the model loaded; null without one. */
+  get #controls(): ThinkingControls | null {
+    return this.#model.status === 'ready' ? this.#model.thinking : null
   }
 
   /** The last failure, until it is dismissed or a new action starts. */
@@ -239,8 +279,8 @@ export class ChatSession {
     const before = this.#model
     this.#model = { status: 'loading', file: model.name, path: model.path }
     try {
-      await this.#backend.loadModel(model.path)
-      this.#model = { status: 'ready', file: model.name, path: model.path }
+      const thinking = await this.#backend.loadModel(model.path)
+      this.#model = { status: 'ready', file: model.name, path: model.path, thinking }
     } catch (rejection) {
       const failure = loadFailureOf(rejection)
       // A model refused before its load leaves the one before in place.
@@ -287,21 +327,47 @@ export class ChatSession {
       return
     }
     const thread = this.#shown
+    thread.messages.push(
+      { ...PLAIN, role: 'user', text, streaming: false },
+      { ...PLAIN, role: 'assistant', text: '', streaming: true },
+    )
+    await this.#receive(thread, async (onChunk) =>
+      this.#backend.sendMessage(await this.#started(thread), text, onChunk),
+    )
+  }
+
+  /** Has the model go on with the last reply of the conversation on screen, in the same message. */
+  async continueReply(): Promise<void> {
+    const thread = this.#shown
+    const reply = thread.messages.at(-1)
+    if (!this.canContinue || reply === undefined) {
+      return
+    }
+    reply.interruption = null
+    reply.streaming = true
+    await this.#receive(thread, async (onChunk) =>
+      this.#backend.continueReply(await this.#started(thread), onChunk),
+    )
+  }
+
+  /**
+   * Streams the reply `ask` asks for into the last message of `thread`,
+   * until it ends, then shows it as the worker kept it.
+   */
+  async #receive(
+    thread: Thread,
+    ask: (onChunk: (chunk: ReplyChunk) => void) => Promise<void>,
+  ): Promise<void> {
     this.#error = null
     thread.error = null
     thread.replying = true
     this.#replies += 1
-    thread.messages.push(
-      { role: 'user', text, interrupted: false, streaming: false },
-      { role: 'assistant', text: '', interrupted: false, streaming: true },
-    )
     // A chunk that would arrive after the reply has ended is dropped.
     let streaming = true
     try {
-      const id = await this.#started(thread)
-      await this.#backend.sendMessage(id, text, (chunk) => {
+      await ask((chunk) => {
         if (streaming) {
-          appendToReply(thread, chunk)
+          this.#append(thread, chunk)
         }
       })
     } catch (rejection) {
@@ -317,13 +383,33 @@ export class ChatSession {
     }
   }
 
+  /** Adds `chunk` to the reply being written in `thread`: to its reasoning or to its answer. */
+  #append(thread: Thread, { part, text }: ReplyChunk): void {
+    const reply = thread.messages.at(-1)
+    if (reply === undefined) {
+      return
+    }
+    if (part === 'reasoning') {
+      reply.reasoning = (reply.reasoning ?? '') + text
+      reply.thinkingSince ??= this.#clock()
+    } else {
+      reply.text += text
+      reply.thinkingSince = null
+    }
+  }
+
   /** The id of `thread`'s conversation, started now when it is a new one. */
   async #started(thread: Thread): Promise<string> {
     if (thread.id === null) {
-      thread.id = (await this.#backend.createConversation()).id
-      this.#threads.set(thread.id, thread)
+      const { id, thinking } = await this.#backend.createConversation(thread.thinking)
+      thread.id = id
+      this.#threads.set(id, thread)
       if (thread === this.#shown) {
-        store(LAST_CONVERSATION_KEY, thread.id)
+        store(LAST_CONVERSATION_KEY, id)
+      }
+      // The user may have changed their mind while it was being started.
+      if (thinking !== thread.thinking) {
+        await this.#backend.setThinking(id, thread.thinking)
       }
     }
     return thread.id
@@ -345,10 +431,12 @@ export class ChatSession {
     try {
       const conversation = await this.#backend.openConversation(thread.id)
       thread.messages = conversation.messages.map(shown)
+      thread.thinking = conversation.thinking
     } catch (rejection) {
       thread.error ??= failureOf(rejection)
       for (const message of thread.messages) {
         message.streaming = false
+        message.thinkingSince = null
       }
     }
   }
@@ -362,6 +450,42 @@ export class ChatSession {
     try {
       await this.#backend.stopGeneration(id)
     } catch (rejection) {
+      this.#error = failureOf(rejection)
+    }
+  }
+
+  /** Asks the model, still thinking in the conversation on screen, for its answer. */
+  async endReasoning(): Promise<void> {
+    const id = this.#shown.id
+    if (id === null) {
+      return
+    }
+    try {
+      await this.#backend.endReasoning(id)
+    } catch (rejection) {
+      this.#error = failureOf(rejection)
+    }
+  }
+
+  /**
+   * Lets the model think before its next replies in the conversation on
+   * screen, or tells it not to; a reply being written goes on as it began.
+   */
+  async setThinking(thinking: boolean): Promise<void> {
+    const thread = this.#shown
+    const before = thread.thinking
+    this.#error = null
+    // Shown at once; a conversation not started yet starts with it.
+    thread.thinking = thinking
+    if (thread.id === null) {
+      return
+    }
+    try {
+      await this.#backend.setThinking(thread.id, thinking)
+      // Again: the conversation may have been read just before the change.
+      thread.thinking = thinking
+    } catch (rejection) {
+      thread.thinking = before
       this.#error = failureOf(rejection)
     }
   }
@@ -426,12 +550,5 @@ export class ChatSession {
   dismissError(): void {
     this.#error = null
     this.#shown.error = null
-  }
-}
-
-function appendToReply(thread: Thread, chunk: string): void {
-  const reply = thread.messages.at(-1)
-  if (reply !== undefined) {
-    reply.text += chunk
   }
 }

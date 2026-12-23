@@ -1,3 +1,5 @@
+use libria_domain::ReplyPart;
+
 use crate::ApplicationError;
 
 /// The port through which a reply reaches whoever asked for it: it hears
@@ -9,11 +11,13 @@ use crate::ApplicationError;
 /// reply to that message. It hears the end exactly once: `on_end` takes the
 /// listener by value, so nothing can reach it afterwards.
 pub trait ReplyListener {
-    /// The next piece of the reply.
-    fn on_chunk(&mut self, chunk: &str);
+    /// The next piece of the reply, and the part it belongs to: the model's
+    /// reasoning, if it thinks, then its answer.
+    fn on_chunk(&mut self, part: ReplyPart, chunk: &str);
 
-    /// How the request ended. `Ok` when the reply was recorded, finished or
-    /// stopped, and when the request was cancelled before the model
-    /// started; otherwise the reason it failed.
+    /// How the request ended. `Ok` when the reply was recorded, finished,
+    /// cut by a limit or stopped (the message says which), and when the
+    /// request was cancelled before the model started; otherwise the reason
+    /// it failed.
     fn on_end(self, outcome: Result<(), ApplicationError>);
 }

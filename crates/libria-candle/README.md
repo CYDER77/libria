@@ -67,6 +67,18 @@ Then:
   which name the file and not its folder.
 - **Precision**: weights are converted to F16 as they load. BF16, their
   usual type, runs about five times slower on the CPU (ADR 0001).
+  **F16 is too small for some models:** with
+  [DeepSeek-R1-Distill-Qwen-1.5B](https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B)
+  every score is NaN and the model writes only "!". In F32 it answers, at
+  about the same speed (24 tokens in 4.3 s, 3.4 s in F16) and for twice the
+  memory. Not solved yet.
+- **Reasoning**: told from the answer by the marks `<think>` and
+  `</think>`, which are left out, even when they come in pieces or when the
+  template opens the first one itself, as DeepSeek-R1's does. A template
+  that reads `enable_thinking` lets the user turn it off. It cannot be
+  ended before the model ends it, and has no budget.
+- **Going on with a reply** its length had cut: the prompt ends with what
+  was written of it, in its answer or in its reasoning.
 - Streams the reply as valid UTF-8 text: a character split between two
   tokens is held back until complete, and each token is decoded after
   the ones before it, so that SentencePiece-style decoders keep the space
@@ -168,7 +180,12 @@ build was compiled for the ADR, not run: there is no NVIDIA GPU here.
   `libria-application`, the rules every engine follows. The rules that
   need a real chat model are ignored by default.
 
-The ignored tests need a small safetensors chat model; this one is
+`tests/thinking_model.rs`, ignored, runs the rules of a model that thinks
+on the one `LIBRIA_TEST_SAFETENSORS_THINKING_MODEL` names (`just
+test-thinking`). DeepSeek-R1-Distill-Qwen-1.5B passes them in F32, tried by
+hand, and fails them in F16 as this crate runs it.
+
+The other ignored tests need a small safetensors chat model; this one is
 suggested:
 
 - [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct)

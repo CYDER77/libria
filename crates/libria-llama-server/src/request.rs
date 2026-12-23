@@ -4,13 +4,106 @@
 use libria_domain::{GenerationParams, Message, Role, Temperature, TopP};
 use serde::Serialize;
 
-use crate::reasoning;
+/// The part of a request that makes what the model reads, which the server
+/// also takes alone, to lay it out without writing a reply.
+#[derive(Debug, Serialize)]
+pub(crate) struct Prompt<'conversation> {
+    messages: Vec<ChatMessage<'conversation>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_template_kwargs: Option<TemplateOptions>,
+    #[serde(flatten)]
+    continuation: Option<Continuation>,
+}
+
+/// What the chat template is told.
+#[derive(Debug, Serialize)]
+struct TemplateOptions {
+    enable_thinking: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ChatMessage<'conversation> {
+    role: &'static str,
+    content: &'conversation str,
+    /// What the model thought before it answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<&'conversation str>,
+}
+
+/// Has the model go on with the last message instead of writing a new one.
+#[derive(Debug, Serialize)]
+struct Continuation {
+    /// Always false: the server refuses the two together.
+    add_generation_prompt: bool,
+    continue_final_message: ContinuedPart,
+}
+
+/// Where the last message was cut.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum ContinuedPart {
+    /// In its answer. Always true.
+    Answer(bool),
+    /// In the part of this name.
+    Named(&'static str),
+}
+
+impl<'conversation> Prompt<'conversation> {
+    /// What the model reads to write the reply that follows `messages`, or
+    /// to go on with the last one if it is a reply. Earlier replies come
+    /// with their reasoning if `with_reasoning`; `thinking` is for a chat
+    /// template that reads it, and `None` for the others.
+    pub(crate) fn new(
+        messages: &'conversation [Message],
+        with_reasoning: bool,
+        thinking: Option<bool>,
+    ) -> Self {
+        let continued = messages
+            .last()
+            .filter(|last| last.role() == Role::Assistant);
+        let last = messages.len().saturating_sub(1);
+        let messages = messages.iter().enumerate().map(|(index, message)| {
+            let goes_on = continued.is_some() && index == last;
+            chat_message(message, with_reasoning || goes_on)
+        });
+        Self {
+            messages: messages.collect(),
+            chat_template_kwargs: thinking
+                .map(|enable_thinking| TemplateOptions { enable_thinking }),
+            continuation: continued.map(continuation),
+        }
+    }
+}
+
+fn chat_message(message: &Message, with_reasoning: bool) -> ChatMessage<'_> {
+    ChatMessage {
+        role: match message.role() {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+        },
+        content: message.text(),
+        reasoning_content: message.reasoning().filter(|_| with_reasoning),
+    }
+}
+
+fn continuation(reply: &Message) -> Continuation {
+    Continuation {
+        add_generation_prompt: false,
+        continue_final_message: if reply.text().is_empty() {
+            ContinuedPart::Named("reasoning_content")
+        } else {
+            ContinuedPart::Answer(true)
+        },
+    }
+}
 
 /// The request, with only what LibrIA has a value for: the server fills in
 /// what is left out with what the model's file recommends.
 #[derive(Debug, Serialize)]
 struct ChatRequest<'conversation> {
-    messages: Vec<ChatMessage<'conversation>>,
+    #[serde(flatten)]
+    prompt: Prompt<'conversation>,
     stream: bool,
     max_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -19,44 +112,27 @@ struct ChatRequest<'conversation> {
     top_p: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     seed: Option<u32>,
+    /// Lets the reasoning be ended while the reply is written.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    reasoning_control: bool,
 }
 
-#[derive(Debug, Serialize)]
-struct ChatMessage<'conversation> {
-    role: &'static str,
-    content: &'conversation str,
-    /// What the model thought before it answered: its chat template decides
-    /// whether it is to read it again.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_content: Option<&'conversation str>,
-}
-
-/// The body that asks for the reply that follows `messages`, streamed.
+/// The body that asks for the reply that follows `prompt`, streamed, whose
+/// reasoning can be ended if `reasoning_control`.
 pub(crate) fn chat_request(
-    messages: &[Message],
+    prompt: Prompt<'_>,
     params: GenerationParams,
+    reasoning_control: bool,
 ) -> serde_json::Result<String> {
     serde_json::to_string(&ChatRequest {
-        messages: messages.iter().map(chat_message).collect(),
+        prompt,
         stream: true,
         max_tokens: params.max_tokens.value(),
         temperature: params.temperature.map(Temperature::value),
         top_p: params.top_p.map(TopP::value),
         seed: params.seed.value(),
+        reasoning_control,
     })
-}
-
-fn chat_message(message: &Message) -> ChatMessage<'_> {
-    let (role, (reasoning_content, content)) = match message.role() {
-        Role::System => ("system", (None, message.text())),
-        Role::User => ("user", (None, message.text())),
-        Role::Assistant => ("assistant", reasoning::split(message.text())),
-    };
-    ChatMessage {
-        role,
-        content,
-        reasoning_content,
-    }
 }
 
 #[cfg(test)]
@@ -71,7 +147,8 @@ mod tests {
     }
 
     fn body(messages: &[Message], params: GenerationParams) -> Value {
-        serde_json::from_str(&chat_request(messages, params).unwrap()).unwrap()
+        let prompt = Prompt::new(messages, true, None);
+        serde_json::from_str(&chat_request(prompt, params, false).unwrap()).unwrap()
     }
 
     #[test]
@@ -95,6 +172,7 @@ mod tests {
             top_p: Some(TopP::new(0.9).unwrap()),
             max_tokens: MaxTokens::new(16).unwrap(),
             seed: Seed::fixed(42).unwrap(),
+            ..GenerationParams::default()
         };
 
         let body = body(&[message(Role::User, "Hello")], params);
@@ -124,27 +202,6 @@ mod tests {
                 {"role": "user", "content": "Capital of France?"},
                 {"role": "assistant", "content": "Paris."},
                 {"role": "user", "content": "And of Spain?"},
-            ])
-        );
-    }
-
-    #[test]
-    fn the_reasoning_of_earlier_replies_goes_back_apart_from_the_answer() {
-        let messages = [
-            message(Role::User, "Capital of France?"),
-            message(Role::Assistant, "<think>\nEasy.\n</think>\n\nParis."),
-            // A user may write the tags: their text is never cut.
-            message(Role::User, "<think>\nWhat is this tag?"),
-        ];
-
-        let body = body(&messages, GenerationParams::default());
-
-        assert_eq!(
-            body["messages"],
-            json!([
-                {"role": "user", "content": "Capital of France?"},
-                {"role": "assistant", "content": "Paris.", "reasoning_content": "Easy."},
-                {"role": "user", "content": "<think>\nWhat is this tag?"},
             ])
         );
     }

@@ -3,12 +3,20 @@
 use std::io::{self, BufReader};
 use std::time::Duration;
 
+use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use ureq::http::Response;
 use ureq::{Agent, Body, BodyReader, RequestBuilder};
 
 use crate::command::ApiKey;
 
 /// How long the server has to say whether it is ready.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long the server has to answer a request that writes no reply. It
+/// may be asked during a reply, which waits meanwhile.
+const QUESTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Sends the requests of one server.
 pub(crate) struct Client {
@@ -77,11 +85,90 @@ impl Client {
         Ok(Answer::Refusal(status, text))
     }
 
+    /// Has the model stop thinking and answer, in the reply `id`.
+    pub(crate) fn end_reasoning(&self, id: &str) -> io::Result<()> {
+        #[derive(Deserialize)]
+        struct Outcome {
+            success: bool,
+            #[serde(default)]
+            message: String,
+        }
+        let request = json!({ "id": id, "action": "reasoning_end" });
+        let outcome: Outcome = self.question("/v1/chat/completions/control", &request)?;
+        if outcome.success {
+            Ok(())
+        } else {
+            Err(io::Error::other(outcome.message))
+        }
+    }
+
+    /// What the model reads for a request's `messages`, laid out by its
+    /// chat template.
+    pub(crate) fn apply_template(&self, request: &impl Serialize) -> io::Result<String> {
+        #[derive(Deserialize)]
+        struct Applied {
+            prompt: String,
+        }
+        let applied: Applied = self.question("/apply-template", request)?;
+        Ok(applied.prompt)
+    }
+
+    /// How many tokens `prompt` makes, its special ones included.
+    pub(crate) fn count_tokens(&self, prompt: &str) -> io::Result<usize> {
+        #[derive(Deserialize)]
+        struct Tokenized {
+            tokens: Vec<IgnoredAny>,
+        }
+        let request = json!({ "content": prompt, "parse_special": true });
+        let tokenized: Tokenized = self.question("/tokenize", &request)?;
+        Ok(tokenized.tokens.len())
+    }
+
+    /// What the server says of itself and of its model.
+    pub(crate) fn properties(&self) -> io::Result<Value> {
+        let answer = self
+            .agent
+            .get(format!("{}/props", self.address))
+            .header("Authorization", &self.authorization)
+            .config()
+            .timeout_global(Some(QUESTION_TIMEOUT))
+            .build()
+            .call()
+            .map_err(ureq::Error::into_io)?;
+        json_in(answer)
+    }
+
+    /// Asks something that is answered at once.
+    fn question<T: DeserializeOwned>(&self, path: &str, request: &impl Serialize) -> io::Result<T> {
+        let answer = self
+            .post(path)
+            .config()
+            .timeout_global(Some(QUESTION_TIMEOUT))
+            .build()
+            .header("Content-Type", "application/json")
+            .send(serde_json::to_string(request)?)
+            .map_err(ureq::Error::into_io)?;
+        json_in(answer)
+    }
+
     fn post(&self, path: &str) -> RequestBuilder<ureq::typestate::WithBody> {
         self.agent
             .post(format!("{}{path}", self.address))
             .header("Authorization", &self.authorization)
     }
+}
+
+/// The JSON of an answer that is one, and a success.
+fn json_in<T: DeserializeOwned>(answer: Response<Body>) -> io::Result<T> {
+    let status = answer.status();
+    let text = answer
+        .into_body()
+        .read_to_string()
+        .map_err(ureq::Error::into_io)?;
+    if status != 200 {
+        return Err(io::Error::other(format!("{status}: {text}")));
+    }
+    Ok(serde_json::from_str(&text)?)
 }
 
 /// Whether `error` means that the server stayed silent too long.

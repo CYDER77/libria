@@ -9,9 +9,7 @@
 //! docs/adr/0002-gguf-engine-llama-server.md for why it was chosen.
 //!
 //! ```no_run
-//! use std::ops::ControlFlow;
-//!
-//! use libria_application::ports::InferenceEngine;
+//! use libria_application::ports::{InferenceEngine, NextStep};
 //! use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat, Role};
 //! use libria_llama_server::{LlamaServerEngine, LlamaServerSettings, ServerProgram};
 //!
@@ -31,9 +29,9 @@
 //! engine.load_model(&model)?;
 //!
 //! let messages = [Message::new(Role::User, "Bonjour !")?];
-//! engine.generate(&messages, GenerationParams::default(), &mut |chunk: &str| {
+//! engine.generate(&messages, GenerationParams::default(), &mut |_part, chunk| {
 //!     print!("{chunk}");
-//!     ControlFlow::Continue(())
+//!     NextStep::GoOn
 //! })?;
 //! # Ok(())
 //! # }
@@ -48,12 +46,12 @@ mod engine;
 mod log;
 mod model_file;
 mod program;
-mod reasoning;
 mod refusal;
 mod request;
 mod server;
 mod settings;
 mod sse;
+mod template;
 mod tied_child;
 
 pub use description::LlamaServerDescription;

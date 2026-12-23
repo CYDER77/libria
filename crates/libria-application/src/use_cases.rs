@@ -15,6 +15,7 @@
 //! it written; [`finish_reply`] saves it.
 
 mod check_remote_file;
+mod continue_reply;
 mod create_conversation;
 mod delete_conversation;
 mod discard_abandoned_downloads;
@@ -35,9 +36,11 @@ mod remove_local_model;
 mod rename_conversation;
 mod reply;
 mod search_models;
+mod set_thinking;
 mod submit_message;
 
 pub use check_remote_file::check_remote_file;
+pub use continue_reply::continue_reply;
 pub use create_conversation::create_conversation;
 pub use delete_conversation::delete_conversation;
 pub use discard_abandoned_downloads::{ABANDONED_AFTER, discard_abandoned_downloads};
@@ -58,4 +61,5 @@ pub use remove_local_model::remove_local_model;
 pub use rename_conversation::rename_conversation;
 pub use reply::{ReplyJob, WrittenReply, finish_reply, start_next_reply, write_reply};
 pub use search_models::search_models;
+pub use set_thinking::set_thinking;
 pub use submit_message::submit_message;

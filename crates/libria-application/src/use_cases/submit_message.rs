@@ -2,7 +2,7 @@ use libria_domain::ConversationId;
 
 use crate::ApplicationError;
 use crate::ports::{Clock, ConversationRepository, ReplyListener};
-use crate::queue::{GenerationQueue, GenerationState};
+use crate::queue::{GenerationQueue, GenerationState, Turn};
 
 /// Use case: the user sends a message in a conversation, and the model's
 /// reply waits its turn in `queue`.
@@ -27,7 +27,7 @@ pub fn submit_message<L: ReplyListener>(
     listener: L,
 ) {
     match save_message(queue, repository, clock, id, text) {
-        Ok(()) => queue.push(id, listener),
+        Ok(()) => queue.push(id, Turn::Reply, listener),
         Err(error) => listener.on_end(Err(error)),
     }
 }

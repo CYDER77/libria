@@ -8,18 +8,19 @@ mod support;
 
 use std::fs;
 use std::num::NonZeroU32;
-use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use libria_application::fakes::FakeSystemMemory;
-use libria_application::ports::{InferenceEngine, InferenceError, SystemMemory};
+use libria_application::ports::{
+    InferenceEngine, InferenceError, NextStep, StopReason, SystemMemory, ThinkingControls,
+};
 use libria_candle::{CandleEngine, CandleSettings};
 use libria_domain::{
-    GenerationParams, MaxTokens, MemoryShortage, Message, ModelDescriptor, Reason, Role, Seed,
-    Temperature,
+    GenerationParams, Interruption, MaxTokens, MemoryShortage, Message, ModelDescriptor, Reason,
+    Reply, ReplyPart, Role, Seed, Temperature,
 };
-use support::{TRAINED_CONTEXT, Writes, write_tiny_model};
+use support::{TRAINED_CONTEXT, Writes, write_tiny_model, write_tiny_model_with_template};
 use tempfile::TempDir;
 
 /// An engine on a computer with plenty of memory to spare.
@@ -51,14 +52,15 @@ fn generate(
     messages: &[Message],
     params: GenerationParams,
     stop_after: usize,
-) -> (Result<(), InferenceError>, Vec<String>) {
+) -> (Result<StopReason, InferenceError>, Vec<String>) {
     let mut chunks = Vec::new();
-    let outcome = engine.generate(messages, params, &mut |chunk: &str| {
+    let outcome = engine.generate(messages, params, &mut |part, chunk| {
+        assert_eq!(part, ReplyPart::Answer, "this model does not think");
         chunks.push(chunk.to_owned());
         if chunks.len() < stop_after {
-            ControlFlow::Continue(())
+            NextStep::GoOn
         } else {
-            ControlFlow::Break(())
+            NextStep::Stop
         }
     });
     (outcome, chunks)
@@ -79,7 +81,7 @@ fn a_model_writes_one_chunk_per_token_until_max_tokens() {
 
     let (outcome, chunks) = generate(&mut engine, &hello(), deterministic(5), usize::MAX);
 
-    assert_eq!(outcome, Ok(()));
+    assert_eq!(outcome, Ok(StopReason::MaxTokens));
     assert_eq!(chunks, ["a", "a", "a", "a", "a"]);
 }
 
@@ -91,19 +93,19 @@ fn a_reply_ends_when_the_model_writes_an_end_token() {
 
     let (outcome, chunks) = generate(&mut engine, &hello(), deterministic(5), usize::MAX);
 
-    assert_eq!(outcome, Ok(()));
+    assert_eq!(outcome, Ok(StopReason::Finished));
     assert_eq!(chunks, Vec::<String>::new());
 }
 
 #[test]
-fn a_reply_stops_as_soon_as_the_caller_says_break() {
+fn a_reply_stops_as_soon_as_the_caller_says_so() {
     let (_folder, model) = tiny_model(Writes::Letter('a'));
     let mut engine = engine();
     engine.load_model(&model).unwrap();
 
     let (outcome, chunks) = generate(&mut engine, &hello(), deterministic(50), 3);
 
-    assert_eq!(outcome, Ok(()));
+    assert_eq!(outcome, Ok(StopReason::Cancelled));
     assert_eq!(chunks.len(), 3);
 }
 
@@ -117,7 +119,7 @@ fn a_model_writes_the_same_reply_twice_in_a_row() {
     let first = generate(&mut engine, &hello(), deterministic(3), usize::MAX);
     let second = generate(&mut engine, &hello(), deterministic(3), usize::MAX);
 
-    assert_eq!(first, (Ok(()), vec!["b".to_owned(); 3]));
+    assert_eq!(first, (Ok(StopReason::MaxTokens), vec!["b".to_owned(); 3]));
     assert_eq!(second, first);
 }
 
@@ -148,7 +150,7 @@ fn a_reply_stops_when_the_context_window_is_full() {
 
     let (outcome, chunks) = generate(&mut engine, &messages, deterministic(200), usize::MAX);
 
-    assert_eq!(outcome, Ok(()));
+    assert_eq!(outcome, Ok(StopReason::FullContext(64)));
     assert_eq!(chunks.len(), TRAINED_CONTEXT - 39);
 }
 
@@ -165,6 +167,112 @@ fn a_smaller_context_window_than_the_model_s_is_kept() {
     let (_, chunks) = generate(&mut engine, &messages, deterministic(200), usize::MAX);
 
     assert_eq!(chunks.len(), 40 - 39);
+}
+
+/// The end of a template that has the model think, unless it is told not
+/// to, as Qwen3's and DeepSeek-R1's do together.
+const THINKER: &str = "{% for m in messages %}{{ m.reasoning_content }}{{ m.content }}{% endfor %}\
+     {% if enable_thinking is defined and enable_thinking is false %}{% else %}<think>\n{% endif %}";
+
+/// An engine with a tiny model of this template, which always writes 'a'.
+fn engine_with_template(template: &str) -> (TempDir, CandleEngine) {
+    let folder = TempDir::new().unwrap();
+    let path = folder.path().join("model");
+    let model = write_tiny_model_with_template(&path, Writes::Letter('a'), template);
+    let mut engine = engine();
+    engine.load_model(&model).unwrap();
+    (folder, engine)
+}
+
+/// The parts of a reply, and why it ended.
+fn reply_to(
+    engine: &mut CandleEngine,
+    messages: &[Message],
+    params: GenerationParams,
+) -> (Reply, StopReason) {
+    let mut reply = Reply::default();
+    let reason = engine.generate(messages, params, &mut |part, chunk| {
+        reply.add(part, chunk);
+        NextStep::GoOn
+    });
+    (reply, reason.unwrap())
+}
+
+#[test]
+fn a_model_thinks_unless_it_is_told_not_to() {
+    let (_folder, mut engine) = engine_with_template(THINKER);
+    let at_once = GenerationParams {
+        thinking: false,
+        ..deterministic(3)
+    };
+
+    let (thinking, _) = reply_to(&mut engine, &hello(), deterministic(3));
+    let (not_thinking, _) = reply_to(&mut engine, &hello(), at_once);
+
+    assert_eq!((&*thinking.reasoning, &*thinking.answer), ("aaa", ""));
+    assert_eq!(not_thinking, "aaa".into());
+}
+
+#[test]
+fn what_can_be_asked_of_the_model_is_what_its_template_obeys() {
+    let (_folder, thinker) = engine_with_template(THINKER);
+    let (_other, plain) = engine_with_template("{{ messages[0].content }}");
+
+    assert_eq!(
+        thinker.thinking_controls(),
+        ThinkingControls {
+            can_be_turned_off: true,
+            can_be_ended: false,
+        }
+    );
+    assert_eq!(plain.thinking_controls(), ThinkingControls::default());
+    assert_eq!(engine().thinking_controls(), ThinkingControls::default());
+}
+
+#[test]
+fn a_reply_that_goes_on_stays_in_the_part_it_was_cut_in() {
+    let (_folder, mut engine) = engine_with_template(THINKER);
+    let mut rest_of = |reasoning: &str, answer: &str| {
+        let start = Reply {
+            reasoning: reasoning.to_owned(),
+            answer: answer.to_owned(),
+        };
+        let cut = Message::reply(start, Some(Interruption::MaxTokens(3))).unwrap();
+        let messages = [hello().to_vec(), vec![cut]].concat();
+        reply_to(&mut engine, &messages, deterministic(2)).0
+    };
+
+    let in_its_reasoning = rest_of("aaa", "");
+    let in_its_answer = rest_of("aaa", "aa");
+
+    assert_eq!(in_its_reasoning.reasoning, "aa");
+    assert_eq!(in_its_reasoning.answer, "");
+    assert_eq!(in_its_answer, "aa".into());
+}
+
+#[test]
+fn an_earlier_reasoning_is_left_out_when_the_reply_would_lack_room() {
+    let (_folder, mut engine) = engine_with_template(THINKER);
+    let earlier = Reply {
+        reasoning: "r".repeat(40),
+        answer: "Hi".to_owned(),
+    };
+    let messages = [
+        hello().to_vec(),
+        vec![Message::reply(earlier, None).unwrap()],
+        hello().to_vec(),
+    ]
+    .concat();
+    // One token per byte: 5 + 40 + 2 + 5 + 8 = 60 of 64 with the reasoning,
+    // whatever the reply; 20 without.
+    let mut room_for = |max_tokens: u32| {
+        let (reply, reason) = reply_to(&mut engine, &messages, deterministic(max_tokens));
+        (reply.reasoning.len(), reason)
+    };
+
+    assert_eq!(room_for(4), (4, StopReason::MaxTokens));
+    assert_eq!(room_for(44), (44, StopReason::MaxTokens));
+    assert_eq!(room_for(45), (44, StopReason::FullContext(64)));
 }
 
 #[test]

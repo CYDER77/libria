@@ -72,25 +72,45 @@ against someone who can change both the folder and the app.
 
 | What happens | `InferenceError` | Model still loaded |
 |---|---|---|
-| The file is missing, not GGUF, a companion of a model (a vision projector), incomplete (a later part of a split model included), of an architecture that does not chat or that llama.cpp does not know, or without a chat template (checked before the server starts) | `ModelNotFound`, `UnsupportedFormat`, `CompanionFile`, `IncompleteModel`, `NotChatModel`, `UnsupportedArchitecture`, `MissingChatTemplate` | the one before |
+| The file is missing, or not GGUF | `ModelNotFound`, `UnsupportedFormat` | the one before |
+| Our checks refuse the model | `Unusable` with the reason, no details | the one before |
 | The engine's files are not the expected ones | `EngineFailure` | the one before |
-| The server refuses the model (exit status 1) | `EngineFailure` with its last log lines, or `UnsupportedChatTemplate` | none |
-| The server is not ready in time, or stops answering | `EngineTimedOut` | none, the server is stopped |
-| The server ends by a signal, or during or between replies | `EngineCrashed` with its last log lines | none |
+| The server ends before it is ready, its error lines saying why | `Unusable` with the reason and the details | none |
+| The same, its lines not understood | `EngineFailure` with the details, or `EngineCrashed` when it did not end by itself | none |
+| The server is not ready in time, or stops answering | `EngineTimedOut` with the details | none, the server is stopped |
+| The server ends during or between replies | `EngineCrashed` with the details | none |
 | The conversation does not fit | `ContextTooLong` | yes |
 | Any other failure of one reply | `EngineFailure` | yes |
 
-The checks made before the server starts read the file's header with
-[libria-gguf](../libria-gguf/README.md) and apply the domain's rule
-(`HeaderFacts::refusal`), the one the library applies to a file to import. A
-damaged header is left to the server, whose log says what is wrong with it.
+**Our checks** run before the server starts and before the model in use is
+let go (`check_model`, which `load_model` runs too):
+
+1. The file's header, read with [libria-gguf](../libria-gguf/README.md) and
+   judged by the domain's rule (`HeaderFacts::refusal`), the one the library
+   applies to a file to import: a companion of a model, an incomplete or a
+   damaged one, one that does not chat, an architecture or a tensor type
+   llama.cpp does not know, no chat template. A file cut in its last tensor
+   passes: only the engine knows how long that one is.
+2. The memory: the file and 512 tokens of conversation, against the memory
+   free in the computer and in its graphics cards together (`llama-server
+   --list-devices`), counting what the model in use will give back. Only a
+   model that clearly fits nowhere is refused; when a size is not known, the
+   model is let through. The list does not tell a graphics chip that shares
+   the computer's memory from a card with its own: there, part of the memory
+   counts twice.
+
+**The server's words** only complete them (`refusal.rs`): a few phrases,
+looked for in the lines it logs as errors (`E`), the others repeating what the
+model's file says. A new build may change them: `just test-model` checks the
+main ones, and one that is not understood is only a less precise error.
+
+**The details** are the engine's name and build, how it ended and its last 20
+lines, for a bug report: without the folders of the model and of the engine,
+nor any control character.
 
 The server's output goes to the app's log under the name `llama_server`,
 with its own levels (`RUST_LOG=llama_server=info`). It holds neither the
 conversations nor the key.
-
-One reason is recognised by the words of the log, `chat template parsing
-error`, which a new build may change: `just test-model` checks it.
 
 ## What the engine can run
 

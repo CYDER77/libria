@@ -27,8 +27,14 @@ pub mod value_type {
     pub const UINT64: u32 = 10;
 }
 
-/// The header of a GGUF file: metadata and tensor descriptions, with no
-/// tensor data after them.
+/// The number GGUF gives 32-bit floats among the types of tensors.
+const FLOAT32: u32 = 0;
+
+/// Where a tensor may start: at a multiple of this many bytes.
+const ALIGNMENT: u64 = 32;
+
+/// The header of a GGUF file: metadata and tensor descriptions. Its tensors
+/// take 32 bytes each, one after the other, as files align them.
 #[derive(Debug, Clone, Default)]
 pub struct GgufBytes {
     metadata: Vec<u8>,
@@ -49,6 +55,13 @@ impl GgufBytes {
         }
         if facts.holds_layers {
             header = header.tensor("blk.0.attn_q.weight");
+        }
+        for tensor_type in &facts.tensor_types {
+            header = header.tensor_of_type(&format!("extra.{tensor_type}"), *tensor_type);
+        }
+        if facts.least_file_bytes > 0 {
+            // Counted from the end of the header, so a little further.
+            header = header.tensor_at("extra.last", FLOAT32, facts.least_file_bytes);
         }
         match facts.form {
             CandidateForm::Companion => header.text("general.type", "mmproj"),
@@ -92,13 +105,23 @@ impl GgufBytes {
     }
 
     /// Describes a tensor of four 32-bit floats named `name`.
-    pub fn tensor(mut self, name: &str) -> Self {
-        const FLOAT32: u32 = 0;
+    pub fn tensor(self, name: &str) -> Self {
+        self.tensor_of_type(name, FLOAT32)
+    }
+
+    /// Describes a tensor of four numbers of the type GGUF gives the number
+    /// `tensor_type`.
+    pub fn tensor_of_type(self, name: &str, tensor_type: u32) -> Self {
+        let offset = ALIGNMENT * self.tensor_count;
+        self.tensor_at(name, tensor_type, offset)
+    }
+
+    /// The same, for a tensor that starts `offset` bytes after the first.
+    pub fn tensor_at(mut self, name: &str, tensor_type: u32, offset: u64) -> Self {
         push_string(&mut self.tensors, name);
         self.tensors.extend_from_slice(&1u32.to_le_bytes());
         self.tensors.extend_from_slice(&4u64.to_le_bytes());
-        self.tensors.extend_from_slice(&FLOAT32.to_le_bytes());
-        let offset = 16 * self.tensor_count;
+        self.tensors.extend_from_slice(&tensor_type.to_le_bytes());
         self.tensors.extend_from_slice(&offset.to_le_bytes());
         self.tensor_count += 1;
         self
@@ -112,6 +135,17 @@ impl GgufBytes {
         bytes.extend_from_slice(&self.metadata_count.to_le_bytes());
         bytes.extend_from_slice(&self.metadata);
         bytes.extend_from_slice(&self.tensors);
+        bytes
+    }
+
+    /// The bytes of a whole file: the header, then its tensors, all zeros.
+    pub fn build_file(&self) -> Vec<u8> {
+        let mut bytes = self.build();
+        let tensors = (ALIGNMENT * self.tensor_count) as usize;
+        bytes.resize(
+            bytes.len().next_multiple_of(ALIGNMENT as usize) + tensors,
+            0,
+        );
         bytes
     }
 }

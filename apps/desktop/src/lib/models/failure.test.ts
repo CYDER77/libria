@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 
-import type { DownloadFailure, ErrorCode } from '../api'
+import { failureOf, type DownloadFailure, type ErrorCode } from '../api'
 import { i18n } from '../i18n'
 import { en } from '../i18n/en'
 import { fr } from '../i18n/fr'
-import { failureMessage } from './failure'
+import { errorMessage, failureMessage } from './failure'
 
 const plain = (text: string) => text.replace(/\s/g, ' ')
 
@@ -50,4 +50,47 @@ describe('failureMessage', () => {
     i18n.locale = 'fr'
     expect(failureMessage(failure(code))).toBe(fr.errors[code])
   })
+})
+
+describe('errorMessage', () => {
+  it('says how much memory a model needs and how much is free', () => {
+    const tooLarge = failureOf({
+      code: 'not_enough_memory',
+      neededBytes: 28_800_000_000,
+      availableBytes: 12_100_000_000,
+    })
+
+    i18n.locale = 'fr'
+
+    expect(plain(errorMessage(tooLarge))).toBe(
+      'Pas assez de mémoire libre pour charger ce modèle : il lui faut au moins 28,8 Go et il y en a 12,1 Go. Fermez d’autres programmes, ou choisissez un modèle plus petit.',
+    )
+  })
+
+  it.each([
+    ['missing_model_file', 'tokenizer.json'],
+    ['unsupported_architecture', 'mamba'],
+    ['unsupported_quantization', '145'],
+  ] as const)('names what %s is about, in both languages', (code, name) => {
+    for (const locale of ['en', 'fr'] as const) {
+      i18n.locale = locale
+      expect(errorMessage(failureOf({ code, name }))).toContain(name)
+    }
+  })
+
+  it('points to the technical details when the engine gave some', () => {
+    const failed = failureOf({ code: 'engine_failure', details: 'invalid vector subscript' })
+
+    expect(errorMessage(failed)).toBe(en.models.loadFailed)
+    expect(errorMessage(failureOf('engine_failure'))).toBe(en.errors.engine_failure)
+  })
+
+  it.each(['not_enough_memory', 'missing_model_file', 'damaged_file', 'offline'] as const)(
+    'gives the message of %s when nothing more is known',
+    (code) => {
+      expect(errorMessage(failureOf(code))).toBe(en.errors[code])
+      i18n.locale = 'fr'
+      expect(errorMessage(failureOf(code))).toBe(fr.errors[code])
+    },
+  )
 })

@@ -20,10 +20,26 @@ const LAST_WORDS: Duration = Duration::from_secs(1);
 /// The name the server's lines have in the app's log, for `RUST_LOG`.
 const TARGET: &str = "llama_server";
 
+/// The end of what a server said.
+#[derive(Debug, Default)]
+pub(crate) struct LastLines {
+    /// Its last lines.
+    pub(crate) all: String,
+    /// Those of them it logged as errors.
+    pub(crate) errors: String,
+}
+
+/// A line kept.
+#[derive(Debug)]
+struct Line {
+    message: String,
+    is_error: bool,
+}
+
 /// The log of one server, read on a thread of its own until it ends.
 #[derive(Debug)]
 pub(crate) struct ServerLog {
-    last_lines: Arc<Mutex<VecDeque<String>>>,
+    last_lines: Arc<Mutex<VecDeque<Line>>>,
     reader: JoinHandle<()>,
 }
 
@@ -44,24 +60,36 @@ impl ServerLog {
 
     /// The last lines, once the log has ended or after a short while: what a
     /// server says as it ends may still be on its way.
-    pub(crate) fn last_lines(&self) -> String {
+    pub(crate) fn last_lines(&self) -> LastLines {
         let asked = Instant::now();
         while !self.reader.is_finished() && asked.elapsed() < LAST_WORDS {
             thread::sleep(Duration::from_millis(5));
         }
+        self.lines_so_far()
+    }
+
+    /// The last lines read, those of a server that goes on.
+    pub(crate) fn lines_so_far(&self) -> LastLines {
         let lines = lock(&self.last_lines);
-        Vec::from_iter(lines.iter().map(String::as_str)).join("\n")
+        let text = |lines: Vec<&Line>| {
+            let messages: Vec<&str> = lines.iter().map(|line| line.message.as_str()).collect();
+            messages.join("\n")
+        };
+        LastLines {
+            all: text(lines.iter().collect()),
+            errors: text(lines.iter().filter(|line| line.is_error).collect()),
+        }
     }
 }
 
 /// The lines kept, even if a thread failed while it held them: they are
 /// whole after each change.
-fn lock(lines: &Mutex<VecDeque<String>>) -> MutexGuard<'_, VecDeque<String>> {
+fn lock(lines: &Mutex<VecDeque<Line>>) -> MutexGuard<'_, VecDeque<Line>> {
     lines.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Reads `output` to its end.
-fn forward(output: impl Read, last_lines: &Mutex<VecDeque<String>>) {
+fn forward(output: impl Read, last_lines: &Mutex<VecDeque<Line>>) {
     let mut output = BufReader::new(output);
     let mut bytes = Vec::new();
     loop {
@@ -78,19 +106,19 @@ fn forward(output: impl Read, last_lines: &Mutex<VecDeque<String>>) {
         if line.is_empty() {
             continue;
         }
-        let message = emit(line);
+        let line = emit(line);
         let mut kept = lock(last_lines);
         if kept.len() == KEPT_LINES {
             kept.pop_front();
         }
-        kept.push_back(message.to_owned());
+        kept.push_back(line);
     }
 }
 
 /// Writes a line of the server in the app's log, and gives it without the
 /// time and the level it starts with, `0.00.376.556 I `, which the app's
 /// log has of its own.
-fn emit(line: &str) -> &str {
+fn emit(line: &str) -> Line {
     let (level, message) = split_level(line).unwrap_or(("I", line));
     match level {
         "E" => tracing::error!(target: TARGET, "{message}"),
@@ -98,7 +126,10 @@ fn emit(line: &str) -> &str {
         "D" => tracing::debug!(target: TARGET, "{message}"),
         _ => tracing::info!(target: TARGET, "{message}"),
     }
-    message
+    Line {
+        message: message.to_owned(),
+        is_error: level == "E",
+    }
 }
 
 /// The level and the message of a line, or `None` for a line that does not
@@ -152,7 +183,7 @@ mod tests {
 
     /// Follows `output` to its end; what the app's log shows, and the lines
     /// kept.
-    fn follow(output: &str) -> (Vec<String>, String) {
+    fn follow(output: &str) -> (Vec<String>, LastLines) {
         let captured = Captured::default();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(Level::TRACE)
@@ -195,20 +226,36 @@ mod tests {
 
         let (_, last_lines) = follow(&output);
 
-        let kept: Vec<&str> = last_lines.lines().collect();
+        let kept: Vec<&str> = last_lines.all.lines().collect();
         assert_eq!(kept.len(), KEPT_LINES);
         assert_eq!(kept.first(), Some(&"line 11"));
         assert_eq!(kept.last(), Some(&"line 30"));
     }
 
     #[test]
+    fn the_errors_are_told_from_the_other_lines() {
+        let (_, last_lines) = follow(
+            "0.00.007.152 I load_model: general.name = E for effort\n\
+             0.00.212.943 E load_model: tensor not found\n\
+             a line without a level\n\
+             0.01.000.000 E server_run_i: exiting\n",
+        );
+
+        assert_eq!(
+            last_lines.errors,
+            "load_model: tensor not found\nserver_run_i: exiting"
+        );
+        assert_eq!(last_lines.all.lines().count(), 4);
+    }
+
+    #[test]
     fn a_line_that_is_not_text_or_never_ends_is_still_read() {
         let captured = ServerLog::follow(io::Cursor::new(b"caf\xe9\n".to_vec())).unwrap();
-        assert_eq!(captured.last_lines(), "caf\u{FFFD}");
+        assert_eq!(captured.last_lines().all, "caf\u{FFFD}");
 
         let endless = io::repeat(b'x').take(3 * LONGEST_LINE);
         let captured = ServerLog::follow(endless).unwrap();
-        assert_eq!(captured.last_lines().lines().count(), 3);
+        assert_eq!(captured.last_lines().all.lines().count(), 3);
     }
 
     #[test]
@@ -220,7 +267,7 @@ mod tests {
         let asked = Instant::now();
         let last_lines = log.last_lines();
 
-        assert_eq!(last_lines, "still running");
+        assert_eq!(last_lines.all, "still running");
         assert!(asked.elapsed() < Duration::from_secs(5));
         drop(server);
     }

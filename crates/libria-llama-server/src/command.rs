@@ -82,6 +82,16 @@ pub(crate) fn judge_template(
     command
 }
 
+/// Has the server list the graphics cards it would use, then exit.
+pub(crate) fn list_devices(
+    program: &ServerProgram,
+    inherited: impl Iterator<Item = (OsString, OsString)>,
+) -> Command {
+    let mut command = base(program, inherited);
+    command.arg("--list-devices");
+    command
+}
+
 /// The program, in the user's environment without what would change how
 /// llama.cpp runs: each of its options can also be given by a variable.
 fn base(program: &ServerProgram, inherited: impl Iterator<Item = (OsString, OsString)>) -> Command {

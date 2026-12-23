@@ -12,38 +12,32 @@ use crate::capabilities::abilities;
 /// llama.cpp knows.
 ///
 /// Called before the server is started, because the server gives its
-/// reasons only in its log, and crashes on some files instead of refusing
-/// them. What the header does not tell is left to the server.
-pub(crate) fn check_gguf_file(path: &Path) -> Result<(), InferenceError> {
+/// reasons only in its log, crashes on some files instead of refusing them,
+/// and needs the memory of the model loaded before. What the header does not
+/// tell is left to the server.
+pub(crate) fn check_gguf_file(path: &Path) -> Result<CheckedFile, InferenceError> {
     let mut file = File::open(path).map_err(|_| InferenceError::ModelNotFound)?;
     // A folder opens on Linux, but cannot be read.
-    match header(&mut file).map_err(|_| InferenceError::ModelNotFound)? {
-        Header::Read(facts) => check_header(&facts),
-        Header::NotGguf => Err(InferenceError::UnsupportedFormat),
-        // The server says what is wrong with it when it loads the file.
-        Header::Damaged => Ok(()),
+    let facts = match header(&mut file).map_err(|_| InferenceError::ModelNotFound)? {
+        Header::Read(facts) => facts,
+        Header::NotGguf => return Err(InferenceError::UnsupportedFormat),
+        Header::Damaged => return Err(Reason::DamagedFile.into()),
+    };
+    let metadata = file.metadata().map_err(|_| InferenceError::ModelNotFound)?;
+    let bytes = metadata.len();
+    match facts.refusal(&abilities(), bytes) {
+        Some(reason) => Err(reason.into()),
+        None => Ok(CheckedFile { facts, bytes }),
     }
 }
 
-/// Refuses what the header proves that llama.cpp cannot chat with.
-fn check_header(facts: &HeaderFacts) -> Result<(), InferenceError> {
-    let Some(reason) = facts.refusal(&abilities()) else {
-        return Ok(());
-    };
-    Err(match reason {
-        Reason::CompanionFile => InferenceError::CompanionFile,
-        Reason::SplitModel | Reason::MissingFiles => InferenceError::IncompleteModel,
-        Reason::NotChatModel(name) => InferenceError::NotChatModel(name),
-        Reason::UnknownArchitecture(name) => InferenceError::UnsupportedArchitecture(name),
-        Reason::NoChatTemplate => InferenceError::MissingChatTemplate,
-        Reason::UnsupportedChatTemplate => InferenceError::UnsupportedChatTemplate,
-        // A header proves none of these: named so that a new reason is
-        // given its error on purpose.
-        Reason::UnsupportedQuantization(_)
-        | Reason::UnknownTensorType(_)
-        | Reason::Gated
-        | Reason::TooLarge => InferenceError::EngineFailure(format!("{reason:?}")),
-    })
+/// A model's file that nothing in its header speaks against.
+#[derive(Debug)]
+pub(crate) struct CheckedFile {
+    /// What its header says.
+    pub(crate) facts: HeaderFacts,
+    /// Its size.
+    pub(crate) bytes: u64,
 }
 
 /// What was found at the start of a file.
@@ -106,17 +100,17 @@ mod tests {
     fn check_bytes(bytes: &[u8]) -> Result<(), InferenceError> {
         let file = NamedTempFile::new().unwrap();
         std::fs::write(file.path(), bytes).unwrap();
-        check_gguf_file(file.path())
+        check_gguf_file(file.path()).map(drop)
     }
 
     fn check(header: &GgufBytes) -> Result<(), InferenceError> {
-        check_bytes(&header.build())
+        check_bytes(&header.build_file())
     }
 
     #[test]
     fn a_missing_file_is_not_found() {
         assert_eq!(
-            check_gguf_file(Path::new("/no/such/model.gguf")),
+            check_gguf_file(Path::new("/no/such/model.gguf")).map(drop),
             Err(InferenceError::ModelNotFound)
         );
     }
@@ -124,7 +118,7 @@ mod tests {
     #[test]
     fn a_folder_is_not_a_readable_model_file() {
         assert_eq!(
-            check_gguf_file(&std::env::temp_dir()),
+            check_gguf_file(&std::env::temp_dir()).map(drop),
             Err(InferenceError::ModelNotFound)
         );
     }
@@ -141,9 +135,36 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_header_is_left_to_the_server_which_says_what_is_wrong() {
+    fn a_damaged_header_is_refused_as_such() {
         for start in [&b"GGUF\x03\x00\x00\x00"[..], b"GGUF\0\0\0\0"] {
-            assert_eq!(check_bytes(start), Ok(()), "{start:?}");
+            assert_eq!(
+                check_bytes(start),
+                Err(Reason::DamagedFile.into()),
+                "{start:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_cut_before_its_last_tensor_is_refused_as_damaged() {
+        let model = chat_model("qwen2").build_file();
+
+        assert_eq!(
+            check_bytes(&model[..model.len() - 64]),
+            Err(Reason::DamagedFile.into())
+        );
+    }
+
+    #[test]
+    fn weights_of_a_type_llama_cpp_does_not_know_are_refused() {
+        // 31 was given up and 100 never given; 145 is beyond the last one.
+        for unknown in [31, 100, 145] {
+            let exotic = chat_model("qwen2").tensor_of_type("blk.1.attn_q.weight", unknown);
+
+            assert_eq!(
+                check(&exotic),
+                Err(Reason::UnknownTensorType(unknown.to_string()).into())
+            );
         }
     }
 
@@ -163,7 +184,7 @@ mod tests {
             .u32("qwen2.block_count", 2)
             .tensor("blk.1.attn_q.weight");
 
-        assert_eq!(check(&head), Err(InferenceError::IncompleteModel));
+        assert_eq!(check(&head), Err(Reason::MissingFiles(None).into()));
     }
 
     #[test]
@@ -176,7 +197,7 @@ mod tests {
             .tensor("blk.2.attn_q.weight");
 
         assert_eq!(check(&first), Ok(()));
-        assert_eq!(check(&later), Err(InferenceError::IncompleteModel));
+        assert_eq!(check(&later), Err(Reason::MissingFiles(None).into()));
     }
 
     #[test]
@@ -188,7 +209,7 @@ mod tests {
             .tensor("per_layer_token_embd.weight");
 
         for companion in [model("clip"), projector, embeddings] {
-            assert_eq!(check(&companion), Err(InferenceError::CompanionFile));
+            assert_eq!(check(&companion), Err(Reason::CompanionFile.into()));
         }
     }
 
@@ -197,13 +218,11 @@ mod tests {
         // gpt-oss's eagle3 draft head crashes the server.
         assert_eq!(
             check(&chat_model("eagle3")),
-            Err(InferenceError::NotChatModel("eagle3".to_owned()))
+            Err(Reason::NotChatModel("eagle3".to_owned()).into())
         );
         assert_eq!(
             check(&chat_model("strata-ple")),
-            Err(InferenceError::UnsupportedArchitecture(
-                "strata-ple".to_owned()
-            ))
+            Err(Reason::UnknownArchitecture("strata-ple".to_owned()).into())
         );
     }
 
@@ -211,9 +230,6 @@ mod tests {
     fn a_model_without_a_chat_template_is_refused() {
         // The server would lay the conversation out as ChatML, which the
         // model may never have seen.
-        assert_eq!(
-            check(&model("qwen2")),
-            Err(InferenceError::MissingChatTemplate)
-        );
+        assert_eq!(check(&model("qwen2")), Err(Reason::NoChatTemplate.into()));
     }
 }

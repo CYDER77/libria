@@ -20,8 +20,8 @@ use crate::startup::StartupReport;
 use crate::views::{parse_id, parse_key};
 use crate::{
     Catalogue, ChatWorker, ConversationSummaryView, ConversationView, DownloadRequestView,
-    DownloadView, ErrorCode, FormatView, LocalModelView, RepositoryFilesView, SearchPageView,
-    StartupProblemView,
+    DownloadView, ErrorCode, FormatView, LoadFailureView, LocalModelView, ModelFailureView,
+    RepositoryFilesView, SearchPageView, StartupProblemView,
 };
 
 /// Resolves with why the app opened without its conversations, or `null`
@@ -40,15 +40,19 @@ pub fn startup_problem(report: State<'_, StartupReport>) -> Option<StartupProble
 pub async fn import_model(
     path: PathBuf,
     worker: State<'_, ChatWorker>,
-) -> Result<LocalModelView, ErrorCode> {
+) -> Result<LocalModelView, ModelFailureView> {
     let worker = worker.inner().clone();
     in_blocking_pool(move || worker.import_model(path)).await
 }
 
 /// Loads the model of the library whose file or folder is at `path` in
-/// place of the current model. Resolves once the model is loaded.
+/// place of the current model. Resolves once the model is loaded; the
+/// failure says whether the current one stays loaded.
 #[tauri::command]
-pub async fn load_model(path: PathBuf, worker: State<'_, ChatWorker>) -> Result<(), ErrorCode> {
+pub async fn load_model(
+    path: PathBuf,
+    worker: State<'_, ChatWorker>,
+) -> Result<(), LoadFailureView> {
     let worker = worker.inner().clone();
     in_blocking_pool(move || worker.load_model(path)).await
 }
@@ -241,9 +245,13 @@ pub async fn stop_generation(
 /// Runs `call`, which waits for the worker, on Tauri's thread pool for
 /// blocking work, so that it holds up neither the window nor the async
 /// tasks that serve the other commands.
-async fn in_blocking_pool<T: Send + 'static>(
-    call: impl FnOnce() -> Result<T, ErrorCode> + Send + 'static,
-) -> Result<T, ErrorCode> {
+async fn in_blocking_pool<T, E>(
+    call: impl FnOnce() -> Result<T, E> + Send + 'static,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<ErrorCode> + Send + 'static,
+{
     // Joining fails only if `call` panicked, which is a bug.
     spawn_blocking(call)
         .await

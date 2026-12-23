@@ -1,8 +1,9 @@
-// Why a download failed, in the UI's language. Most failures have a fixed
-// message (`errors` in lib/i18n); two say more when the worker gave the
-// numbers: the disk space missing, and how long Hugging Face asked to wait.
+// Why a download, a load or an import failed, in the UI's language. Most
+// failures have a fixed message (`errors` in lib/i18n); some say more when
+// the worker told it: the space or memory missing, how long Hugging Face
+// asked to wait, what a model is made of.
 
-import type { DownloadFailure } from '../api'
+import type { DownloadFailure, Failure } from '../api'
 import { i18n } from '../i18n'
 import { formatBytes, formatDuration } from './format'
 
@@ -22,6 +23,37 @@ export function failureMessage({
   }
   if (code === 'rate_limited' && retryAfterSeconds !== null) {
     return m.models.rateLimitedFor(formatDuration(retryAfterSeconds, locale))
+  }
+  return m.errors[code]
+}
+
+/** The message telling the user why what they asked failed, and what to do. */
+export function errorMessage({
+  code,
+  name,
+  neededBytes,
+  availableBytes,
+  details,
+}: Failure): string {
+  const { m, locale } = i18n
+  if (code === 'not_enough_memory' && neededBytes !== null && availableBytes !== null) {
+    return m.models.notEnoughMemory(
+      formatBytes(neededBytes, locale),
+      formatBytes(availableBytes, locale),
+    )
+  }
+  if (code === 'engine_failure' && details !== null) {
+    return m.models.loadFailed
+  }
+  if (name !== null) {
+    switch (code) {
+      case 'missing_model_file':
+        return m.models.missingFile(name)
+      case 'unsupported_architecture':
+        return m.models.unsupportedArchitecture(name)
+      case 'unsupported_quantization':
+        return m.models.unsupportedQuantization(name)
+    }
   }
   return m.errors[code]
 }

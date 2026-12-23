@@ -16,10 +16,12 @@ export const ERROR_CODES = [
   'model_not_found',
   'unsupported_format',
   'incomplete_model',
+  'damaged_file',
   'companion_file',
   'not_chat_model',
   'missing_model_file',
   'unsupported_architecture',
+  'unsupported_quantization',
   'not_enough_memory',
   'no_model_loaded',
   'context_too_long',
@@ -82,6 +84,31 @@ export type ModelOrigin =
       licence: string | null
     }
   | { kind: 'imported' }
+
+/**
+ * Why something the user asked failed: its code, and for a model that was
+ * refused what the worker told more. Mirrors `ModelFailureView`.
+ */
+export interface Failure {
+  code: ErrorCode
+  /**
+   * What the reason names, if anything: the file missing from a model's
+   * folder, its architecture, or the form of its weights.
+   */
+  name: string | null
+  /** For too little memory: the least the model needs, in bytes, when known. */
+  neededBytes: number | null
+  /** For too little memory: the bytes free, when known. */
+  availableBytes: number | null
+  /** What the engine said when it failed: technical, in English, for bug reports. */
+  details: string | null
+}
+
+/** Why a model did not load, and what became of the one before. Mirrors `LoadFailureView`. */
+export interface LoadFailure extends Failure {
+  /** Whether the model loaded before still is. */
+  modelKept: boolean
+}
 
 /** A model of the library: a GGUF file or a safetensors folder. Mirrors `LocalModelView`. */
 export interface LocalModelView {
@@ -305,15 +332,50 @@ function isErrorCode(value: unknown): value is ErrorCode {
 }
 
 /**
- * The code a failed command rejected with. Anything else (an IPC failure,
- * a bug) is logged and reported as `internal`.
+ * The code a failed command rejected with: alone, or as the `code` of a
+ * failure that says more, as those of a model do. Anything else (an IPC
+ * failure, a bug) is logged and reported as `internal`.
  */
 export function errorCode(rejection: unknown): ErrorCode {
-  if (isErrorCode(rejection)) {
-    return rejection
+  const code =
+    typeof rejection === 'object' && rejection !== null && 'code' in rejection
+      ? rejection.code
+      : rejection
+  if (isErrorCode(code)) {
+    return code
   }
   console.error('unexpected command failure', rejection)
   return 'internal'
+}
+
+/** The failure a command rejected with: a code alone says nothing more. */
+export function failureOf(rejection: unknown): Failure {
+  const { name, neededBytes, availableBytes, details } = told<Failure>(rejection)
+  return {
+    code: errorCode(rejection),
+    name: name ?? null,
+    neededBytes: neededBytes ?? null,
+    availableBytes: availableBytes ?? null,
+    details: details ?? null,
+  }
+}
+
+/** The same for `loadModel`: unless the worker says so, no model is kept. */
+export function loadFailureOf(rejection: unknown): LoadFailure {
+  return {
+    ...failureOf(rejection),
+    modelKept: told<LoadFailure>(rejection).modelKept ?? false,
+  }
+}
+
+/** The fields of a rejection that comes from the worker; none for any other. */
+function told<T extends Failure>(rejection: unknown): Partial<T> {
+  const fromWorker =
+    typeof rejection === 'object' &&
+    rejection !== null &&
+    'code' in rejection &&
+    isErrorCode(rejection.code)
+  return fromWorker ? (rejection as Partial<T>) : {}
 }
 
 /** Why the app opened without its conversations, or null when it has them. */
@@ -323,13 +385,14 @@ export function startupProblem(): Promise<StartupProblem | null> {
 
 /**
  * Adds the GGUF file, or the safetensors model's folder, at `path` to the
- * library where it is, without copying it; resolves with its entry.
+ * library where it is, without copying it; resolves with its entry, or
+ * rejects with a `Failure`.
  */
 export function importModel(path: string): Promise<LocalModelView> {
   return invoke('import_model', { path })
 }
 
-/** Loads the model of the library at `path`; resolves once it is loaded. */
+/** Loads the model of the library at `path`; resolves once it is loaded, or rejects with a `LoadFailure`. */
 export function loadModel(path: string): Promise<void> {
   return invoke('load_model', { path })
 }

@@ -20,7 +20,7 @@ use libria_application::contract::inference_engine::{CONTEXT_WINDOW_TOKENS, Engi
 use libria_application::fakes::FakeSystemMemory;
 use libria_application::ports::{InferenceEngine, InferenceError};
 use libria_candle::{CandleEngine, CandleSettings};
-use libria_domain::{ModelDescriptor, ModelFormat};
+use libria_domain::{MemoryShortage, ModelDescriptor, ModelFormat, Reason};
 use support::{Writes, safetensors_model, write_tiny_model};
 use tempfile::TempDir;
 
@@ -111,7 +111,11 @@ fn the_memory_a_real_model_needs_is_about_its_weights_in_f16() {
 
     let refused = engine.load_model(&model);
 
-    let Err(InferenceError::NotEnoughMemory { needed_bytes, .. }) = refused else {
+    let Err(InferenceError::Unusable {
+        reason: Reason::TooLarge(Some(MemoryShortage { needed_bytes, .. })),
+        ..
+    }) = refused
+    else {
         panic!("expected a refusal for lack of memory, got {refused:?}");
     };
     assert!(

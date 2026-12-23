@@ -38,7 +38,7 @@ pub use error::DomainError;
 pub use generation::{GenerationParams, MaxTokens, Seed, Temperature, TopP};
 pub use header::HeaderFacts;
 pub use local_model::{LocalModel, ModelOrigin};
-pub use memory_fit::{MemoryFit, estimate_memory_fit, estimate_memory_needed};
+pub use memory_fit::{MemoryFit, MemoryShortage, estimate_memory_fit, estimate_memory_needed};
 pub use message::{Message, Role};
 pub use model::{ModelDescriptor, ModelFormat};
 pub use model_file::{ModelFile, RemoteFile};

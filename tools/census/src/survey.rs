@@ -344,6 +344,7 @@ mod tests {
 
     fn engine(format: ModelFormat, architectures: &[&str]) -> FakeEngineDescription {
         FakeEngineDescription::new(EngineAbilities {
+            tensor_type_numbers: Vec::new(),
             format,
             engine: "fake".to_owned(),
             chat_architectures: architectures

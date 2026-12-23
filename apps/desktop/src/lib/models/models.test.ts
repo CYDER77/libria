@@ -106,7 +106,7 @@ describe('the library', () => {
 
   it('reports a refused import', async () => {
     await started()
-    backend.importFailure = 'unsupported_format'
+    backend.importFailure = { code: 'unsupported_format' }
 
     await models.importFile()
 

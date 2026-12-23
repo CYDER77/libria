@@ -70,6 +70,16 @@ export const fr: Messages = {
       `Pas assez de place sur le disque : il faut ${needed} libres et il en reste ${available}. Libérez de la place, ou retirez des modèles dont vous ne vous servez plus.`,
     rateLimitedFor: (wait) =>
       `Hugging Face limite les requêtes pour l’instant. Réessayez dans ${wait}.`,
+    notEnoughMemory: (needed, available) =>
+      `Pas assez de mémoire libre pour charger ce modèle : il lui faut au moins ${needed} et il y en a ${available}. Fermez d’autres programmes, ou choisissez un modèle plus petit.`,
+    missingFile: (name) =>
+      `Il manque le fichier ${name} dans le dossier de ce modèle. Téléchargez à nouveau le modèle.`,
+    unsupportedArchitecture: (name) =>
+      `LibrIA ne sait pas encore faire tourner ce type de modèle : son architecture (${name}) n’est pas prise en charge.`,
+    unsupportedQuantization: (name) =>
+      `LibrIA ne sait pas lire les poids de ce modèle : leur forme (type ${name}) est inconnue du moteur. Choisissez une autre version du modèle.`,
+    loadFailed:
+      'Le moteur n’a pas pu charger ce modèle. Les détails techniques disent ce qu’il a rencontré.',
     search: 'Chercher sur Hugging Face',
     searchPlaceholder: 'Nom du modèle : qwen, llama, mistral…',
     formatFilter: 'Format',
@@ -202,6 +212,7 @@ export const fr: Messages = {
   },
   common: {
     dismiss: 'Fermer',
+    technicalDetails: 'Détails techniques',
   },
   errors: {
     empty_message: 'Écrivez quelque chose avant d’envoyer.',
@@ -212,12 +223,15 @@ export const fr: Messages = {
       'Ce fichier ne contient qu’une partie d’un modèle et ne peut pas discuter seul. Choisissez le fichier principal du modèle.',
     companion_file:
       'Ce fichier accompagne un modèle (un projecteur de vision, par exemple) et ne peut pas discuter seul. Choisissez le fichier principal du modèle.',
+    damaged_file: 'Le fichier du modèle est abîmé ou incomplet. Téléchargez-le à nouveau.',
     not_chat_model:
       'Ce modèle ne discute pas : il est d’un autre genre, comme un modèle d’embeddings ou de synthèse vocale. Choisissez un modèle « chat » (instruct).',
     missing_model_file:
       'Il manque un fichier dans le dossier de ce modèle. Son nom est dans les journaux : téléchargez à nouveau le modèle.',
     unsupported_architecture:
       'LibrIA ne sait pas encore faire tourner ce type de modèle (son architecture n’est pas prise en charge).',
+    unsupported_quantization:
+      'LibrIA ne sait pas lire les poids de ce modèle : leur forme est inconnue du moteur. Choisissez une autre version du modèle.',
     not_enough_memory:
       'Pas assez de mémoire libre pour charger ce modèle. Fermez d’autres programmes, ou choisissez un modèle plus petit.',
     no_model_loaded: 'Choisissez d’abord un modèle.',

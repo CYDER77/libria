@@ -90,7 +90,7 @@ fn template_fact(engine: &dyn EngineDescription, template: &CatalogTemplate) -> 
 #[cfg(test)]
 mod tests {
     use libria_domain::{
-        EngineAbilities, MissingFact, ModelFormat, Reason, Sha256, Verdict, Warning,
+        EngineAbilities, MemoryShortage, MissingFact, ModelFormat, Reason, Sha256, Verdict, Warning,
     };
 
     use super::*;
@@ -119,6 +119,7 @@ mod tests {
             chat_architectures: vec!["qwen2".to_owned(), "qwen35".to_owned()],
             not_chat_architectures: vec!["clip".to_owned()],
             tensor_types: vec!["Q4_K".to_owned()],
+            tensor_type_numbers: vec![12],
             quantization_methods: Vec::new(),
         })
     }
@@ -239,16 +240,14 @@ mod tests {
             judge_repository(&llama(), &memory, &files, &unknown_type)[0].verdict,
             Verdict::Unusable(Reason::UnknownTensorType("Q1_9".to_owned()))
         );
-        assert_eq!(
-            judge_repository(
-                &llama(),
-                &FakeSystemMemory::with_available(GIB),
-                &files,
-                &qwen()
-            )[0]
-            .verdict,
-            Verdict::Unusable(Reason::TooLarge)
-        );
+        let memory = FakeSystemMemory::with_available(GIB);
+        assert!(matches!(
+            judge_repository(&llama(), &memory, &files, &qwen())[0].verdict,
+            Verdict::Unusable(Reason::TooLarge(Some(MemoryShortage {
+                available_bytes: GIB,
+                ..
+            })))
+        ));
         assert_eq!(
             judge_repository(&llama(), &FakeSystemMemory::unknown(), &files, &qwen())[0].verdict,
             Verdict::Usable

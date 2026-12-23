@@ -4,10 +4,10 @@ use std::path::Path;
 
 use libria_application::ports::{LibraryError, ModelLibrary};
 use libria_domain::{
-    EngineAbilities, HeaderFacts, LocalModel, ModelFormat, ModelOrigin, ModelPackage,
+    EngineAbilities, HeaderFacts, LocalModel, ModelFormat, ModelOrigin, ModelPackage, Reason,
     RemotePackage, RepositoryId, Timestamp,
 };
-use libria_gguf::{HeaderReading, read_header};
+use libria_gguf::{GgufError, HeaderReading, read_header};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::database;
@@ -224,7 +224,7 @@ fn check_model_file(path: &Path, gguf_engine: &EngineAbilities) -> Result<u64, L
     if !metadata.is_file() {
         return Err(LibraryError::FileNotFound);
     }
-    match gguf_header(&mut file)?.refusal(gguf_engine) {
+    match gguf_header(&mut file)?.refusal(gguf_engine, metadata.len()) {
         Some(reason) => Err(LibraryError::Unusable(reason)),
         None => Ok(metadata.len()),
     }
@@ -237,6 +237,7 @@ const FIRST_PIECE: u64 = 1024 * 1024;
 /// What the header of the GGUF file `file` says, read from its start a
 /// piece at a time: how long a header is, only reading it tells.
 fn gguf_header(file: &mut File) -> Result<HeaderFacts, LibraryError> {
+    const SIGNATURE_LENGTH: usize = 4;
     let mut start = Vec::new();
     let mut wanted = FIRST_PIECE;
     loop {
@@ -250,9 +251,14 @@ fn gguf_header(file: &mut File) -> Result<HeaderFacts, LibraryError> {
             Ok(HeaderReading::MoreNeeded(more)) if read > 0 => {
                 wanted = more.max(start.len() as u64);
             }
-            // The file ended before its header did, or it is no GGUF file.
-            Ok(HeaderReading::MoreNeeded(_)) | Err(_) => {
+            Err(GgufError::NotGguf) => return Err(LibraryError::UnsupportedFormat),
+            Ok(HeaderReading::MoreNeeded(_)) if start.len() < SIGNATURE_LENGTH => {
                 return Err(LibraryError::UnsupportedFormat);
+            }
+            // The file ended before its header did, or the header makes no
+            // sense.
+            Ok(HeaderReading::MoreNeeded(_)) | Err(_) => {
+                return Err(LibraryError::Unusable(Reason::DamagedFile));
             }
         }
     }

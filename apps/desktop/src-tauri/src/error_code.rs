@@ -27,6 +27,8 @@ pub enum ErrorCode {
     /// The file holds only part of a model, such as a multi-token
     /// prediction head, and cannot chat on its own.
     IncompleteModel,
+    /// The model's file is damaged or was cut short.
+    DamagedFile,
     /// The file goes with a model, such as a vision projector, and is none
     /// itself.
     CompanionFile,
@@ -39,6 +41,9 @@ pub enum ErrorCode {
     /// The model belongs to a family of networks the engine cannot run;
     /// its name goes to the logs.
     UnsupportedArchitecture,
+    /// The model's weights are compressed, or hold numbers of a type, that
+    /// the engine cannot read.
+    UnsupportedQuantization,
     /// The computer has too little memory to spare for the model.
     NotEnoughMemory,
     /// A reply was asked for before any model was loaded.
@@ -125,24 +130,14 @@ pub(crate) fn code_of(error: ApplicationError) -> ErrorCode {
         ApplicationError::Inference(InferenceError::EngineTimedOut(details)) => {
             tracing::error!("inference engine did not answer in time: {details}");
         }
-        ApplicationError::Inference(InferenceError::MissingModelFile(file)) => {
-            tracing::warn!("the model's folder lacks {file}");
+        // `Debug` writes the names a file gives with their control characters
+        // escaped.
+        ApplicationError::Inference(InferenceError::Unusable { reason, details }) => {
+            let details = details.as_deref().unwrap_or("refused before it was loaded");
+            tracing::warn!("the model cannot be run, {reason:?}: {details}");
         }
-        ApplicationError::Inference(InferenceError::UnsupportedArchitecture(name))
-        | ApplicationError::Library(LibraryError::Unusable(Reason::UnknownArchitecture(name))) => {
-            tracing::warn!("model architecture {name:?} is not supported");
-        }
-        ApplicationError::Inference(InferenceError::NotChatModel(name))
-        | ApplicationError::Library(LibraryError::Unusable(Reason::NotChatModel(name))) => {
-            tracing::warn!("model architecture {name:?} is not that of a chat model");
-        }
-        ApplicationError::Inference(InferenceError::NotEnoughMemory {
-            needed_bytes,
-            available_bytes,
-        }) => {
-            tracing::warn!(
-                "the model needs {needed_bytes} bytes of memory, {available_bytes} are free"
-            );
+        ApplicationError::Library(LibraryError::Unusable(reason)) => {
+            tracing::warn!("the model cannot be run, {reason:?}: not imported");
         }
         ApplicationError::Repository(RepositoryError::StorageFailure(details)) => {
             tracing::error!("conversation storage failure: {details}");
@@ -255,22 +250,24 @@ impl From<LibraryError> for ErrorCode {
     }
 }
 
-/// A model refused as it is imported has the code it would have as it is
-/// loaded: the user meets the same problem.
+/// One code per kind of reason, wherever a model is refused: as it is
+/// imported or as it is loaded, the user meets the same problem.
 impl From<Reason> for ErrorCode {
     fn from(reason: Reason) -> Self {
         match reason {
             Reason::CompanionFile => Self::CompanionFile,
-            Reason::SplitModel | Reason::MissingFiles => Self::IncompleteModel,
+            Reason::SplitModel | Reason::MissingFiles(None) => Self::IncompleteModel,
+            Reason::MissingFiles(Some(_)) => Self::MissingModelFile,
+            Reason::DamagedFile => Self::DamagedFile,
             Reason::NotChatModel(_) => Self::NotChatModel,
             Reason::UnknownArchitecture(_) => Self::UnsupportedArchitecture,
+            Reason::UnsupportedQuantization(_) | Reason::UnknownTensorType(_) => {
+                Self::UnsupportedQuantization
+            }
             Reason::NoChatTemplate => Self::MissingChatTemplate,
             Reason::UnsupportedChatTemplate => Self::UnsupportedChatTemplate,
-            // The header of a file to import proves none of these.
-            Reason::UnsupportedQuantization(_)
-            | Reason::UnknownTensorType(_)
-            | Reason::Gated
-            | Reason::TooLarge => Self::Internal,
+            Reason::Gated => Self::AccessDenied,
+            Reason::TooLarge(_) => Self::NotEnoughMemory,
         }
     }
 }
@@ -308,16 +305,9 @@ impl From<InferenceError> for ErrorCode {
         match error {
             InferenceError::ModelNotFound => Self::ModelNotFound,
             InferenceError::UnsupportedFormat => Self::UnsupportedFormat,
-            InferenceError::IncompleteModel => Self::IncompleteModel,
-            InferenceError::CompanionFile => Self::CompanionFile,
-            InferenceError::NotChatModel(_) => Self::NotChatModel,
-            InferenceError::MissingModelFile(_) => Self::MissingModelFile,
-            InferenceError::UnsupportedArchitecture(_) => Self::UnsupportedArchitecture,
-            InferenceError::NotEnoughMemory { .. } => Self::NotEnoughMemory,
+            InferenceError::Unusable { reason, .. } => reason.into(),
             InferenceError::NoModelLoaded => Self::NoModelLoaded,
             InferenceError::ContextTooLong => Self::ContextTooLong,
-            InferenceError::MissingChatTemplate => Self::MissingChatTemplate,
-            InferenceError::UnsupportedChatTemplate => Self::UnsupportedChatTemplate,
             // To the user, an engine that crashed or went silent has failed.
             InferenceError::EngineCrashed(_)
             | InferenceError::EngineTimedOut(_)
@@ -330,12 +320,14 @@ impl From<InferenceError> for ErrorCode {
 mod tests {
     use std::time::Duration;
 
+    use libria_domain::MemoryShortage;
+
     use super::*;
     use crate::logging::capture::log_of;
 
     #[test]
     fn the_details_a_code_drops_are_logged_first() {
-        let cases: [(ApplicationError, ErrorCode, &str); 15] = [
+        let cases: [(ApplicationError, ErrorCode, &str); 16] = [
             (
                 InferenceError::EngineFailure("out of memory".to_owned()).into(),
                 ErrorCode::EngineFailure,
@@ -352,17 +344,18 @@ mod tests {
                 "silent for 60 s",
             ),
             (
-                InferenceError::MissingModelFile("tokenizer.json".to_owned()).into(),
+                InferenceError::from(Reason::MissingFiles(Some("tokenizer.json".to_owned())))
+                    .into(),
                 ErrorCode::MissingModelFile,
                 "tokenizer.json",
             ),
             (
-                InferenceError::UnsupportedArchitecture("mamba".to_owned()).into(),
+                InferenceError::from(Reason::UnknownArchitecture("mamba".to_owned())).into(),
                 ErrorCode::UnsupportedArchitecture,
                 "mamba",
             ),
             (
-                InferenceError::NotChatModel("eagle3".to_owned()).into(),
+                InferenceError::from(Reason::NotChatModel("eagle3".to_owned())).into(),
                 ErrorCode::NotChatModel,
                 "eagle3",
             ),
@@ -377,13 +370,22 @@ mod tests {
                 "eagle3",
             ),
             (
-                InferenceError::NotEnoughMemory {
+                InferenceError::from(Reason::TooLarge(Some(MemoryShortage {
                     needed_bytes: 16_000_000_000,
                     available_bytes: 9_000_000_000,
-                }
+                })))
                 .into(),
                 ErrorCode::NotEnoughMemory,
                 "16000000000",
+            ),
+            (
+                InferenceError::Unusable {
+                    reason: Reason::DamagedFile,
+                    details: Some("data is not within the file bounds".to_owned()),
+                }
+                .into(),
+                ErrorCode::DamagedFile,
+                "data is not within the file bounds",
             ),
             (
                 RepositoryError::StorageFailure("disk full".to_owned()).into(),
@@ -461,32 +463,12 @@ mod tests {
                 ErrorCode::UnsupportedFormat,
             ),
             (
-                InferenceError::IncompleteModel.into(),
-                ErrorCode::IncompleteModel,
-            ),
-            (
-                InferenceError::CompanionFile.into(),
-                ErrorCode::CompanionFile,
-            ),
-            (
-                InferenceError::NotChatModel("bert".to_owned()).into(),
-                ErrorCode::NotChatModel,
-            ),
-            (
                 InferenceError::NoModelLoaded.into(),
                 ErrorCode::NoModelLoaded,
             ),
             (
                 InferenceError::ContextTooLong.into(),
                 ErrorCode::ContextTooLong,
-            ),
-            (
-                InferenceError::MissingChatTemplate.into(),
-                ErrorCode::MissingChatTemplate,
-            ),
-            (
-                InferenceError::UnsupportedChatTemplate.into(),
-                ErrorCode::UnsupportedChatTemplate,
             ),
             (
                 InferenceError::EngineFailure("out of memory".to_owned()).into(),
@@ -499,22 +481,6 @@ mod tests {
             (
                 InferenceError::EngineTimedOut("silent for 60 s".to_owned()).into(),
                 ErrorCode::EngineFailure,
-            ),
-            (
-                InferenceError::MissingModelFile("config.json".to_owned()).into(),
-                ErrorCode::MissingModelFile,
-            ),
-            (
-                InferenceError::UnsupportedArchitecture("mamba".to_owned()).into(),
-                ErrorCode::UnsupportedArchitecture,
-            ),
-            (
-                InferenceError::NotEnoughMemory {
-                    needed_bytes: 2,
-                    available_bytes: 1,
-                }
-                .into(),
-                ErrorCode::NotEnoughMemory,
             ),
             (ApplicationError::EmptyReply, ErrorCode::EmptyReply),
             (ApplicationError::ReplyPending, ErrorCode::Busy),
@@ -587,26 +553,6 @@ mod tests {
                 ErrorCode::UnsupportedFormat,
             ),
             (
-                LibraryError::Unusable(Reason::CompanionFile).into(),
-                ErrorCode::CompanionFile,
-            ),
-            (
-                LibraryError::Unusable(Reason::MissingFiles).into(),
-                ErrorCode::IncompleteModel,
-            ),
-            (
-                LibraryError::Unusable(Reason::NotChatModel("bert".to_owned())).into(),
-                ErrorCode::NotChatModel,
-            ),
-            (
-                LibraryError::Unusable(Reason::UnknownArchitecture("mamba".to_owned())).into(),
-                ErrorCode::UnsupportedArchitecture,
-            ),
-            (
-                LibraryError::Unusable(Reason::NoChatTemplate).into(),
-                ErrorCode::MissingChatTemplate,
-            ),
-            (
                 LibraryError::Storage("disk full".to_owned()).into(),
                 ErrorCode::LibraryFailure,
             ),
@@ -634,6 +580,51 @@ mod tests {
     }
 
     #[test]
+    fn a_reason_has_the_same_code_when_a_model_is_imported_and_when_it_is_loaded() {
+        let name = || "some name".to_owned();
+        let cases = [
+            (Reason::CompanionFile, ErrorCode::CompanionFile),
+            (Reason::SplitModel, ErrorCode::IncompleteModel),
+            (Reason::MissingFiles(None), ErrorCode::IncompleteModel),
+            (
+                Reason::MissingFiles(Some(name())),
+                ErrorCode::MissingModelFile,
+            ),
+            (Reason::DamagedFile, ErrorCode::DamagedFile),
+            (Reason::NotChatModel(name()), ErrorCode::NotChatModel),
+            (
+                Reason::UnknownArchitecture(name()),
+                ErrorCode::UnsupportedArchitecture,
+            ),
+            (
+                Reason::UnsupportedQuantization(name()),
+                ErrorCode::UnsupportedQuantization,
+            ),
+            (
+                Reason::UnknownTensorType(name()),
+                ErrorCode::UnsupportedQuantization,
+            ),
+            (Reason::NoChatTemplate, ErrorCode::MissingChatTemplate),
+            (
+                Reason::UnsupportedChatTemplate,
+                ErrorCode::UnsupportedChatTemplate,
+            ),
+            (Reason::Gated, ErrorCode::AccessDenied),
+            (Reason::TooLarge(None), ErrorCode::NotEnoughMemory),
+        ];
+
+        for (reason, code) in cases {
+            let imported = LibraryError::Unusable(reason.clone());
+            let loaded = InferenceError::Unusable {
+                reason,
+                details: None,
+            };
+            assert_eq!(ErrorCode::from(imported), code, "{loaded:?}");
+            assert_eq!(ErrorCode::from(loaded.clone()), code, "{loaded:?}");
+        }
+    }
+
+    #[test]
     fn codes_cross_to_the_frontend_as_their_snake_case_names() {
         let cases = [
             (ErrorCode::EmptyMessage, "empty_message"),
@@ -643,6 +634,11 @@ mod tests {
             (ErrorCode::IncompleteModel, "incomplete_model"),
             (ErrorCode::CompanionFile, "companion_file"),
             (ErrorCode::NotChatModel, "not_chat_model"),
+            (ErrorCode::DamagedFile, "damaged_file"),
+            (
+                ErrorCode::UnsupportedQuantization,
+                "unsupported_quantization",
+            ),
             (ErrorCode::NoModelLoaded, "no_model_loaded"),
             (ErrorCode::ContextTooLong, "context_too_long"),
             (ErrorCode::MissingChatTemplate, "missing_chat_template"),
@@ -685,16 +681,18 @@ mod tests {
     }
 
     /// Every code, in declaration order.
-    const EVERY_CODE: [ErrorCode; 38] = [
+    const EVERY_CODE: [ErrorCode; 40] = [
         ErrorCode::EmptyMessage,
         ErrorCode::InvalidModelPath,
         ErrorCode::ModelNotFound,
         ErrorCode::UnsupportedFormat,
         ErrorCode::IncompleteModel,
+        ErrorCode::DamagedFile,
         ErrorCode::CompanionFile,
         ErrorCode::NotChatModel,
         ErrorCode::MissingModelFile,
         ErrorCode::UnsupportedArchitecture,
+        ErrorCode::UnsupportedQuantization,
         ErrorCode::NotEnoughMemory,
         ErrorCode::NoModelLoaded,
         ErrorCode::ContextTooLong,
@@ -736,10 +734,12 @@ mod tests {
             | ErrorCode::ModelNotFound
             | ErrorCode::UnsupportedFormat
             | ErrorCode::IncompleteModel
+            | ErrorCode::DamagedFile
             | ErrorCode::CompanionFile
             | ErrorCode::NotChatModel
             | ErrorCode::MissingModelFile
             | ErrorCode::UnsupportedArchitecture
+            | ErrorCode::UnsupportedQuantization
             | ErrorCode::NotEnoughMemory
             | ErrorCode::NoModelLoaded
             | ErrorCode::ContextTooLong

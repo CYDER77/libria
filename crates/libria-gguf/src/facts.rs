@@ -1,6 +1,6 @@
 //! What a header's values say of the model.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use libria_domain::{CandidateForm, ChatTemplate, HeaderFacts};
 
@@ -14,7 +14,19 @@ pub(crate) struct Values<'prefix> {
     layers: HashSet<u64>,
     /// Whether a tensor belongs to a layer, whatever comes before "blk".
     any_layer: bool,
+    /// The types of the tensors, as GGUF numbers them.
+    tensor_types: BTreeSet<u32>,
+    /// Where the last tensor starts, counted from the first one; `None`
+    /// without tensors.
+    last_tensor: Option<u64>,
 }
+
+/// Where a file may start a tensor when it does not say: at a multiple of
+/// this many bytes.
+const DEFAULT_ALIGNMENT: u64 = 32;
+
+/// The bytes of a number that llama.cpp keeps of a conversation: 16 bits.
+const KEPT_NUMBER_BYTES: u64 = 2;
 
 impl<'prefix> Values<'prefix> {
     pub(crate) fn text(&mut self, key: &'prefix [u8], value: &'prefix [u8]) {
@@ -25,10 +37,13 @@ impl<'prefix> Values<'prefix> {
         self.integers.insert(key, value);
     }
 
-    /// Takes note of the tensor `name`: each layer's tensors are named
-    /// "blk.<number>.…", or "enc.blk.…" and "dec.blk.…" in the models that
-    /// have two kinds of them.
-    pub(crate) fn tensor(&mut self, name: &[u8]) {
+    /// Takes note of the tensor `name`, of the type GGUF numbers
+    /// `tensor_type`, which starts `offset` bytes after the first one. Each
+    /// layer's tensors are named "blk.<number>.…", or "enc.blk.…" and
+    /// "dec.blk.…" in the models that have two kinds of them.
+    pub(crate) fn tensor(&mut self, name: &[u8], tensor_type: u32, offset: u64) {
+        self.tensor_types.insert(tensor_type);
+        self.last_tensor = self.last_tensor.max(Some(offset));
         self.any_layer |= name.split(|byte| *byte == b'.').any(|part| part == b"blk");
         let layer: Option<u64> = name
             .strip_prefix(b"blk.")
@@ -37,13 +52,20 @@ impl<'prefix> Values<'prefix> {
         self.layers.extend(layer);
     }
 
-    /// What the values say of the model.
-    pub(crate) fn facts(&self) -> HeaderFacts {
+    /// What the values, read in a header of `header_bytes` bytes, say of
+    /// the model.
+    pub(crate) fn facts(&self, header_bytes: u64) -> HeaderFacts {
         let architecture = self.text_at("general.architecture");
         HeaderFacts {
             form: self.form(architecture.as_deref()),
+            bytes_per_token: architecture
+                .as_deref()
+                .and_then(|architecture| self.bytes_per_token(architecture))
+                .unwrap_or(0),
             architecture,
             holds_layers: self.any_layer || self.is_split(),
+            tensor_types: self.tensor_types.iter().copied().collect(),
+            least_file_bytes: self.least_file_bytes(header_bytes),
             chat_template: self
                 .text_at("tokenizer.chat_template")
                 .map(ChatTemplate::new),
@@ -98,6 +120,41 @@ impl<'prefix> Values<'prefix> {
         !self.layers.is_empty()
             && (0..layers.saturating_sub(prediction_layers))
                 .any(|layer| !self.layers.contains(&layer))
+    }
+
+    /// The fewest bytes of a file with this header: the tensors start after
+    /// it, at the first multiple of the file's alignment. How long the last
+    /// one is, only its type tells, which the engine knows.
+    fn least_file_bytes(&self, header_bytes: u64) -> u64 {
+        let Some(last_tensor) = self.last_tensor else {
+            return header_bytes;
+        };
+        let alignment = self
+            .integer_at("general.alignment")
+            .filter(|alignment| *alignment > 0)
+            .unwrap_or(DEFAULT_ALIGNMENT);
+        header_bytes
+            .div_ceil(alignment)
+            .saturating_mul(alignment)
+            .saturating_add(last_tensor)
+    }
+
+    /// The memory a token of the conversation takes: in each layer, a key
+    /// and a value for each head that has its own. `None` when the header
+    /// does not tell, or counts the heads of each layer apart, as when some
+    /// layers keep nothing.
+    fn bytes_per_token(&self, architecture: &str) -> Option<u64> {
+        let of = |key: &str| self.integer_at(&format!("{architecture}.{key}"));
+        let heads = of("attention.head_count_kv")?;
+        let width = || of("embedding_length")?.checked_div(of("attention.head_count")?);
+        let key = of("attention.key_length").or_else(width)?;
+        let value = of("attention.value_length").or_else(width)?;
+        Some(
+            of("block_count")?
+                .saturating_mul(heads)
+                .saturating_mul(key.saturating_add(value))
+                .saturating_mul(KEPT_NUMBER_BYTES),
+        )
     }
 
     /// The text stored under `key`, its bytes that are not UTF-8 replaced.
@@ -195,6 +252,94 @@ mod tests {
         assert!(!facts(&embeddings).holds_layers);
         assert!(!facts(&lookalike).holds_layers);
         assert!(facts(&model(4, 0, 0..4)).holds_layers);
+    }
+
+    #[test]
+    fn the_types_of_the_weights_are_given_once_each() {
+        let model = GgufBytes::default()
+            .tensor_of_type("a", 145)
+            .tensor_of_type("b", 12)
+            .tensor_of_type("c", 145)
+            .tensor_of_type("d", 0);
+
+        assert_eq!(facts(&model).tensor_types, [0, 12, 145]);
+    }
+
+    #[test]
+    fn a_file_reaches_at_least_to_where_its_last_tensor_starts() {
+        // Not always the last one described.
+        let model = GgufBytes::default()
+            .tensor_at("a", 0, 0)
+            .tensor_at("b", 0, 4_096)
+            .tensor_at("c", 0, 1_024);
+        let header = model.build().len() as u64;
+
+        let least = facts(&model).least_file_bytes;
+
+        assert_eq!(least, header.next_multiple_of(32) + 4_096);
+        // The file may align its tensors otherwise.
+        let model = model.u32("general.alignment", 4_096);
+        assert_eq!(facts(&model).least_file_bytes, 2 * 4_096);
+        // Nonsense is no reason to fail.
+        let model = GgufBytes::default()
+            .u32("general.alignment", 0)
+            .tensor_at("a", 0, u64::MAX);
+        assert_eq!(facts(&model).least_file_bytes, u64::MAX);
+    }
+
+    #[test]
+    fn a_file_without_tensors_ends_with_its_header_at_the_soonest() {
+        let header = GgufBytes::default().text("general.architecture", "qwen2");
+
+        let least = facts(&header).least_file_bytes;
+
+        assert_eq!(least, header.build().len() as u64);
+    }
+
+    /// The values of Qwen2.5 0.5B that tell the memory of a conversation.
+    fn sized() -> GgufBytes {
+        GgufBytes::default()
+            .text("general.architecture", "qwen2")
+            .u32("qwen2.block_count", 24)
+            .u32("qwen2.embedding_length", 896)
+            .u32("qwen2.attention.head_count", 14)
+            .u32("qwen2.attention.head_count_kv", 2)
+    }
+
+    #[test]
+    fn a_token_takes_a_key_and_a_value_of_16_bits_per_layer() {
+        // 24 layers of 2 heads of 64 numbers, twice, on 2 bytes each.
+        assert_eq!(facts(&sized()).bytes_per_token, 24 * 2 * 64 * 2 * 2);
+
+        // Gemma's heads are not a share of the model's width.
+        let wide = sized()
+            .u32("qwen2.attention.key_length", 256)
+            .u32("qwen2.attention.value_length", 128);
+        assert_eq!(facts(&wide).bytes_per_token, 24 * 2 * (256 + 128) * 2);
+    }
+
+    #[test]
+    fn the_memory_of_a_token_is_not_guessed_from_a_header_that_does_not_tell_it() {
+        let no_heads = GgufBytes::default()
+            .text("general.architecture", "mamba")
+            .u32("mamba.block_count", 24)
+            .u32("mamba.embedding_length", 896);
+        // Some layers of this one keep nothing: one count per layer.
+        let mut counts = 4u32.to_le_bytes().to_vec();
+        counts.extend_from_slice(&2u64.to_le_bytes());
+        counts.extend_from_slice(&[0, 0, 0, 0, 8, 0, 0, 0]);
+        let per_layer = GgufBytes::default()
+            .text("general.architecture", "lfm2")
+            .u32("lfm2.block_count", 2)
+            .u32("lfm2.embedding_length", 1_024)
+            .u32("lfm2.attention.head_count", 16)
+            .value("lfm2.attention.head_count_kv", 9, &counts);
+        let no_architecture = GgufBytes::default().u32("qwen2.block_count", 24);
+        let absurd = sized().u32("qwen2.attention.head_count", 0);
+
+        for header in [no_heads, per_layer, no_architecture, absurd] {
+            assert_eq!(facts(&header).bytes_per_token, 0, "{header:?}");
+        }
     }
 
     #[test]

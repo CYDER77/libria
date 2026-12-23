@@ -1,10 +1,14 @@
+use std::fmt;
 use std::ops::ControlFlow;
 
-use libria_application::ports::{InferenceEngine, InferenceError};
-use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat};
+use libria_application::ports::{InferenceEngine, InferenceError, SystemMemory};
+use libria_domain::{
+    GenerationParams, MemoryShortage, Message, ModelDescriptor, ModelFormat, Reason,
+};
 
+use crate::model_file::{CheckedFile, check_gguf_file};
 use crate::server::Server;
-use crate::{LlamaServerSettings, ServerProgram, model_file};
+use crate::{LlamaServerSettings, ServerProgram, devices};
 
 /// Runs GGUF models with llama-server, llama.cpp's own HTTP server, in a
 /// process apart: the adapter behind the application's [`InferenceEngine`]
@@ -14,10 +18,10 @@ use crate::{LlamaServerSettings, ServerProgram, model_file};
 /// replaced, when the engine is dropped, and with the app, however the app
 /// ends. On Linux it also ends with the thread that loaded the model, so a
 /// model must be loaded on a thread that lasts as long as it is used.
-#[derive(Debug)]
 pub struct LlamaServerEngine {
     program: ServerProgram,
     settings: LlamaServerSettings,
+    memory: Box<dyn SystemMemory + Send>,
     loaded: Option<LoadedModel>,
 }
 
@@ -25,39 +29,105 @@ pub struct LlamaServerEngine {
 #[derive(Debug)]
 struct LoadedModel {
     descriptor: ModelDescriptor,
+    /// About how much memory it takes.
+    held_bytes: u64,
     server: Server,
 }
 
 impl LlamaServerEngine {
     /// An engine with no model loaded yet, which will run `program` for
-    /// each model it loads.
-    pub fn new(program: ServerProgram, settings: LlamaServerSettings) -> Self {
+    /// each model it loads, and ask `memory` how much the computer has to
+    /// spare before loading one.
+    pub fn new(
+        program: ServerProgram,
+        settings: LlamaServerSettings,
+        memory: Box<dyn SystemMemory + Send>,
+    ) -> Self {
         Self {
             program,
             settings,
+            memory,
             loaded: None,
         }
     }
 }
 
-impl InferenceEngine for LlamaServerEngine {
-    /// Starts a server with the model. The model's file and the server's
-    /// own files are checked first, so that a wrong path, or a model in
-    /// another format, keeps the current model loaded. Then the current
-    /// server is stopped before the new one starts, so the two never take
-    /// memory at the same time: if loading fails, no model is loaded.
-    fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), InferenceError> {
-        match model.format() {
-            ModelFormat::Gguf => model_file::check_gguf_file(model.path())?,
+impl LlamaServerEngine {
+    /// The model's file, once nothing is found against it: what its header
+    /// says, the server's own files, and the memory it needs, compared with
+    /// what will be free once this engine's model and `freed_bytes` more are
+    /// given back.
+    fn checked(
+        &self,
+        model: &ModelDescriptor,
+        freed_bytes: u64,
+    ) -> Result<CheckedFile, InferenceError> {
+        let file = match model.format() {
+            ModelFormat::Gguf => check_gguf_file(model.path())?,
             ModelFormat::Safetensors => return Err(InferenceError::UnsupportedFormat),
-        }
+        };
         self.program
             .verify()
             .map_err(|error| InferenceError::EngineFailure(error.to_string()))?;
+        match self.shortage(&file, freed_bytes.saturating_add(self.held_bytes())) {
+            Some(shortage) => Err(Reason::TooLarge(Some(shortage)).into()),
+            None => Ok(file),
+        }
+    }
+
+    /// By how much the model of `file` clearly fits nowhere: llama.cpp
+    /// spreads a model over the graphics cards and the computer's memory.
+    /// `None` when it may fit, or when it is not known how much is free.
+    fn shortage(&self, file: &CheckedFile, freed_bytes: u64) -> Option<MemoryShortage> {
+        let missing_in = |free: u64| file.facts.memory_shortage(file.bytes, free);
+        let free = self.memory.available_bytes()?.saturating_add(freed_bytes);
+        missing_in(free)?;
+        // Asked last, as it takes the server a fifth of a second.
+        let on_cards = devices::free_memory(&self.program)?;
+        missing_in(free.saturating_add(on_cards))
+    }
+
+    /// About how much memory the model of `file` takes once loaded.
+    fn memory_taken_by(&self, file: &CheckedFile) -> u64 {
+        let context_tokens = u64::from(self.settings.context_size.get());
+        let conversation = file.facts.bytes_per_token.saturating_mul(context_tokens);
+        file.bytes.saturating_add(conversation)
+    }
+}
+
+impl fmt::Debug for LlamaServerEngine {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LlamaServerEngine")
+            .field("program", &self.program)
+            .field("settings", &self.settings)
+            .field("loaded", &self.loaded)
+            .finish_non_exhaustive()
+    }
+}
+
+impl InferenceEngine for LlamaServerEngine {
+    fn check_model(&self, model: &ModelDescriptor, freed_bytes: u64) -> Result<(), InferenceError> {
+        self.checked(model, freed_bytes).map(drop)
+    }
+
+    /// The size of the model's file and of a conversation that fills the
+    /// context window.
+    fn held_bytes(&self) -> u64 {
+        self.loaded.as_ref().map_or(0, |loaded| loaded.held_bytes)
+    }
+
+    /// Starts a server with the model, once checked: a refusal by these
+    /// checks keeps the current model loaded. Then the current server is
+    /// stopped before the new one starts, so the two never take memory at
+    /// the same time: if loading fails, no model is loaded.
+    fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), InferenceError> {
+        let file = self.checked(model, 0)?;
         self.loaded = None;
         self.loaded = Some(LoadedModel {
             server: Server::start(&self.program, model.path(), self.settings)?,
             descriptor: model.clone(),
+            held_bytes: self.memory_taken_by(&file),
         });
         Ok(())
     }

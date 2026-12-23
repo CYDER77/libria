@@ -12,19 +12,6 @@ Most models downloaded by 2026-12-03 did not work: the
 gives each reason, and the [prompts](#prompts) section has a task
 prompt for each item, in the suggested order.
 
-- **Say why a model was refused: what the header does not tell.** Since
-  task 4b.4 the header, read before the server starts, tells a companion, a
-  part of a model, a model that does not chat, an unknown architecture and
-  a missing chat template, each with an error of its own, at import as at
-  load. What is left reaches the user as `engine_failure`, the server's
-  last log lines being in the log: a quantization ggml does not know, a
-  damaged file, a lack of memory (diagnosis, point 6). The load of the
-  vocabulary only, planned to tell an unknown architecture, is not needed:
-  the architectures the server knows are listed in
-  `engines/llama-server-capabilities.toml`. Approach for the
-  quantization: read the tensors' types in `libria-gguf` (task 4b.6) and
-  compare them with that list. For the memory: check it before the load,
-  as `libria-candle` does.
 - **Read a GGUF file's header from the hub before downloading it.**
   Discover lists only the repositories that write text, and marks one
   by the architecture the hub read in its files (`gguf.architecture`).
@@ -165,11 +152,6 @@ them; the spike that backs it is on the `spike/safetensors` branch
 
 ## Desktop app
 
-- **A failed load can hide a model that is still loaded.** When the
-  engine's pre-check refuses a file (`ModelNotFound`,
-  `UnsupportedFormat`), the previous model stays loaded, yet the screen
-  shows "no model loaded" (`ChatSession`'s load failure path). The
-  screen could keep showing the previous model in that case.
 - **An installer.** `bundle.active` is `false` in `tauri.conf.json`, so
   the app is built from source and run from `target/release`.
 - **Move to Tauri 2.13** once `tauri-plugin-dialog` uses version 0.19 of
@@ -204,7 +186,11 @@ of point 1 are refused with their reason as they are imported or loaded,
 and since task 4b.5 Discover no longer offers them;
 those of point 2 load and answer; those of point 3, whose header names no
 architecture, are refused as no chat model; the model of point 5 answers
-a simple question, its own template being used. Points 4 and 6 stand.
+a simple question, its own template being used. Since task 4b.5 the files
+of point 6 are refused with their reason too, before the server starts:
+the "Gyro" ones for their tensor types, the table of embeddings as a
+companion file, and a model that cannot fit with the memory it needs.
+Point 4 stands.
 
 1. **Vision projectors offered as models.** Six `mmproj-….gguf` files
    (5.8 GB: five of Qwen3.8-Flash-Next, one of Inkling 2) are the image
@@ -268,37 +254,7 @@ Task prompts for the model-support items, ready to paste, in the
 suggested order. They rely on CLAUDE.md for the method and the
 definition of done. Remove a prompt along with its item.
 
-### 1. Say why a model was refused
-
-```text
-Task: when llama-server refuses a model the header check let through,
-tell the user why instead of the generic `engine_failure` (ROADMAP.md,
-item "Say why a model was refused", diagnosis point 6).
-
-Context: the header tells most reasons before the server starts
-(libria-gguf, `HeaderFacts::refusal`). What is left ends the server with
-exit status 1, its reason only in its log, whose last lines
-`EngineFailure` carries:
-- tensor types ggml does not know: numbers 145 to 149 in the "Gyro"
-  files. `engines/llama-server-capabilities.toml` lists the names and
-  numbers the pinned build knows; libria-gguf skips the types today
-  (task 4b.6 reads them, `Reason::UnknownTensorType` exists);
-- a damaged or truncated file;
-- not enough memory.
-
-Wanted: an error of its own for each case that can be told without
-matching the words of the log, which change with the build; `ErrorCode`s,
-English and French messages, tests first with headers built by
-`GgufBytes` (libria-gguf's `test-support`).
-
-Ask me before coding: how to estimate the memory a GGUF model needs
-(the domain's `estimate_memory_fit` and what `libria-candle` does before
-a load are the precedents); whether to refuse, or only warn.
-Out of scope: checks before download (item "Read a GGUF file's
-header").
-```
-
-### 2. Tell the model's reasoning from its answer
+### 1. Tell the model's reasoning from its answer
 
 ```text
 Task: show a reasoning model's thinking apart from its answer, and
@@ -343,7 +299,7 @@ finished one", "Editable generation settings" (which could let the user
 turn thinking off: the server passes `enable_thinking` to the template).
 ```
 
-### 3. Flag coarse quantizations
+### 2. Flag coarse quantizations
 
 ```text
 Task: in a repository's file list, help the user avoid quantizations
@@ -368,7 +324,7 @@ Ask me before coding: the levels and their names; whether Unsloth's
 nothing fits.
 ```
 
-### 4. Download models split into several files
+### 3. Download models split into several files
 
 ```text
 Task: download a model split into several files (ROADMAP.md, item

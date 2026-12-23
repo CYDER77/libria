@@ -13,9 +13,11 @@ import type {
   DownloadRequest,
   DownloadView,
   ErrorCode,
+  Failure,
   FileChoice,
   GenerationState,
   GenerationStateChange,
+  LoadFailure,
   LocalModelView,
   MessageView,
   ModelFormat,
@@ -166,9 +168,12 @@ function keyOf(repository: string, file: string): string {
   return `${repository}/${file}`
 }
 
+/** What a failure says when there is nothing more to say than its code. */
+const CODE_ONLY = { name: null, neededBytes: null, availableBytes: null, details: null }
+
 interface Pending {
   resolve: () => void
-  reject: (code: ErrorCode | Error) => void
+  reject: (failure: ErrorCode | LoadFailure | Error) => void
 }
 
 function pending(): { promise: Promise<void>; control: Pending } {
@@ -220,8 +225,8 @@ export class FakeBackend implements Backend {
   folderAnswer: string | null = '/home/user/models/Qwen2.5-0.5B-Instruct'
   /** Every path it was asked to import, oldest first. */
   readonly imports: string[] = []
-  /** When set, every import is refused with this code. */
-  importFailure: ErrorCode | null = null
+  /** When set, every import is refused with it. */
+  importFailure: (Partial<Failure> & { code: ErrorCode }) | null = null
   /** Every path it was asked to load, oldest first. */
   readonly loads: string[] = []
   /** How many conversations it was asked to start. */
@@ -329,7 +334,7 @@ export class FakeBackend implements Backend {
   importModel(path: string): Promise<LocalModelView> {
     this.imports.push(path)
     if (this.importFailure !== null) {
-      return Promise.reject(this.importFailure)
+      return Promise.reject({ ...CODE_ONLY, ...this.importFailure })
     }
     const model = this.library.find((entry) => entry.path === path) ?? importedModel(path)
     if (!this.library.includes(model)) {
@@ -351,9 +356,12 @@ export class FakeBackend implements Backend {
     this.#load = null
   }
 
-  /** Ends the pending load with `code`, as a Tauri command rejects. */
-  failLoading(code: ErrorCode): void {
-    this.#load?.reject(code)
+  /**
+   * Ends the pending load with `code`, and with `more` as the worker tells
+   * it: unless it says otherwise, no model is loaded any more.
+   */
+  failLoading(code: ErrorCode, more: Partial<LoadFailure> = {}): void {
+    this.#load?.reject({ ...CODE_ONLY, modelKept: false, ...more, code })
     this.#load = null
   }
 

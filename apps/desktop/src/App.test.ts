@@ -62,6 +62,17 @@ describe('choosing a model', () => {
     expect(screen.getByRole('button', { name: en.model.change })).toBeDefined()
   })
 
+  it('gives the technical details of a failed load to copy for a bug report', async () => {
+    renderApp()
+    await chooseTheModel()
+    backend.failLoading('incomplete_model', { details: 'tensor not found' })
+
+    await userEvent.click(await screen.findByText(en.common.technicalDetails))
+    await userEvent.click(within(screen.getByRole('alert')).getByRole('button', { name: en.code.copy }))
+
+    expect(backend.copied).toEqual(['tensor not found'])
+  })
+
   it('translates the reason a model could not be loaded, and lets it be dismissed', async () => {
     renderApp()
     await chooseTheModel()

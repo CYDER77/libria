@@ -25,9 +25,11 @@
     onUse: (model: LocalModelView) => void
     /** Asks to confirm the removal of `model`. */
     onRemove: (model: LocalModelView) => void
+    /** Puts text on the clipboard. */
+    onCopy: (text: string) => Promise<void>
   }
 
-  let { models, model, canChooseModel, onUse, onRemove }: Props = $props()
+  let { models, model, canChooseModel, onUse, onRemove, onCopy }: Props = $props()
 
   const m = $derived(i18n.m.models)
   const loadedPath = $derived(model.status === 'none' ? null : model.path)
@@ -56,8 +58,8 @@
     </button>
   </div>
 
-  {#if models.error !== null}
-    <ErrorBanner code={models.error} onDismiss={() => models.dismissError()} />
+  {#if models.failure !== null}
+    <ErrorBanner failure={models.failure} onDismiss={() => models.dismissError()} {onCopy} />
   {/if}
 
   {#if models.downloads.length > 0}

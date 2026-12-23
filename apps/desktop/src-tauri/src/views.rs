@@ -5,18 +5,22 @@
 
 use libria_application::ApplicationError;
 use libria_application::downloads::{Download, DownloadKey, DownloadState};
-use libria_application::ports::{CatalogError, ConversationSummary, DownloadError, Page};
+use libria_application::ports::{
+    CatalogError, ConversationSummary, DownloadError, InferenceError, LibraryError, Page,
+};
 use libria_application::queue::{GenerationState, StateChange};
 use libria_application::use_cases::{FileChoice, RepositoryFiles};
 use libria_domain::{
     Checksum, Conversation, ConversationId, GitBlobSha1, LocalModel, MemoryFit, Message, ModelFile,
-    ModelFormat, ModelOrigin, ModelPackage, RemoteModel, RemotePackage, RepositoryId, Role, Sha256,
+    ModelFormat, ModelOrigin, ModelPackage, Reason, RemoteModel, RemotePackage, RepositoryId, Role,
+    Sha256,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::ErrorCode;
 use crate::catalogue::KnownArchitectures;
+use crate::error_code::code_of;
 
 /// The name of the event that tells the frontend a conversation changed
 /// [`GenerationState`]; its payload is a [`StateChangeView`]. Mirrored in
@@ -310,6 +314,66 @@ pub struct FailureView {
     /// For too many requests: how long the catalogue asked to wait, in
     /// whole seconds, when it said.
     pub retry_after_seconds: Option<u64>,
+}
+
+/// What `reason` names, if anything.
+fn name_in(reason: &Reason) -> Option<&str> {
+    match reason {
+        Reason::MissingFiles(name) => name.as_deref(),
+        Reason::NotChatModel(name)
+        | Reason::UnknownArchitecture(name)
+        | Reason::UnsupportedQuantization(name)
+        | Reason::UnknownTensorType(name) => Some(name),
+        Reason::CompanionFile
+        | Reason::SplitModel
+        | Reason::DamagedFile
+        | Reason::NoChatTemplate
+        | Reason::UnsupportedChatTemplate
+        | Reason::Gated
+        | Reason::TooLarge(_) => None,
+    }
+}
+
+/// The start of `name`, without what would break its line.
+fn short_line(name: &str) -> String {
+    let printable = name.chars().filter(|character| !character.is_control());
+    printable.take(LONGEST_NAME).collect()
+}
+
+/// The most characters shown of a name read in a model's files.
+const LONGEST_NAME: usize = 80;
+
+/// Why a model was not imported or did not load: its code, what its message
+/// needs, and what a bug report does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelFailureView {
+    /// The failure's code, which the page translates.
+    pub code: ErrorCode,
+    /// What the reason names, if anything: the file missing from a model's
+    /// folder, its architecture, or the form of its weights (for a GGUF
+    /// type without a name, its number). Read in the model's files.
+    pub name: Option<String>,
+    /// For too little memory: the least the model needs, in bytes, when
+    /// known.
+    pub needed_bytes: Option<u64>,
+    /// For too little memory: the bytes free, when known.
+    pub available_bytes: Option<u64>,
+    /// What the engine said when it failed to load the model: technical, in
+    /// English, never the message itself. The page keeps it folded.
+    pub details: Option<String>,
+}
+
+/// Why a model did not load, and what became of the one before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadFailureView {
+    /// Why; its fields cross beside `modelKept`.
+    #[serde(flatten)]
+    pub failure: ModelFailureView,
+    /// Whether the model loaded before still is, ready to reply: when the
+    /// new one was refused before the engine tried to load it.
+    pub model_kept: bool,
 }
 
 /// A model the page asks to download: what the catalogue said of it, sent
@@ -642,6 +706,66 @@ impl From<&ApplicationError> for FailureView {
     }
 }
 
+impl From<ErrorCode> for ModelFailureView {
+    fn from(code: ErrorCode) -> Self {
+        Self {
+            code,
+            name: None,
+            needed_bytes: None,
+            available_bytes: None,
+            details: None,
+        }
+    }
+}
+
+impl From<ErrorCode> for LoadFailureView {
+    /// The failure of a request that never got to the engine, or of an
+    /// engine that stopped: no model can be counted on.
+    fn from(code: ErrorCode) -> Self {
+        Self {
+            failure: code.into(),
+            model_kept: false,
+        }
+    }
+}
+
+impl ModelFailureView {
+    /// The view of `error`, whose technical part is also written to the
+    /// app's log.
+    pub(crate) fn logged(error: ApplicationError) -> Self {
+        let view = Self::from(&error);
+        Self {
+            code: code_of(error),
+            ..view
+        }
+    }
+}
+
+impl From<&ApplicationError> for ModelFailureView {
+    fn from(error: &ApplicationError) -> Self {
+        let reason = match error {
+            ApplicationError::Inference(InferenceError::Unusable { reason, .. })
+            | ApplicationError::Library(LibraryError::Unusable(reason)) => Some(reason),
+            _ => None,
+        };
+        let shortage = match reason {
+            Some(Reason::TooLarge(shortage)) => *shortage,
+            _ => None,
+        };
+        let details = match error {
+            ApplicationError::Inference(error) => error.details(),
+            _ => None,
+        };
+        Self {
+            code: error.clone().into(),
+            name: reason.and_then(name_in).map(short_line),
+            needed_bytes: shortage.map(|shortage| shortage.needed_bytes),
+            available_bytes: shortage.map(|shortage| shortage.available_bytes),
+            details: details.map(str::to_owned),
+        }
+    }
+}
+
 impl DownloadRequestView {
     /// The catalogue's model the page names. Refused with the code of the
     /// first part that names nothing: [`ErrorCode::RepositoryNotFound`],
@@ -744,11 +868,13 @@ mod tests {
 
     use libria_application::downloads::{DownloadKey, DownloadQueue};
     use libria_application::fakes::FakeModelDownloader;
-    use libria_application::ports::{DownloadError, Page, PageCursor};
+    use libria_application::ports::{
+        DownloadError, InferenceError, LibraryError, Page, PageCursor,
+    };
     use libria_application::use_cases::{self, FileChoice, RepositoryFiles};
     use libria_domain::{
-        GitBlobSha1, LocalModel, MemoryFit, ModelFile, ModelFormat, ModelPackage, RemoteFile,
-        RemoteModel, RemotePackage, RepositoryId, Sha256, Timestamp, Title,
+        GitBlobSha1, LocalModel, MemoryFit, MemoryShortage, ModelFile, ModelFormat, ModelPackage,
+        Reason, RemoteFile, RemoteModel, RemotePackage, RepositoryId, Sha256, Timestamp, Title,
     };
 
     use super::*;
@@ -1135,6 +1261,115 @@ mod tests {
 
         assert_eq!(downloading[0]["state"], "downloading");
         assert_eq!(paused[0]["state"], "paused");
+    }
+
+    #[test]
+    fn a_model_s_failure_crosses_with_what_its_message_and_a_bug_report_need() {
+        let shortage = MemoryShortage {
+            needed_bytes: 9_000,
+            available_bytes: 4_000,
+        };
+        let cases: [(ApplicationError, serde_json::Value); 4] = [
+            (
+                InferenceError::from(Reason::TooLarge(Some(shortage))).into(),
+                serde_json::json!({
+                    "code": "not_enough_memory",
+                    "name": null,
+                    "neededBytes": 9_000,
+                    "availableBytes": 4_000,
+                    "details": null,
+                }),
+            ),
+            (
+                InferenceError::Unusable {
+                    reason: Reason::DamagedFile,
+                    details: Some("corrupted or incomplete".to_owned()),
+                }
+                .into(),
+                serde_json::json!({
+                    "code": "damaged_file",
+                    "name": null,
+                    "neededBytes": null,
+                    "availableBytes": null,
+                    "details": "corrupted or incomplete",
+                }),
+            ),
+            (
+                LibraryError::Unusable(Reason::UnknownTensorType("145".to_owned())).into(),
+                serde_json::json!({
+                    "code": "unsupported_quantization",
+                    "name": "145",
+                    "neededBytes": null,
+                    "availableBytes": null,
+                    "details": null,
+                }),
+            ),
+            (
+                InferenceError::EngineCrashed("signal: 11".to_owned()).into(),
+                serde_json::json!({
+                    "code": "engine_failure",
+                    "name": null,
+                    "neededBytes": null,
+                    "availableBytes": null,
+                    "details": "signal: 11",
+                }),
+            ),
+        ];
+
+        for (error, expected) in cases {
+            let view = ModelFailureView::from(&error);
+
+            assert_eq!(serde_json::to_value(&view).unwrap(), expected, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_model_s_failure_names_what_its_reason_does() {
+        let name = || "some name".to_owned();
+        for reason in [
+            Reason::MissingFiles(Some(name())),
+            Reason::UnknownArchitecture(name()),
+            Reason::NotChatModel(name()),
+            Reason::UnsupportedQuantization(name()),
+            Reason::UnknownTensorType(name()),
+        ] {
+            let view = ModelFailureView::from(&InferenceError::from(reason.clone()).into());
+
+            assert_eq!(view.name, Some(name()), "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_read_in_a_file_is_shown_only_as_a_short_line() {
+        // The file may be anyone's, its names as long as a header can be.
+        let name = format!("mamba\n\u{1b}[31m{}", "x".repeat(1_000));
+        let error = InferenceError::from(Reason::UnknownArchitecture(name));
+
+        let view = ModelFailureView::from(&error.into());
+
+        let shown = view.name.unwrap();
+        assert!(shown.starts_with("mamba[31mxxx"), "{shown}");
+        assert_eq!(shown.chars().count(), LONGEST_NAME);
+    }
+
+    #[test]
+    fn a_load_s_failure_says_beside_it_whether_the_model_before_is_kept() {
+        let view = LoadFailureView {
+            failure: ErrorCode::ModelNotFound.into(),
+            model_kept: true,
+        };
+
+        assert_eq!(
+            serde_json::to_value(&view).unwrap(),
+            serde_json::json!({
+                "code": "model_not_found",
+                "name": null,
+                "neededBytes": null,
+                "availableBytes": null,
+                "details": null,
+                "modelKept": true,
+            })
+        );
     }
 
     #[test]

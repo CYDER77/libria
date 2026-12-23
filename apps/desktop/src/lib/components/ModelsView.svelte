@@ -29,6 +29,8 @@
     onRemove: (model: LocalModelView) => void
     onDownload: (model: RemoteModelView, file: FileChoice) => void
     onOpenLink: (url: string) => void
+    /** Puts text on the clipboard. */
+    onCopy: (text: string) => Promise<void>
   }
 
   let {
@@ -43,6 +45,7 @@
     onRemove,
     onDownload,
     onOpenLink,
+    onCopy,
   }: Props = $props()
 
   const m = $derived(i18n.m.models)
@@ -74,7 +77,7 @@
 
     <div class="panel" id="models-panel" role="tabpanel" aria-labelledby="models-tab-{tab}">
       {#if tab === 'mine'}
-        <MyModels {models} {model} {canChooseModel} {onUse} {onRemove} />
+        <MyModels {models} {model} {canChooseModel} {onUse} {onRemove} {onCopy} />
       {:else}
         <Discover {catalogue} {models} {onDownload} {onOpenLink} />
       {/if}

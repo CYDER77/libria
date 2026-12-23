@@ -163,9 +163,16 @@ Version 0.4.0 is deliberately small. In particular:
 - **GGUF models do not run on macOS yet**, and were never tried on
   Windows. Nothing on macOS ends `llama-server` with the app, so LibrIA
   does not start it there rather than leave it behind.
-- **A refused model leaves none loaded.** When a model is refused as it
-  loads (a damaged file, a folder that lacks a file, too little memory…),
-  the model in use before is unloaded too: choose it again with **Use**.
+- **A model that fails while it loads leaves none loaded.** LibrIA checks
+  a model before it lets go of the one in use, which most refusals leave
+  in place. But a failure met later (a file cut in its very last weights,
+  for example) comes once the model before is gone: choose it again with
+  **Use**.
+- **The memory check of GGUF models is lenient on a computer whose graphics
+  chip shares the memory:** LibrIA adds the chip's free memory to the
+  computer's, and here they are partly the same. A model that does not fit
+  may then be tried and fail, and the message shows more free memory than
+  there is.
 - **Some recent model families are refused.** LibrIA runs one pinned
   build of llama.cpp (`b13368`), which knows 153 architectures of chat
   models. A model of a newer family is marked "not supported yet" in

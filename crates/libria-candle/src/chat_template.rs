@@ -1,5 +1,5 @@
 use libria_application::ports::InferenceError;
-use libria_domain::{Message, Role};
+use libria_domain::{Message, Reason, Role};
 use minijinja::syntax::SyntaxConfig;
 use minijinja::{Environment, Error, ErrorKind, Value, context};
 use serde::Deserialize;
@@ -28,8 +28,8 @@ impl ChatTemplate {
     /// and of its `chat_template.jinja` when it has one, which takes
     /// precedence, as in transformers.
     ///
-    /// Returns [`InferenceError::MissingChatTemplate`] when the model has
-    /// none, and [`InferenceError::UnsupportedChatTemplate`] when it does
+    /// Returns [`Reason::NoChatTemplate`] when the model has
+    /// none, and [`Reason::UnsupportedChatTemplate`] when it does
     /// not compile or fails on a one-message conversation: a model the
     /// engine cannot chat with is refused when it loads rather than at the
     /// first message.
@@ -41,7 +41,7 @@ impl ChatTemplate {
             .map_err(|error| failure(&format!("{TOKENIZER_CONFIG} cannot be read"), error))?;
         let source = template_file
             .or_else(|| config.chat_template.and_then(TemplateField::into_default))
-            .ok_or(InferenceError::MissingChatTemplate)?;
+            .ok_or(Reason::NoChatTemplate)?;
         Self::from_source(
             source,
             config.bos_token.map(SpecialToken::into_text),
@@ -51,7 +51,7 @@ impl ChatTemplate {
 
     /// The template whose Jinja code is `source`, writing `bos_token` and
     /// `eos_token` where it asks for them. Returns
-    /// [`InferenceError::UnsupportedChatTemplate`] when it does not compile
+    /// [`Reason::UnsupportedChatTemplate`] when it does not compile
     /// or fails on a one-message conversation.
     pub(crate) fn from_source(
         source: String,
@@ -77,7 +77,7 @@ impl ChatTemplate {
 
     /// The prompt the model reads for `messages`: laid out by the template
     /// and ending where the assistant's reply begins. A conversation the
-    /// template refuses is [`InferenceError::UnsupportedChatTemplate`].
+    /// template refuses is [`Reason::UnsupportedChatTemplate`].
     pub(crate) fn render(&self, messages: &[Message]) -> Result<String, InferenceError> {
         let messages: Vec<Value> = messages
             .iter()
@@ -127,7 +127,7 @@ fn raise_exception(message: String) -> Result<Value, Error> {
 /// minijinja's explanation, with the line it failed on, goes to the log.
 fn refused(error: Error) -> InferenceError {
     tracing::warn!("the model's chat template cannot be applied: {error:#}");
-    InferenceError::UnsupportedChatTemplate
+    Reason::UnsupportedChatTemplate.into()
 }
 
 /// The role names that chat templates expect. Every template uses these
@@ -330,7 +330,10 @@ mod tests {
     fn a_model_without_a_template_is_reported_as_such() {
         assert!(matches!(
             ChatTemplate::from_files("{}", None),
-            Err(InferenceError::MissingChatTemplate)
+            Err(InferenceError::Unusable {
+                reason: Reason::NoChatTemplate,
+                ..
+            })
         ));
     }
 
@@ -338,7 +341,10 @@ mod tests {
     fn a_template_that_does_not_compile_is_unsupported() {
         assert!(matches!(
             template("{% for m in messages %}"),
-            Err(InferenceError::UnsupportedChatTemplate)
+            Err(InferenceError::Unusable {
+                reason: Reason::UnsupportedChatTemplate,
+                ..
+            })
         ));
     }
 
@@ -348,7 +354,10 @@ mod tests {
 
         assert!(matches!(
             template(source),
-            Err(InferenceError::UnsupportedChatTemplate)
+            Err(InferenceError::Unusable {
+                reason: Reason::UnsupportedChatTemplate,
+                ..
+            })
         ));
     }
 
@@ -360,7 +369,7 @@ mod tests {
 
         assert_eq!(
             template.render(&[message(Role::User, "a"), message(Role::User, "b")]),
-            Err(InferenceError::UnsupportedChatTemplate)
+            Err(Reason::UnsupportedChatTemplate.into())
         );
     }
 

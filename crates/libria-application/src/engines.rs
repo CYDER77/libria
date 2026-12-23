@@ -52,21 +52,50 @@ impl EngineRegistry {
 }
 
 impl InferenceEngine for EngineRegistry {
+    /// Asks the engine of the model's format, which counts as free what the
+    /// other engines hold: they let go of their model before it loads.
+    fn check_model(&self, model: &ModelDescriptor, freed_bytes: u64) -> Result<(), InferenceError> {
+        let format = model.format();
+        let (mut checking, mut freed_bytes) = (None, freed_bytes);
+        for (registered, engine) in &self.engines {
+            if *registered == format {
+                checking = Some(engine);
+            } else {
+                freed_bytes = freed_bytes.saturating_add(engine.held_bytes());
+            }
+        }
+        checking
+            .ok_or(InferenceError::UnsupportedFormat)?
+            .check_model(model, freed_bytes)
+    }
+
     /// Loads `model` with the engine of its format. A model of the same
-    /// format as the one loaded is left to that engine, which may keep its
-    /// model when the new one is refused. A model of another format is
-    /// loaded only once the model loaded is freed: if it then fails, no
-    /// model is loaded. A format no engine runs is refused with
-    /// [`InferenceError::UnsupportedFormat`], keeping the model loaded.
+    /// format as the one loaded is left to that engine, which checks it
+    /// itself before it lets go of its own. A model of another format is
+    /// checked first, then loaded once the model loaded is freed: if it
+    /// fails only then, no model is loaded. A format no engine runs is
+    /// refused with [`InferenceError::UnsupportedFormat`], keeping the model
+    /// loaded.
     fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), InferenceError> {
         let format = model.format();
-        if self.engine_of(format).is_none() {
-            return Err(InferenceError::UnsupportedFormat);
+        let held_by_another = self
+            .engines
+            .iter()
+            .any(|(registered, engine)| *registered != format && engine.loaded_model().is_some());
+        if held_by_another {
+            self.check_model(model, 0)?;
+            self.unload_other_formats(format);
         }
-        self.unload_other_formats(format);
         self.engine_of(format)
             .ok_or(InferenceError::UnsupportedFormat)?
             .load_model(model)
+    }
+
+    fn held_bytes(&self) -> u64 {
+        self.engines
+            .iter()
+            .map(|(_, engine)| engine.held_bytes())
+            .fold(0, u64::saturating_add)
     }
 
     fn unload_model(&mut self) {
@@ -101,7 +130,7 @@ mod tests {
     use std::ops::ControlFlow;
     use std::sync::{Arc, Mutex};
 
-    use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat};
+    use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat, Reason};
 
     use super::*;
     use crate::contract::inference_engine::EngineBench;
@@ -138,6 +167,22 @@ mod tests {
     }
 
     impl InferenceEngine for LoggedEngine {
+        fn check_model(
+            &self,
+            model: &ModelDescriptor,
+            freed_bytes: u64,
+        ) -> Result<(), InferenceError> {
+            self.write(format!(
+                "check {}, {freed_bytes} bytes freed",
+                model.display_name()
+            ));
+            self.engine.check_model(model, freed_bytes)
+        }
+
+        fn held_bytes(&self) -> u64 {
+            self.engine.held_bytes()
+        }
+
         fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), InferenceError> {
             self.write(format!("load {}", model.display_name()));
             self.engine.load_model(model)
@@ -181,7 +226,7 @@ mod tests {
         let mut registry = EngineRegistry::default();
         registry.register(
             ModelFormat::Gguf,
-            LoggedEngine::boxed("gguf", FakeEngine::replying(&["llama"]), log),
+            LoggedEngine::boxed("gguf", FakeEngine::replying(&["llama"]).holding(700), log),
         );
         registry.register(
             ModelFormat::Safetensors,
@@ -227,6 +272,7 @@ mod tests {
             lines(&log),
             [
                 "gguf: load mistral",
+                "safetensors: check qwen, 700 bytes freed",
                 "gguf: unload",
                 "safetensors: load qwen"
             ]
@@ -245,6 +291,42 @@ mod tests {
 
         assert_eq!(lines(&log), ["gguf: load mistral", "gguf: load llama"]);
         assert_eq!(registry.loaded_model(), Some(&gguf("llama")));
+    }
+
+    #[test]
+    fn a_model_of_another_format_refused_before_it_loads_leaves_the_model_loaded() {
+        let log = Log::default();
+        let refusing = FakeEngine::default().refusing_to_load(
+            safetensors("qwen").path(),
+            InferenceError::from(Reason::NoChatTemplate),
+        );
+        let mut registry = registry_with(&log, refusing);
+        registry.load_model(&gguf("mistral")).unwrap();
+
+        assert_eq!(
+            registry.load_model(&safetensors("qwen")),
+            Err(Reason::NoChatTemplate.into())
+        );
+
+        assert_eq!(registry.loaded_model(), Some(&gguf("mistral")));
+        assert_eq!(reply(&mut registry), Ok("llama".to_owned()));
+        assert!(!lines(&log).contains(&"gguf: unload".to_owned()));
+    }
+
+    #[test]
+    fn a_registry_checks_a_model_and_counts_the_memory_as_its_engines_do() {
+        let log = Log::default();
+        let mut registry = registry(&log);
+        assert_eq!(registry.held_bytes(), 0);
+        registry.load_model(&gguf("mistral")).unwrap();
+
+        assert_eq!(registry.check_model(&safetensors("qwen"), 40), Ok(()));
+
+        assert_eq!(registry.held_bytes(), 700);
+        assert_eq!(
+            lines(&log).last().unwrap(),
+            "safetensors: check qwen, 740 bytes freed"
+        );
     }
 
     #[test]

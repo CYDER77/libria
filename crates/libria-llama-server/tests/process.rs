@@ -16,8 +16,10 @@ use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
 use common::{FakeInstall, ScriptedModel, ask, eventually, impatient, question, runs};
+use libria_application::fakes::FakeSystemMemory;
 use libria_application::ports::{InferenceEngine, InferenceError};
-use libria_domain::{GenerationParams, Temperature};
+use libria_domain::{GenerationParams, ModelDescriptor, ModelFormat, Reason, Temperature};
+use libria_gguf::test_support::GgufBytes;
 use libria_llama_server::{LlamaServerEngine, LlamaServerSettings};
 use serde_json::{Value, json};
 
@@ -104,7 +106,7 @@ fn a_model_the_server_refuses_is_an_engine_failure_with_its_reason() {
     let refused = loading(
         LlamaServerSettings::default(),
         &json!([
-            { "log": "0.00.001.000 E srv    load_model: tensor 'blk.0.attn_q.weight' not found" },
+            { "log": "0.00.001.000 E srv    load_model: invalid vector subscript" },
             { "exit": 1 },
         ]),
     );
@@ -112,10 +114,174 @@ fn a_model_the_server_refuses_is_an_engine_failure_with_its_reason() {
     let InferenceError::EngineFailure(reason) = refused else {
         panic!("{refused:?}");
     };
-    assert!(
-        reason.contains("'blk.0.attn_q.weight' not found"),
-        "{reason}"
+    assert!(reason.contains("invalid vector subscript"), "{reason}");
+}
+
+#[test]
+fn a_reason_the_server_s_errors_give_comes_with_its_last_lines() {
+    let refused = loading(
+        LlamaServerSettings::default(),
+        &json!([
+            { "log": "0.00.001.001 E llama_model_load: error loading model: check_tensor_dims: tensor 'blk.0.attn_k.weight' not found" },
+            { "log": "0.00.001.002 E srv  server_run_i: exiting due to model loading error" },
+            { "exit": 1 },
+        ]),
     );
+
+    let InferenceError::Unusable { reason, details } = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(reason, Reason::MissingFiles(None));
+    let details = details.unwrap();
+    // Which engine, how it ended, then what it said.
+    let lines: Vec<&str> = details.lines().collect();
+    assert!(lines[0].starts_with("llama.cpp b"), "{details}");
+    assert!(lines[0].contains("exit status: 1"), "{details}");
+    // The fake server's own first line.
+    assert_eq!(lines[1], "srv    load_model: loading model");
+    assert_eq!(lines.len(), 4, "{details}");
+}
+
+#[test]
+fn only_the_server_s_errors_give_a_reason() {
+    // Other lines repeat what the model's file says, which may be anything.
+    let refused = loading(
+        LlamaServerSettings::default(),
+        &json!([
+            { "log": "0.00.001.000 I print_info: general.name = failed to allocate buffer" },
+            { "log": "0.00.001.001 E srv  server_run_i: exiting due to model loading error" },
+            { "exit": 1 },
+        ]),
+    );
+
+    assert!(
+        matches!(refused, InferenceError::EngineFailure(_)),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn the_details_of_a_refusal_name_the_model_s_file_but_not_the_user_s_folders() {
+    let install = FakeInstall::new();
+    let path = install.model_path("tiny.gguf");
+    let engine_folder = install.engine_folder();
+    let model = install.model_with(&json!({ "loading": [
+        { "log": format!("0.00.001.000 E srv    load_model: failed to load model, '{}'", path.display()) },
+        { "log": format!("0.00.001.001 E load_backend: {}/libggml.so\u{1b}[31m", engine_folder.display()) },
+        { "exit": 1 },
+    ] }));
+
+    let refused = install
+        .engine(LlamaServerSettings::default())
+        .load_model(&model.descriptor())
+        .unwrap_err();
+
+    let details = refused.details().unwrap();
+    assert!(
+        details.contains("failed to load model, 'tiny.gguf'"),
+        "{details}"
+    );
+    assert!(details.contains("load_backend: libggml.so"), "{details}");
+    // Nor what a terminal would obey, were it pasted there.
+    assert!(!details.contains('\u{1b}'), "{details}");
+}
+
+// ----- Refused before the server starts ---------------------------------
+
+#[test]
+fn a_model_refused_by_its_header_leaves_the_one_before_running() {
+    let install = FakeInstall::new();
+    let loaded = install.model();
+    let mut engine = install.engine(LlamaServerSettings::default());
+    engine.load_model(&loaded.descriptor()).unwrap();
+    let path = install.model_path("exotic.gguf");
+    let exotic = GgufBytes::default()
+        .text("general.architecture", "qwen2")
+        .text("tokenizer.chat_template", "{{ messages }}")
+        .tensor_of_type("blk.0.attn_q.weight", 145);
+    fs::write(&path, exotic.build_file()).unwrap();
+    let exotic = ModelDescriptor::new("Exotic", path, ModelFormat::Gguf).unwrap();
+
+    let refused = engine.load_model(&exotic);
+
+    assert_eq!(
+        refused,
+        Err(Reason::UnknownTensorType("145".to_owned()).into())
+    );
+    assert_eq!(engine.loaded_model(), Some(&loaded.descriptor()));
+    assert_eq!(ask(&mut engine).0, Ok(()));
+    assert_eq!(loaded.starts().len(), 1);
+}
+
+/// What checking the tiny model gives on a computer with this much memory
+/// free, and these graphics cards.
+fn checked_with(available: u64, devices: Option<&str>) -> Result<(), InferenceError> {
+    let install = FakeInstall::new();
+    let install = match devices {
+        Some(devices) => install.with_devices(devices),
+        None => install,
+    };
+    let model = install.model();
+    let memory = FakeSystemMemory::with_available(available);
+    let engine = install.engine_with_memory(LlamaServerSettings::default(), memory);
+
+    let checked = engine.check_model(&model.descriptor(), 0);
+
+    assert_eq!(model.starts().len(), 0, "a server was started");
+    checked
+}
+
+#[test]
+fn a_model_larger_than_all_the_memory_there_is_is_refused_with_both_sizes() {
+    let refused = checked_with(100, None);
+
+    let Err(InferenceError::Unusable {
+        reason: Reason::TooLarge(Some(shortage)),
+        details: None,
+    }) = refused
+    else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(shortage.available_bytes, 100);
+    assert!(shortage.needed_bytes > 100, "{shortage:?}");
+}
+
+#[test]
+fn the_memory_of_the_graphics_cards_counts() {
+    let card = "  Vulkan0: Some card (some driver) (8192 MiB, 1 MiB free)\n";
+    let full = "  Vulkan0: Some card (some driver) (8192 MiB, 0 MiB free)\n";
+
+    assert_eq!(checked_with(100, Some(card)), Ok(()));
+    assert!(checked_with(100, Some(full)).is_err());
+}
+
+#[test]
+fn a_model_is_let_through_when_the_memory_of_the_graphics_cards_is_not_known() {
+    let unknown = "  Vulkan0: Some card (no idea)\n";
+
+    assert_eq!(checked_with(100, Some(unknown)), Ok(()));
+}
+
+#[test]
+fn the_memory_to_be_given_back_counts_as_free() {
+    let install = FakeInstall::new();
+    let model = install.model();
+    let memory = FakeSystemMemory::with_available(0);
+    let mut engine = install.engine_with_memory(LlamaServerSettings::default(), memory);
+    let descriptor = model.descriptor();
+
+    // That of a model another engine holds.
+    assert!(engine.check_model(&descriptor, 0).is_err());
+    assert_eq!(engine.check_model(&descriptor, 1 << 20), Ok(()));
+
+    // That of the model this engine holds, whose place the new one takes.
+    let mut engine_with_room = install.engine(LlamaServerSettings::default());
+    engine_with_room.load_model(&descriptor).unwrap();
+    let size = fs::metadata(descriptor.path()).unwrap().len();
+    assert_eq!(engine_with_room.held_bytes(), size);
+    engine_with_room.unload_model();
+    assert_eq!(engine_with_room.held_bytes(), 0);
+    assert!(engine.load_model(&descriptor).is_err());
 }
 
 #[test]
@@ -129,7 +295,16 @@ fn a_chat_template_the_server_refuses_is_reported_as_such() {
         ]),
     );
 
-    assert_eq!(refused, InferenceError::UnsupportedChatTemplate);
+    assert!(
+        matches!(
+            refused,
+            InferenceError::Unusable {
+                reason: Reason::UnsupportedChatTemplate,
+                details: Some(_)
+            }
+        ),
+        "{refused:?}"
+    );
 }
 
 #[test]

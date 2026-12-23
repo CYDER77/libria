@@ -77,6 +77,15 @@ export const en = {
       `Not enough space on the disk: ${needed} must be free and ${available} are left. Free some space, or remove models you no longer use.`,
     rateLimitedFor: (wait: string) =>
       `Hugging Face is limiting requests for now. Try again in ${wait}.`,
+    notEnoughMemory: (needed: string, available: string) =>
+      `Not enough free memory to load this model: it needs at least ${needed} and ${available} are free. Close other programs, or choose a smaller model.`,
+    missingFile: (name: string) =>
+      `The file ${name} is missing from this model’s folder. Download the model again.`,
+    unsupportedArchitecture: (name: string) =>
+      `LibrIA cannot run this kind of model yet: its architecture (${name}) is not supported.`,
+    unsupportedQuantization: (name: string) =>
+      `LibrIA cannot read this model’s weights: their form (type ${name}) is not known to its engine. Choose another version of the model.`,
+    loadFailed: 'The engine could not load this model. The technical details say what it met.',
     // Discover
     search: 'Search Hugging Face',
     searchPlaceholder: 'Model name: qwen, llama, mistral…',
@@ -209,6 +218,7 @@ export const en = {
   },
   common: {
     dismiss: 'Dismiss',
+    technicalDetails: 'Technical details',
   },
   errors: {
     empty_message: 'Write something before sending.',
@@ -219,12 +229,15 @@ export const en = {
       'This file holds only part of a model and cannot chat on its own. Choose the model’s main file.',
     companion_file:
       'This file goes with a model (a vision projector, for example) and cannot chat on its own. Choose the model’s main file.',
+    damaged_file: 'The model’s file is damaged or incomplete. Download it again.',
     not_chat_model:
       'This model does not chat: it is of another kind, such as an embedding or a speech model. Choose a chat (instruct) model.',
     missing_model_file:
       'A file is missing from this model’s folder. Its name is in the logs: download the model again.',
     unsupported_architecture:
       'LibrIA cannot run this kind of model yet (its architecture is not supported).',
+    unsupported_quantization:
+      'LibrIA cannot read this model’s weights: they are in a form its engine does not know. Choose another version of the model.',
     not_enough_memory:
       'Not enough free memory to load this model. Close other programs, or choose a smaller model.',
     no_model_loaded: 'Choose a model first.',

@@ -22,9 +22,10 @@ pub use system::{engines, server_program, startup_environment};
 pub use views::{
     ArchitectureView, ChecksumView, ConversationSummaryView, ConversationView, DOWNLOADS_EVENT,
     DownloadRequestView, DownloadStateView, DownloadView, FailureView, FileChoiceView, FormatView,
-    GENERATION_STATE_EVENT, GenerationStateView, LIBRARY_EVENT, LocalModelView, MemoryFitView,
-    MessageView, ModelOriginView, PackageFileView, RemoteModelView, RepositoryFilesView, RoleView,
-    SearchPageView, StartupProblemView, StateChangeView, SupportView,
+    GENERATION_STATE_EVENT, GenerationStateView, LIBRARY_EVENT, LoadFailureView, LocalModelView,
+    MemoryFitView, MessageView, ModelFailureView, ModelOriginView, PackageFileView,
+    RemoteModelView, RepositoryFilesView, RoleView, SearchPageView, StartupProblemView,
+    StateChangeView, SupportView,
 };
 pub use worker::{ChatWorker, Shutdown, WorkerEvents, WorkerPorts};
 

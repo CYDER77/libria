@@ -60,7 +60,7 @@ impl Row {
         match &self.best {
             Some(best) => best.verdict.clone(),
             None if self.gated => Verdict::Unusable(Reason::Gated),
-            None => Verdict::Unusable(Reason::MissingFiles),
+            None => Verdict::Unusable(Reason::MissingFiles(None)),
         }
     }
 }
@@ -125,7 +125,7 @@ mod tests {
     fn a_repository_without_a_model_file_lacks_the_model_s_files() {
         assert_eq!(
             row_without_model(false).verdict(),
-            Verdict::Unusable(Reason::MissingFiles)
+            Verdict::Unusable(Reason::MissingFiles(None))
         );
     }
 

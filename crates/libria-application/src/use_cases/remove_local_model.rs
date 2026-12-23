@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::ApplicationError;
 use crate::ports::ModelLibrary;
@@ -7,14 +7,14 @@ use crate::ports::ModelLibrary;
 /// model's files are deleted with it, to give their space back; an
 /// imported file or folder stays on the user's disk, untouched. Returns a library `NotInLibrary` error
 /// when no model of the library has this path, and
-/// [`ApplicationError::ModelLoaded`] when it is the model `loaded` now:
-/// the engine reads from its files.
+/// [`ApplicationError::ModelLoaded`] when it is among the models `in_use`,
+/// loaded or being loaded: the engine reads from their files.
 pub fn remove_local_model(
     library: &mut dyn ModelLibrary,
     path: &Path,
-    loaded: Option<&Path>,
+    in_use: &[PathBuf],
 ) -> Result<(), ApplicationError> {
-    if loaded == Some(path) {
+    if in_use.iter().any(|used| used == path) {
         return Err(ApplicationError::ModelLoaded);
     }
     library.remove(path)?;
@@ -77,7 +77,7 @@ mod tests {
     fn a_removed_model_leaves_the_library_and_the_others_stay() {
         let mut library = library_with_both();
 
-        remove_local_model(&mut library, downloaded().path(), None).unwrap();
+        remove_local_model(&mut library, downloaded().path(), &[]).unwrap();
 
         assert_eq!(library.list(), Ok(vec![imported()]));
     }
@@ -86,7 +86,7 @@ mod tests {
     fn removing_a_downloaded_model_deletes_its_file() {
         let mut library = library_with_both();
 
-        remove_local_model(&mut library, downloaded().path(), None).unwrap();
+        remove_local_model(&mut library, downloaded().path(), &[]).unwrap();
 
         assert!(!library.file_exists(downloaded().path()));
     }
@@ -95,18 +95,22 @@ mod tests {
     fn removing_an_imported_model_keeps_the_user_s_file() {
         let mut library = library_with_both();
 
-        remove_local_model(&mut library, imported().path(), None).unwrap();
+        remove_local_model(&mut library, imported().path(), &[]).unwrap();
 
         assert_eq!(library.list(), Ok(vec![downloaded()]));
         assert!(library.file_exists(imported().path()));
     }
 
     #[test]
-    fn the_model_loaded_now_cannot_be_removed() {
+    fn a_model_loaded_or_being_loaded_cannot_be_removed() {
         let mut library = library_with_both();
 
         assert_eq!(
-            remove_local_model(&mut library, imported().path(), Some(imported().path())),
+            remove_local_model(
+                &mut library,
+                imported().path(),
+                &[downloaded().path().to_owned(), imported().path().to_owned()]
+            ),
             Err(ApplicationError::ModelLoaded)
         );
         assert_eq!(library.list(), Ok(vec![downloaded(), imported()]));
@@ -116,7 +120,12 @@ mod tests {
     fn a_model_other_than_the_one_loaded_can_be_removed() {
         let mut library = library_with_both();
 
-        remove_local_model(&mut library, downloaded().path(), Some(imported().path())).unwrap();
+        remove_local_model(
+            &mut library,
+            downloaded().path(),
+            &[imported().path().to_owned()],
+        )
+        .unwrap();
 
         assert_eq!(library.list(), Ok(vec![imported()]));
     }
@@ -126,7 +135,7 @@ mod tests {
         let mut library = library_with_both();
 
         assert_eq!(
-            remove_local_model(&mut library, Path::new("/elsewhere.gguf"), None),
+            remove_local_model(&mut library, Path::new("/elsewhere.gguf"), &[]),
             Err(ApplicationError::Library(LibraryError::NotInLibrary))
         );
     }

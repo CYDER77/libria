@@ -11,8 +11,10 @@ downloaded and ranges asked of a server.
 
 - `HeaderReading::Facts`: what the header says, the domain's `HeaderFacts`
   (what the file is: a model, a companion of one or part of one; its
-  architecture; whether it holds layers; its chat template). `HeaderFacts::refusal` then tells
-  whether an engine can chat with it.
+  architecture; whether it holds layers; its tensors' types; the least a
+  whole file takes; the memory each token of a conversation takes; its chat
+  template). `HeaderFacts::refusal` then tells whether an engine can chat
+  with it, and `HeaderFacts::memory_shortage` whether it can fit.
 - `HeaderReading::MoreNeeded(n)`: the header goes on for `n` more bytes at
   least. Read them and ask again, with the prefix whole: nothing is kept
   between two calls. `n` counts only what is sure to follow, which may be a
@@ -28,8 +30,9 @@ A header takes from a few kilobytes to some 20 MB, most of it the
 vocabulary. Read from 1 MiB and doubling, those of eight real models took 4
 or 5 steps and 28 to 94 ms in a development build.
 
-The tensors' types are not read yet: the check of a quantization the engine
-does not know (task 4b.6) will add them.
+A tensor's type is given by its number: which ones an engine knows, and how
+many bytes they take, is the engine's to say. So the least a whole file takes
+is where its last tensor starts: a file cut inside that tensor cannot be told.
 
 ## Who uses it
 

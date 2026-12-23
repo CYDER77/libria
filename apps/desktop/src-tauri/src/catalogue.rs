@@ -10,7 +10,7 @@ use libria_application::ports::{
     ModelCatalog, ModelDownloader, PageCursor, PageRequest, SystemMemory,
 };
 use libria_application::use_cases;
-use libria_domain::{EngineAbilities, ModelFormat, RepositoryId};
+use libria_domain::{EngineAbilities, ModelFormat, Reason, RepositoryId};
 
 use crate::error_code::code_of;
 use crate::{ErrorCode, FormatView, RepositoryFilesView, SearchPageView, SupportView};
@@ -45,13 +45,10 @@ impl KnownArchitectures {
             ModelFormat::Gguf => &self.gguf,
             ModelFormat::Safetensors => &self.safetensors,
         };
-        let names = |list: &[String]| list.iter().any(|name| name == architecture);
-        if names(&engine.chat_architectures) {
-            SupportView::Supported
-        } else if names(&engine.not_chat_architectures) {
-            SupportView::NotChat
-        } else {
-            SupportView::Unsupported
+        match engine.refusal_of(architecture) {
+            None => SupportView::Supported,
+            Some(Reason::NotChatModel(_)) => SupportView::NotChat,
+            Some(_) => SupportView::Unsupported,
         }
     }
 }

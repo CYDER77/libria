@@ -48,6 +48,39 @@ impl CandleEngine {
     }
 }
 
+impl CandleEngine {
+    /// The files of `model`, once found able to run: the folder's files,
+    /// the architecture, the chat template, the tokenizer, the weights'
+    /// headers, and the memory it needs, compared with what will be free
+    /// once this engine's model and `freed_bytes` more are given back.
+    fn checked(
+        &self,
+        model: &ModelDescriptor,
+        freed_bytes: u64,
+    ) -> Result<ModelFiles, InferenceError> {
+        match model.format() {
+            ModelFormat::Safetensors => {}
+            ModelFormat::Gguf => return Err(InferenceError::UnsupportedFormat),
+        }
+        let files = ModelFiles::read(model.path())?;
+        let to_be_freed = self.held_bytes().saturating_add(freed_bytes);
+        let available = self.memory.available_bytes();
+        check_fits(
+            files.needed_bytes(self.context_size(&files)),
+            available.map(|bytes| bytes.saturating_add(to_be_freed)),
+        )?;
+        Ok(files)
+    }
+
+    /// The context window the model of `files` is given.
+    fn context_size(&self, files: &ModelFiles) -> NonZeroU32 {
+        limits::context_size(
+            self.settings.context_size,
+            files.architecture.trained_context(),
+        )
+    }
+}
+
 impl fmt::Debug for CandleEngine {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -59,23 +92,24 @@ impl fmt::Debug for CandleEngine {
 }
 
 impl InferenceEngine for CandleEngine {
+    fn check_model(&self, model: &ModelDescriptor, freed_bytes: u64) -> Result<(), InferenceError> {
+        self.checked(model, freed_bytes).map(drop)
+    }
+
+    /// What was estimated when the model loaded.
+    fn held_bytes(&self) -> u64 {
+        self.loaded.as_ref().map_or(0, |loaded| loaded.needed_bytes)
+    }
+
     /// Loads the model in the folder `model` names. Everything that can be
-    /// checked without the weights is checked first: the folder's files,
-    /// the architecture, the chat template, the tokenizer and the weights'
-    /// headers, so that such a refusal keeps the current model loaded.
-    /// Then the current model is unloaded, the memory the new one needs is
-    /// compared with what the computer has to spare, and its weights load:
-    /// if either fails, no model is loaded afterwards.
+    /// checked without the weights is checked first, so that such a refusal
+    /// keeps the current model loaded. Then the current model is unloaded,
+    /// the memory to spare is measured again, now that it is known and not
+    /// guessed, and the weights load: if either fails, no model is loaded
+    /// afterwards.
     fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), InferenceError> {
-        match model.format() {
-            ModelFormat::Safetensors => {}
-            ModelFormat::Gguf => return Err(InferenceError::UnsupportedFormat),
-        }
-        let files = ModelFiles::read(model.path())?;
-        let context_size = limits::context_size(
-            self.settings.context_size,
-            files.architecture.trained_context(),
-        );
+        let files = self.checked(model, 0)?;
+        let context_size = self.context_size(&files);
         // The memory the current model takes is given back first, so that
         // it counts as memory to spare.
         self.loaded = None;
@@ -171,6 +205,7 @@ impl ModelFiles {
         descriptor: &ModelDescriptor,
         context_size: NonZeroU32,
     ) -> Result<LoadedModel, InferenceError> {
+        let needed_bytes = self.needed_bytes(context_size);
         let device = device::device();
         let weights = VarBuilder::from_backend(
             Box::new(self.weights),
@@ -183,6 +218,7 @@ impl ModelFiles {
             .map_err(from_candle("the weights cannot be loaded"))?;
         Ok(LoadedModel {
             descriptor: descriptor.clone(),
+            needed_bytes,
             model,
             device,
             template: self.template,
@@ -212,6 +248,8 @@ fn map_weights(files: &[PathBuf]) -> Result<MmapedSafetensors, InferenceError> {
 /// description it was loaded from.
 struct LoadedModel {
     descriptor: ModelDescriptor,
+    /// The memory it was estimated to need.
+    needed_bytes: u64,
     model: Model,
     device: Device,
     template: ChatTemplate,

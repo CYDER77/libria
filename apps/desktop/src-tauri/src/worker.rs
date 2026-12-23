@@ -34,7 +34,10 @@ use libria_domain::{
 
 use crate::error_code::code_of;
 use crate::pacing::{PROGRESS_INTERVAL, ProgressPacer};
-use crate::{ConversationSummaryView, ConversationView, DownloadView, ErrorCode, LocalModelView};
+use crate::{
+    ConversationSummaryView, ConversationView, DownloadView, ErrorCode, LoadFailureView,
+    LocalModelView, ModelFailureView,
+};
 
 /// A handle to the threads that own the inference engine and the
 /// conversations, so that no slow work runs on the thread that draws the
@@ -55,7 +58,7 @@ pub struct ChatWorker {
 type ChunkSink = Box<dyn FnMut(&str) + Send>;
 
 /// Where the coordinator posts the outcome of a request.
-type Answer<T> = Sender<Result<T, ErrorCode>>;
+type Answer<T, E = ErrorCode> = Sender<Result<T, E>>;
 
 /// How [`ChatWorker::shut_down`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,11 +77,11 @@ pub enum Shutdown {
 enum Request {
     ImportModel {
         path: PathBuf,
-        answer: Answer<LocalModelView>,
+        answer: Answer<LocalModelView, ModelFailureView>,
     },
     LoadModel {
         path: PathBuf,
-        answer: Answer<()>,
+        answer: Answer<(), LoadFailureView>,
     },
     ListModels {
         answer: Answer<Vec<LocalModelView>>,
@@ -130,7 +133,10 @@ enum Request {
     /// From the engine thread: a load has ended.
     ModelLoaded {
         outcome: Result<(), ApplicationError>,
-        answer: Answer<()>,
+        /// After a failure, whether the engine still holds the model loaded
+        /// before.
+        model_kept: bool,
+        answer: Answer<(), LoadFailureView>,
     },
     /// From the engine thread: a reply has been written, or stopped.
     ReplyWritten(WrittenReply<Waiter>),
@@ -164,7 +170,7 @@ enum DownloadAction {
 enum EngineJob {
     Load {
         model: LocalModel,
-        answer: Answer<()>,
+        answer: Answer<(), LoadFailureView>,
     },
     Write(ReplyJob<Waiter>),
 }
@@ -277,7 +283,8 @@ impl ChatWorker {
             ids,
             queue: GenerationQueue::new(),
             engine: jobs,
-            model_path: None,
+            loaded: None,
+            loading: None,
             downloads: DownloadQueue::new(),
             downloader: downloads,
             download_list,
@@ -294,7 +301,7 @@ impl ChatWorker {
     /// Adds the model file at `path`, on the user's disk, to the library
     /// where it is, once checked to be a GGUF file, and returns its entry.
     /// A file already in the library is given as it is.
-    pub fn import_model(&self, path: PathBuf) -> Result<LocalModelView, ErrorCode> {
+    pub fn import_model(&self, path: PathBuf) -> Result<LocalModelView, ModelFailureView> {
         self.ask(|answer| Request::ImportModel { path, answer })
     }
 
@@ -302,8 +309,9 @@ impl ChatWorker {
     /// the current model, and returns once it is loaded. Refused with
     /// [`ErrorCode::ModelNotInLibrary`] when no model of the library has
     /// this path, and with [`ErrorCode::ModelInUse`] while a reply is
-    /// queued or being written.
-    pub fn load_model(&self, path: PathBuf) -> Result<(), ErrorCode> {
+    /// queued or being written. The failure says whether the current model
+    /// stays loaded.
+    pub fn load_model(&self, path: PathBuf) -> Result<(), LoadFailureView> {
         self.ask(|answer| Request::LoadModel { path, answer })
     }
 
@@ -434,7 +442,10 @@ impl ChatWorker {
     }
 
     /// Posts a request and waits for the coordinator's answer.
-    fn ask<T>(&self, request: impl FnOnce(Answer<T>) -> Request) -> Result<T, ErrorCode> {
+    fn ask<T, E: From<ErrorCode>>(
+        &self,
+        request: impl FnOnce(Answer<T, E>) -> Request,
+    ) -> Result<T, E> {
         let (answer, answered) = mpsc::channel();
         // Both steps fail only when the coordinator has stopped.
         self.requests
@@ -455,9 +466,11 @@ struct Coordinator {
     queue: GenerationQueue<Waiter>,
     /// Where jobs for the engine thread are posted.
     engine: Sender<EngineJob>,
-    /// The path of the model loaded, or being loaded: it may not leave the
-    /// library meanwhile.
-    model_path: Option<PathBuf>,
+    /// The path of the model loaded: it may not leave the library meanwhile.
+    loaded: Option<PathBuf>,
+    /// The path of the model being loaded. The one before stays loaded if
+    /// the engine refuses this one, so neither may leave the library.
+    loading: Option<PathBuf>,
     downloads: DownloadQueue,
     /// Measures and deletes what downloads left, here.
     downloader: Box<dyn ModelDownloader + Send>,
@@ -519,23 +532,20 @@ impl Coordinator {
                 let _ = answer.send(self.import_model(&path));
             }
             Request::LoadModel { path, answer } => self.load_model(&path, answer),
-            Request::ModelLoaded { outcome, answer } => {
-                self.queue.end_model_load();
-                if outcome.is_err() {
-                    // A refused load leaves no model, not even the one before.
-                    self.model_path = None;
-                }
-                let _ = answer.send(outcome.map_err(code_of));
+            Request::ModelLoaded {
+                outcome,
+                model_kept,
+                answer,
+            } => {
+                let _ = answer.send(self.end_load(outcome, model_kept));
             }
             Request::ListModels { answer } => {
                 let _ = answer.send(self.list_models());
             }
             Request::RemoveModel { path, answer } => {
-                let removed = use_cases::remove_local_model(
-                    self.library.as_mut(),
-                    &path,
-                    self.model_path.as_deref(),
-                );
+                let in_use: Vec<PathBuf> =
+                    self.loaded.iter().chain(&self.loading).cloned().collect();
+                let removed = use_cases::remove_local_model(self.library.as_mut(), &path, &in_use);
                 let _ = answer.send(removed.map_err(code_of));
             }
             Request::Download { action, answer } => {
@@ -594,25 +604,51 @@ impl Coordinator {
         }
     }
 
-    fn import_model(&mut self, path: &Path) -> Result<LocalModelView, ErrorCode> {
+    fn import_model(&mut self, path: &Path) -> Result<LocalModelView, ModelFailureView> {
         let model = use_cases::import_local_file(
             self.library.as_mut(),
             &self.gguf_engine,
             self.clock.as_ref(),
             path,
         )
-        .map_err(code_of)?;
+        .map_err(ModelFailureView::logged)?;
         Ok(LocalModelView::from(&model))
     }
 
     /// Hands the model of the library at `path` to the engine, unless there
     /// is none or the queue refuses a load now.
-    fn load_model(&mut self, path: &Path, answer: Answer<()>) {
+    fn load_model(&mut self, path: &Path, answer: Answer<(), LoadFailureView>) {
         match self.model_to_load(path) {
             Ok(model) => self.to_engine(EngineJob::Load { model, answer }),
             Err(refused) => {
-                let _ = answer.send(Err(code_of(refused)));
+                let _ = answer.send(Err(self.load_failure(refused)));
             }
+        }
+    }
+
+    /// The engine is done with the load of the model being loaded:
+    /// `model_kept` says, of a failed one, whether the model before still
+    /// is loaded.
+    fn end_load(
+        &mut self,
+        outcome: Result<(), ApplicationError>,
+        model_kept: bool,
+    ) -> Result<(), LoadFailureView> {
+        self.queue.end_model_load();
+        let new_model = self.loading.take();
+        if outcome.is_ok() {
+            self.loaded = new_model;
+        } else if !model_kept {
+            self.loaded = None;
+        }
+        outcome.map_err(|error| self.load_failure(error))
+    }
+
+    fn load_failure(&self, error: ApplicationError) -> LoadFailureView {
+        LoadFailureView {
+            failure: ModelFailureView::logged(error),
+            // While another model loads, the one before may be about to go.
+            model_kept: self.loaded.is_some() && self.loading.is_none(),
         }
     }
 
@@ -622,7 +658,7 @@ impl Coordinator {
     fn model_to_load(&mut self, path: &Path) -> Result<LocalModel, ApplicationError> {
         let model = use_cases::find_local_model(self.library.as_ref(), path)?;
         self.queue.begin_model_load()?;
-        self.model_path = Some(path.to_owned());
+        self.loading = Some(path.to_owned());
         Ok(model)
     }
 
@@ -832,10 +868,14 @@ fn run_engine(
 
 fn do_job(engine: &mut dyn InferenceEngine, job: EngineJob) -> Request {
     match job {
-        EngineJob::Load { model, answer } => Request::ModelLoaded {
-            outcome: use_cases::load_model(engine, &model),
-            answer,
-        },
+        EngineJob::Load { model, answer } => {
+            let outcome = use_cases::load_model(engine, &model);
+            Request::ModelLoaded {
+                model_kept: outcome.is_err() && engine.loaded_model().is_some(),
+                outcome,
+                answer,
+            }
+        }
         EngineJob::Write(job) => Request::ReplyWritten(use_cases::write_reply(engine, job)),
     }
 }
@@ -861,8 +901,8 @@ mod tests {
     };
     use libria_application::queue::GenerationState;
     use libria_domain::{
-        DownloadProgress, GenerationParams, HeaderFacts, Message, ModelDescriptor, ModelFile,
-        ModelFormat, ModelPackage, RemoteFile, RepositoryId, Sha256, Timestamp,
+        DownloadProgress, GenerationParams, HeaderFacts, MemoryShortage, Message, ModelDescriptor,
+        ModelFile, ModelFormat, ModelPackage, Reason, RemoteFile, RepositoryId, Sha256, Timestamp,
     };
     use libria_store::{SqliteConversationRepository, SqliteModelLibrary};
     use tempfile::TempDir;
@@ -981,6 +1021,16 @@ mod tests {
             spawn_with(FakeEngine::echoing(), FakeConversationRepository::default());
         worker.load_model(some_model_path()).unwrap();
         (worker, states)
+    }
+
+    /// The code of the failed load of the model at `path`.
+    fn load_error(worker: &ChatWorker, path: PathBuf) -> ErrorCode {
+        worker.load_model(path).unwrap_err().failure.code
+    }
+
+    /// The code of the refused import of the file at `path`.
+    fn import_error(worker: &ChatWorker, path: PathBuf) -> ErrorCode {
+        worker.import_model(path).unwrap_err().code
     }
 
     fn new_conversation(worker: &ChatWorker) -> ConversationId {
@@ -1300,7 +1350,10 @@ mod tests {
             worker.load_model(some_model_path())
         });
 
-        assert_eq!(result, Ok(Err(ErrorCode::ModelInUse)));
+        assert_eq!(
+            result.map(|refused| refused.map_err(|error| (error.failure.code, error.model_kept))),
+            Ok(Err((ErrorCode::ModelInUse, true)))
+        );
     }
 
     /// Has the model reply in `first`. As soon as its first chunk shows up,
@@ -1451,14 +1504,81 @@ mod tests {
         let worker = worker_with(engine, FakeConversationRepository::default());
 
         assert_eq!(
-            worker.load_model(some_model_path()),
-            Err(ErrorCode::ModelNotFound)
+            load_error(&worker, some_model_path()),
+            ErrorCode::ModelNotFound
         );
         // The failed load does not leave the worker loading.
         assert_eq!(
-            worker.load_model(some_model_path()),
-            Err(ErrorCode::ModelNotFound)
+            load_error(&worker, some_model_path()),
+            ErrorCode::ModelNotFound
         );
+    }
+
+    /// A worker with two models in its library, the one at
+    /// [`some_model_path`] loaded and the other, at [`file_to_import`],
+    /// which its engine refuses with `error` before trying to load it.
+    fn worker_refusing_another_model(error: InferenceError) -> ChatWorker {
+        let engine = FakeEngine::replying(&["Hi"])
+            .requiring_a_loaded_model()
+            .refusing_to_load(&file_to_import(), error);
+        let worker = worker_with(engine, FakeConversationRepository::default());
+        worker.load_model(some_model_path()).unwrap();
+        worker.import_model(file_to_import()).unwrap();
+        worker
+    }
+
+    #[test]
+    fn a_model_refused_before_it_loads_leaves_the_one_before_replying() {
+        let shortage = MemoryShortage {
+            needed_bytes: 9_000,
+            available_bytes: 4_000,
+        };
+        let refusal = InferenceError::from(Reason::TooLarge(Some(shortage)));
+        let worker = worker_refusing_another_model(refusal);
+        let conversation = new_conversation(&worker);
+
+        let failure = worker.load_model(file_to_import()).unwrap_err();
+
+        assert!(failure.model_kept);
+        assert_eq!(failure.failure.code, ErrorCode::NotEnoughMemory);
+        assert_eq!(failure.failure.needed_bytes, Some(9_000));
+        assert_eq!(failure.failure.available_bytes, Some(4_000));
+        let sent = worker.send_message(conversation, "Hello".to_owned(), ignore_chunks);
+        assert_eq!(sent, Ok(()));
+        // The model kept is still in use, and the refused one no longer is.
+        assert_eq!(
+            worker.remove_model(some_model_path()),
+            Err(ErrorCode::ModelLoaded)
+        );
+        assert_eq!(worker.remove_model(file_to_import()), Ok(()));
+    }
+
+    #[test]
+    fn a_failed_load_that_leaves_no_model_says_so() {
+        let error = InferenceError::EngineFailure("invalid vector subscript".to_owned());
+        let worker = worker_with(
+            FakeEngine::failing_to_load(error),
+            FakeConversationRepository::default(),
+        );
+
+        let failure = worker.load_model(some_model_path()).unwrap_err();
+
+        assert!(!failure.model_kept);
+        assert_eq!(
+            failure.failure.details.as_deref(),
+            Some("invalid vector subscript")
+        );
+        assert_eq!(worker.remove_model(some_model_path()), Ok(()));
+    }
+
+    #[test]
+    fn a_load_refused_before_the_engine_leaves_the_model_loaded() {
+        let worker = loaded_worker_replying(&["Hi"]);
+
+        let failure = worker.load_model(file_to_import()).unwrap_err();
+
+        assert_eq!(failure.failure.code, ErrorCode::ModelNotInLibrary);
+        assert!(failure.model_kept);
     }
 
     #[test]
@@ -1466,8 +1586,8 @@ mod tests {
         let worker = worker_replying(&["Hi"]);
 
         assert_eq!(
-            worker.load_model(file_to_import()),
-            Err(ErrorCode::ModelNotInLibrary)
+            load_error(&worker, file_to_import()),
+            ErrorCode::ModelNotInLibrary
         );
         // Not left loading: the model of the library still loads.
         assert_eq!(worker.load_model(some_model_path()), Ok(()));
@@ -1504,12 +1624,12 @@ mod tests {
         let worker = worker_replying(&["Hi"]);
 
         assert_eq!(
-            worker.import_model(not_a_model()),
-            Err(ErrorCode::UnsupportedFormat)
+            import_error(&worker, not_a_model()),
+            ErrorCode::UnsupportedFormat
         );
         assert_eq!(
-            worker.load_model(not_a_model()),
-            Err(ErrorCode::ModelNotInLibrary)
+            load_error(&worker, not_a_model()),
+            ErrorCode::ModelNotInLibrary
         );
     }
 
@@ -1528,11 +1648,8 @@ mod tests {
         );
         let worker = ChatWorker::spawn(ports, WorkerEvents::default()).unwrap();
 
-        assert_eq!(
-            worker.import_model(path.clone()),
-            Err(ErrorCode::NotChatModel)
-        );
-        assert_eq!(worker.load_model(path), Err(ErrorCode::ModelNotInLibrary));
+        assert_eq!(import_error(&worker, path.clone()), ErrorCode::NotChatModel);
+        assert_eq!(load_error(&worker, path), ErrorCode::ModelNotInLibrary);
     }
 
     #[test]
@@ -1540,8 +1657,8 @@ mod tests {
         let worker = worker_replying(&["Hi"]);
 
         assert_eq!(
-            worker.import_model(PathBuf::from("/home/me/gone.gguf")),
-            Err(ErrorCode::ModelNotFound)
+            import_error(&worker, PathBuf::from("/home/me/gone.gguf")),
+            ErrorCode::ModelNotFound
         );
     }
 
@@ -1565,8 +1682,14 @@ mod tests {
         let id = ConversationId::from_uuid(Uuid::from_u128(1));
         let stopped = Err(ErrorCode::EngineStopped);
 
-        assert_eq!(worker.load_model(some_model_path()), stopped);
-        assert_eq!(worker.import_model(file_to_import()).map(|_| ()), stopped);
+        assert_eq!(
+            worker.load_model(some_model_path()),
+            Err(ErrorCode::EngineStopped.into())
+        );
+        assert_eq!(
+            worker.import_model(file_to_import()).map(|_| ()),
+            Err(ErrorCode::EngineStopped.into())
+        );
         assert_eq!(worker.create_conversation().map(|_| ()), stopped);
         assert_eq!(worker.list_conversations().map(|_| ()), stopped);
         assert_eq!(worker.open_conversation(id).map(|_| ()), stopped);
@@ -1585,6 +1708,14 @@ mod tests {
     impl InferenceEngine for PanickingEngine {
         fn load_model(&mut self, _model: &ModelDescriptor) -> Result<(), InferenceError> {
             Ok(())
+        }
+
+        fn check_model(&self, _: &ModelDescriptor, _: u64) -> Result<(), InferenceError> {
+            Ok(())
+        }
+
+        fn held_bytes(&self) -> u64 {
+            0
         }
 
         fn unload_model(&mut self) {}
@@ -1633,6 +1764,14 @@ mod tests {
             Ok(())
         }
 
+        fn check_model(&self, _: &ModelDescriptor, _: u64) -> Result<(), InferenceError> {
+            Ok(())
+        }
+
+        fn held_bytes(&self) -> u64 {
+            0
+        }
+
         fn unload_model(&mut self) {}
 
         fn loaded_model(&self) -> Option<&ModelDescriptor> {
@@ -1664,6 +1803,14 @@ mod tests {
     impl InferenceEngine for ReadingEngine {
         fn load_model(&mut self, _model: &ModelDescriptor) -> Result<(), InferenceError> {
             Ok(())
+        }
+
+        fn check_model(&self, _: &ModelDescriptor, _: u64) -> Result<(), InferenceError> {
+            Ok(())
+        }
+
+        fn held_bytes(&self) -> u64 {
+            0
         }
 
         fn unload_model(&mut self) {}

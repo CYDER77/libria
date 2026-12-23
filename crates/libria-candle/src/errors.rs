@@ -1,6 +1,7 @@
 use std::fmt::Display;
 
 use libria_application::ports::InferenceError;
+use libria_domain::Reason;
 
 /// Turns an error of candle, met while doing `what`, into the port's
 /// error.
@@ -9,11 +10,29 @@ use libria_application::ports::InferenceError;
 pub(crate) fn from_candle(what: &str) -> impl FnOnce(candle_core::Error) -> InferenceError {
     let what = what.to_owned();
     move |error| match innermost(&error) {
+        // A weights file whose header is wrong, or that was cut short.
+        candle_core::Error::SafeTensor(_) => InferenceError::Unusable {
+            reason: Reason::DamagedFile,
+            details: Some(format!("{what}: {}", said(&error))),
+        },
         // A weights file the system could not open or map.
         candle_core::Error::Io(_) => InferenceError::ModelNotFound,
         // The architecture asked for a weight that no file holds.
-        candle_core::Error::CannotFindTensor { .. } => InferenceError::IncompleteModel,
-        _ => failure(&what, error),
+        candle_core::Error::CannotFindTensor { .. } => Reason::MissingFiles(None).into(),
+        _ => failure(&what, said(&error)),
+    }
+}
+
+/// The error in candle's words, naming its file without the folder: these
+/// words may end in a public bug report, and a folder often has its user's
+/// name.
+fn said(error: &candle_core::Error) -> String {
+    match error {
+        candle_core::Error::WithPath { inner, path } => {
+            let file = path.file_name().unwrap_or_default();
+            format!("{}: {}", file.to_string_lossy(), said(inner))
+        }
+        other => other.to_string(),
     }
 }
 
@@ -72,7 +91,7 @@ mod tests {
 
         assert_eq!(
             from_candle("loading the weights")(error),
-            InferenceError::IncompleteModel
+            Reason::MissingFiles(None).into()
         );
     }
 

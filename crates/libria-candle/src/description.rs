@@ -38,6 +38,7 @@ impl EngineDescription for CandleDescription {
             // The engine runs a closed list: it knows no other architecture.
             not_chat_architectures: Vec::new(),
             tensor_types: strings(TENSOR_TYPES),
+            tensor_type_numbers: Vec::new(),
             // The engine reads plain floats only.
             quantization_methods: Vec::new(),
         }

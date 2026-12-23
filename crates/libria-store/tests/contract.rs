@@ -115,7 +115,7 @@ impl LibraryDisk for TemporaryLibrary {
     }
 
     fn write_gguf_file(&mut self, name: &str, header: &HeaderFacts, size: usize) -> PathBuf {
-        let mut content = GgufBytes::saying(header).build();
+        let mut content = GgufBytes::saying(header).build_file();
         assert!(content.len() <= size, "the header takes {}", content.len());
         content.resize(size, 0);
         self.write_file(name, &content)

@@ -202,6 +202,7 @@
         onRemove={(model) => (removing = model)}
         onDownload={(model, file) => (confirming = { model, file })}
         onOpenLink={(url) => backend.openLink(url)}
+        onCopy={(text) => backend.copyText(text)}
       />
     {:else}
       <div class="body" class:narrow={layout.narrow}>
@@ -245,9 +246,13 @@
           </main>
 
           <footer class="footer">
-            {#if session.error !== null}
+            {#if session.failure !== null}
               <div class="error">
-                <ErrorBanner code={session.error} onDismiss={() => session.dismissError()} />
+                <ErrorBanner
+                  failure={session.failure}
+                  onDismiss={() => session.dismissError()}
+                  onCopy={(text) => backend.copyText(text)}
+                />
               </div>
             {/if}
             <Composer

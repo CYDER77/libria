@@ -159,16 +159,18 @@ their own, llama-server: "the server check" means running
     again: about G again, within 150 MB, and one server. Switch twice
     more: the readings do not grow, and there is never more than one
     server.
-20. **A refused model leaves none.** Make a copy of the safetensors
-    model without its tokenizer:
+20. **A refused model leaves the one before.** Make a copy of the
+    safetensors model without its tokenizer:
     `cp -r "$XDG_DATA_HOME"/org.libria.desktop/models/Qwen/Qwen2.5-0.5B-Instruct "$XDG_DATA_HOME/broken" && rm "$XDG_DATA_HOME/broken/tokenizer.json"`.
-    With the safetensors model in use, "Import a safetensors folder…"
-    `broken`, then Use it: "A file is missing from this model's
-    folder…", the terminal says `the model's folder lacks
-    tokenizer.json`, and the top bar says "Choose a model…": none is
-    loaded, not even the one before, and the memory check is back near
-    what it was before any model loaded. Remove `broken` from My models:
-    the folder stays where it is.
+    With the GGUF model in use, "Import a safetensors folder…" `broken`,
+    then Use it: "The file tokenizer.json is missing from this model's
+    folder…", and the top bar still names the GGUF model, which answers a
+    message. Remove `broken` from My models: the folder stays where it is.
+    Then a failure of the engine itself: import a copy of the GGUF file, cut
+    its end (`truncate -s -32 <copy>`) and Use it: "The model's file is
+    damaged or incomplete…", with "Technical details" folded below. Unfold
+    them: they name the engine and its last lines, no folder of yours, and
+    Copy puts them on the clipboard. The top bar says no model is loaded.
 21. **Pause, then cancel at once.** Download the safetensors model of
     `Qwen/Qwen2.5-1.5B-Instruct` (about 3 GB). Once it has started, click
     Pause, then Cancel straight away. Its row disappears; within a

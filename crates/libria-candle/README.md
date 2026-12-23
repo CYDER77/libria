@@ -17,7 +17,7 @@ types.
 
 A safetensors model is a folder in Hugging Face's layout. Before anything
 loads, the engine checks it holds every file it reads, and names the
-first one missing (`InferenceError::MissingModelFile`):
+first one missing (`InferenceError::Unusable`, for `Reason::MissingFiles`):
 
 | File                           | Needed for                                             |
 |--------------------------------|--------------------------------------------------------|
@@ -32,20 +32,20 @@ Then:
 
 - **Architectures**: a closed list, read from `model_type` and mapped to
   candle's implementations. Only `qwen2` (Qwen2 and Qwen2.5) for now; any
-  other is refused with `InferenceError::UnsupportedArchitecture`, which
+  other is refused for `Reason::UnknownArchitecture`, which
   names it. Each new family comes with a real-model test.
 - **Chat template**: the model's own Jinja template, run with
   [minijinja](https://github.com/mitsuhiko/minijinja) set up as Hugging
   Face's transformers runs it (`trim_blocks`, `lstrip_blocks`, Python's
   string and dict methods, `raise_exception`, `tojson`). A model without
-  a template is refused with `MissingChatTemplate`; one that does not
+  a template is refused for `NoChatTemplate`; one that does not
   compile, or fails on a one-message conversation, with
   `UnsupportedChatTemplate`, both when the model loads; the reason goes
   to the log.
 - **Memory**: before the weights load, the memory the model needs is
   compared with what the computer has to spare, through the
   `SystemMemory` port given to `CandleEngine::new`. A model that does not
-  fit is refused with `InferenceError::NotEnoughMemory`, which holds both
+  fit is refused for `Reason::TooLarge`, which holds both
   counts, rather than pushing the system into swap. The estimate, from
   the weights' headers and `config.json`: the weights in F16, the
   largest one once more as stored (it is read, then converted), the keys
@@ -58,9 +58,13 @@ Then:
   loads.
 - **Order of a load**: everything that can be checked without the
   weights is checked first (files, architecture, template, tokenizer,
-  weights headers), so such a refusal keeps the model loaded. Then the
-  model loaded is freed, the memory measured, and the weights load: a
+  weights headers, and the memory, counting what the model loaded will
+  give back), so such a refusal keeps the model loaded. Then the
+  model loaded is freed, the memory measured again, and the weights load: a
   refusal or a failure there leaves no model loaded.
+- **Damaged weights**: a weights file with a wrong header or cut short is
+  refused for `Reason::DamagedFile`, with the library's words as details,
+  which name the file and not its folder.
 - **Precision**: weights are converted to F16 as they load. BF16, their
   usual type, runs about five times slower on the CPU (ADR 0001).
 - Streams the reply as valid UTF-8 text: a character split between two

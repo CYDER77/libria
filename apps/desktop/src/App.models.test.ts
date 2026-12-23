@@ -862,13 +862,25 @@ describe('My models', () => {
   })
 
   it('says why a file could not be imported', async () => {
-    backend.importFailure = 'unsupported_format'
+    backend.importFailure = { code: 'unsupported_format' }
     renderApp()
     await openModels(en.models.mine)
 
     await userEvent.click(button(en.models.importFile))
 
     expect((await screen.findByRole('alert')).textContent).toContain(en.errors.unsupported_format)
+  })
+
+  it('names what a refused file is made of', async () => {
+    backend.importFailure = { code: 'unsupported_quantization', name: '145' }
+    renderApp()
+    await openModels(en.models.mine)
+
+    await userEvent.click(button(en.models.importFile))
+
+    expect((await screen.findByRole('alert')).textContent).toContain(
+      en.models.unsupportedQuantization('145'),
+    )
   })
 })
 

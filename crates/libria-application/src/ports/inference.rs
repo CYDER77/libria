@@ -1,6 +1,6 @@
 use std::ops::ControlFlow;
 
-use libria_domain::{GenerationParams, Message, ModelDescriptor};
+use libria_domain::{GenerationParams, Message, ModelDescriptor, Reason};
 
 /// The port through which the application drives a language model,
 /// whatever library runs it. Every call blocks until it is done.
@@ -10,8 +10,20 @@ use libria_domain::{GenerationParams, Message, ModelDescriptor};
 /// is the caller's job, not this port's: the desktop app gives it to a
 /// thread of its own, which only loads models and writes replies.
 pub trait InferenceEngine {
+    /// Refuses `model` when the engine can tell, without loading it, that it
+    /// cannot run it. Changes nothing: the model loaded stays loaded. An
+    /// engine that finds nothing against the model may still fail to load
+    /// it.
+    ///
+    /// `freed_bytes` is the memory others will have given back by the time
+    /// the model loads, to count as free. The model this engine holds makes
+    /// room too, which it counts itself.
+    fn check_model(&self, model: &ModelDescriptor, freed_bytes: u64) -> Result<(), InferenceError>;
+
     /// Loads the model that later replies will use, in place of any model
-    /// loaded before.
+    /// loaded before. What [`Self::check_model`] refuses is refused here
+    /// too, and leaves the model loaded before as it is; a failure past
+    /// that point may leave none.
     fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), InferenceError>;
 
     /// Frees the model loaded, if any, so that it no longer takes memory;
@@ -19,6 +31,10 @@ pub trait InferenceEngine {
     /// model loaded does nothing. This lets several engines share the
     /// machine with one model in memory at a time.
     fn unload_model(&mut self);
+
+    /// About how much memory the model loaded takes, in bytes, which
+    /// unloading it gives back; 0 when no model is loaded.
+    fn held_bytes(&self) -> u64;
 
     /// The model that replies would use now, or `None` when no model is
     /// loaded. After a failed load this says which model, if any, is still
@@ -57,39 +73,15 @@ pub enum InferenceError {
     /// format it claims.
     #[error("model format not supported by this engine")]
     UnsupportedFormat,
-    /// The model file holds only part of a model, not all its layers: a
-    /// multi-token prediction head, for example, which only speeds up the
-    /// model it goes with. It cannot write a reply on its own.
-    #[error("the model file holds only part of a model")]
-    IncompleteModel,
-    /// The file goes with a model, such as a vision projector, which only
-    /// lets the model it goes with see images. It cannot chat on its own.
-    #[error("the file goes with a model and is none itself")]
-    CompanionFile,
-    /// The file holds a model of another kind than chat models: one that
-    /// turns texts into numbers, speaks, draws, drafts for another model...
-    /// Holds its architecture as the file names it.
-    #[error("the architecture {0:?} is not that of a chat model")]
-    NotChatModel(String),
-    /// The model is a folder that lacks a file it needs. Holds the file's
-    /// name within the folder, such as `tokenizer.json` or one part of
-    /// the weights, so that the user can be told which one.
-    #[error("the model folder lacks {0}")]
-    MissingModelFile(String),
-    /// The model's architecture, the family of networks it belongs to, is
-    /// not one this engine runs. Holds its name as the model states it,
-    /// such as `qwen2` or `mamba`.
-    #[error("model architecture {0:?} not supported by this engine")]
-    UnsupportedArchitecture(String),
-    /// The model needs more memory than the computer has to spare, so it
-    /// was not loaded: trying would push everything else out to disk and
-    /// freeze the computer. Both counts are in bytes, the need estimated.
-    #[error("the model needs {needed_bytes} bytes of memory, {available_bytes} are free")]
-    NotEnoughMemory {
-        /// What loading the model and writing a reply would take.
-        needed_bytes: u64,
-        /// What the computer had to spare when the model was to load.
-        available_bytes: u64,
+    /// The model cannot be run, for this reason: one of the list the
+    /// catalogue and the import give too.
+    #[error("the model cannot be run: {reason:?}")]
+    Unusable {
+        /// Why.
+        reason: Reason,
+        /// What the engine said when it failed to load the model, for bug
+        /// reports, or `None` when the model was refused before that.
+        details: Option<String>,
     },
     /// A reply was asked for before any model was loaded.
     #[error("no model is loaded")]
@@ -97,15 +89,6 @@ pub enum InferenceError {
     /// The conversation is longer than the model's context window.
     #[error("conversation is longer than the model's context window")]
     ContextTooLong,
-    /// The model file carries no chat template, so the engine cannot lay
-    /// out the conversation the way the model was trained to read it. This
-    /// is usually a base model rather than a chat (instruct) model.
-    #[error("the model file has no chat template")]
-    MissingChatTemplate,
-    /// The model file carries a chat template that this engine cannot
-    /// apply.
-    #[error("the model's chat template is not supported by this engine")]
-    UnsupportedChatTemplate,
     /// The engine ended on its own while it loaded a model or wrote a reply,
     /// or since the last one: it runs in a process apart from the app, which
     /// goes on. No model is loaded any more. The text says how it ended, for
@@ -121,4 +104,31 @@ pub enum InferenceError {
     /// library and is meant for logs, never shown as is.
     #[error("inference engine failure: {0}")]
     EngineFailure(String),
+}
+
+impl InferenceError {
+    /// What the engine said of its failure, in its own words: technical, for
+    /// logs and bug reports.
+    pub fn details(&self) -> Option<&str> {
+        match self {
+            Self::Unusable { details, .. } => details.as_deref(),
+            Self::EngineCrashed(details)
+            | Self::EngineTimedOut(details)
+            | Self::EngineFailure(details) => Some(details),
+            Self::ModelNotFound
+            | Self::UnsupportedFormat
+            | Self::NoModelLoaded
+            | Self::ContextTooLong => None,
+        }
+    }
+}
+
+/// A model refused before the engine tried to load it.
+impl From<Reason> for InferenceError {
+    fn from(reason: Reason) -> Self {
+        Self::Unusable {
+            reason,
+            details: None,
+        }
+    }
 }

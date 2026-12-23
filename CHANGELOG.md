@@ -57,9 +57,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A GGUF file is refused as a companion, at import and at load, when it
   gives itself any type but `model` (`general.type`), or when it holds no
   layer of the model it names, such as embeddings published apart.
+- A model that cannot run says why, by the same reasons in the catalogue,
+  the census, an import and a load. New ones: a damaged or truncated file
+  (`damaged_file`), weights of a type the engine does not know
+  (`unsupported_quantization`, naming it), and for a GGUF model too little
+  memory, with what it needs and what is free. The missing file of a
+  folder and an architecture not supported are named in the message too.
+- When `llama-server` fails to load a model, its error lines give the
+  reason when they can, and its last lines are shown as technical details,
+  folded, to copy into a bug report. They name the model's file, never the
+  user's folders.
 
 ### Changed
 
+- A model refused before the engine tries to load it leaves the one in use
+  loaded, and the screen says so. GGUF files are checked before
+  `llama-server` starts: their header, their tensors' types, their length
+  and the memory they need.
+- In `libria-application`: `InferenceError::Unusable` holds the domain's
+  `Reason` and the engine's own words, in place of `IncompleteModel`,
+  `CompanionFile`, `NotChatModel`, `MissingModelFile`,
+  `UnsupportedArchitecture`, `NotEnoughMemory`, `MissingChatTemplate` and
+  `UnsupportedChatTemplate`. The `InferenceEngine` port gains `check_model`
+  and `held_bytes`. A GGUF file whose header is damaged is refused at
+  import as `damaged_file`, no longer as `unsupported_format`.
+- The commands `import_model` and `load_model` fail with an object: the
+  code, what the message needs (a name, two sizes), the technical details,
+  and for a load whether the model before is kept (`modelKept`).
 - In `libria-domain`: the temperature and the top-p of `GenerationParams`
   are optional, and left out by default, so that an engine can apply what
   the model recommends. `libria-candle` cannot tell, and keeps 0.8 and

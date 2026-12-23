@@ -28,10 +28,13 @@ export interface Backend {
   chooseModelFolder(): Promise<string | null>
   /**
    * Adds the GGUF file or safetensors folder at `path` to the library where
-   * it is, once checked; resolves with its entry.
+   * it is, once checked; resolves with its entry, or rejects with a `Failure`.
    */
   importModel(path: string): Promise<LocalModelView>
-  /** Loads the model of the library at `path`; resolves once it is loaded. */
+  /**
+   * Loads the model of the library at `path`; resolves once it is loaded,
+   * or rejects with a `LoadFailure`.
+   */
   loadModel(path: string): Promise<void>
   /** Every model of the library, in the order they were added. */
   listModels(): Promise<LocalModelView[]>

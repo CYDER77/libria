@@ -44,7 +44,7 @@ pub enum GgufError {
 pub fn read_header(prefix: &[u8]) -> Result<HeaderReading, GgufError> {
     let mut values = Values::default();
     match Fields::of(prefix).header_into(&mut values) {
-        Ok(()) => Ok(HeaderReading::Facts(values.facts())),
+        Ok(header_bytes) => Ok(HeaderReading::Facts(values.facts(header_bytes))),
         Err(Stop::Short(needed)) if needed > MAX_HEADER_BYTES => {
             Err(GgufError::Damaged("a length no header reaches"))
         }
@@ -118,7 +118,9 @@ impl<'prefix> Fields<'prefix> {
         }
     }
 
-    fn header_into(&mut self, values: &mut Values<'prefix>) -> Result<(), Stop> {
+    /// Reads the whole header into `values`, and gives how many bytes it
+    /// takes.
+    fn header_into(&mut self, values: &mut Values<'prefix>) -> Result<u64, Stop> {
         // A prefix shorter than the signature may already differ from it.
         let start = &self.prefix[..self.prefix.len().min(SIGNATURE.len())];
         if !SIGNATURE.starts_with(start) {
@@ -145,10 +147,11 @@ impl<'prefix> Fields<'prefix> {
         }
         for left in (0..tensors).rev() {
             self.to_follow = left.saturating_mul(SMALLEST_TENSOR);
-            values.tensor(self.text()?);
-            self.skip_tensor_layout()?;
+            let name = self.text()?;
+            let (tensor_type, offset) = self.tensor_layout()?;
+            values.tensor(name, tensor_type, offset);
         }
-        Ok(())
+        Ok(self.position as u64)
     }
 
     /// One metadata entry, kept in `values` when it is a text or a
@@ -205,15 +208,15 @@ impl<'prefix> Fields<'prefix> {
         Ok(())
     }
 
-    /// Passes over what follows a tensor's name: its dimensions, its type
-    /// and where its data starts.
-    fn skip_tensor_layout(&mut self) -> Result<(), Stop> {
+    /// What follows a tensor's name: its dimensions, passed over, then its
+    /// type and where its data starts, counted from the first tensor's.
+    fn tensor_layout(&mut self) -> Result<(u32, u64), Stop> {
         let dimensions = self.u32()?;
         if dimensions > MAX_DIMENSIONS {
             return Err(damaged("a tensor with too many dimensions"));
         }
-        self.bytes(8 * u64::from(dimensions) + 4 + 8)?;
-        Ok(())
+        self.bytes(8 * u64::from(dimensions))?;
+        Ok((self.u32()?, self.u64()?))
     }
 
     /// The bytes of a text, which should be UTF-8.
@@ -323,6 +326,9 @@ mod tests {
                 form: CandidateForm::Model,
                 architecture: Some("qwen2".to_owned()),
                 holds_layers: true,
+                tensor_types: vec![0],
+                least_file_bytes: a_model().build().len().next_multiple_of(32) as u64 + 32,
+                bytes_per_token: 0,
                 chat_template: Some(ChatTemplate::new(TEMPLATE)),
             }
         );
@@ -336,6 +342,11 @@ mod tests {
                 form: CandidateForm::Model,
                 architecture: None,
                 holds_layers: false,
+                tensor_types: vec![0],
+                // The header takes 86 bytes; the tensor starts at the next
+                // multiple of 32.
+                least_file_bytes: 96,
+                bytes_per_token: 0,
                 chat_template: None,
             }
         );

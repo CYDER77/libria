@@ -19,8 +19,9 @@ use std::path::{Path, PathBuf};
 
 use libria_application::contract::engine_description as rules;
 use libria_application::contract::inference_engine::{CONTEXT_WINDOW_TOKENS, EngineBench};
+use libria_application::fakes::FakeSystemMemory;
 use libria_application::ports::{EngineDescription, InferenceEngine, InferenceError};
-use libria_domain::{ChatTemplate, ModelDescriptor, ModelFormat};
+use libria_domain::{ChatTemplate, MemoryShortage, ModelDescriptor, ModelFormat, Reason};
 use libria_llama_server::{
     LlamaServerDescription, LlamaServerEngine, LlamaServerSettings, ServerProgram,
 };
@@ -42,6 +43,13 @@ fn model_path() -> PathBuf {
     std::env::var_os("LIBRIA_TEST_MODEL")
         .expect("LIBRIA_TEST_MODEL must hold the path of a GGUF chat model")
         .into()
+}
+
+fn engine_with_memory(
+    settings: LlamaServerSettings,
+    memory: FakeSystemMemory,
+) -> LlamaServerEngine {
+    LlamaServerEngine::new(program(), settings, Box::new(memory))
 }
 
 fn gguf(path: impl Into<PathBuf>) -> ModelDescriptor {
@@ -70,7 +78,7 @@ impl EngineBench for RealBench {
             context_size: NonZeroU32::new(CONTEXT_WINDOW_TOKENS).unwrap(),
             ..LlamaServerSettings::default()
         };
-        LlamaServerEngine::new(program(), settings)
+        engine_with_memory(settings, FakeSystemMemory::with_available(u64::MAX))
     }
 
     fn chat_model(&mut self) -> ModelDescriptor {
@@ -144,7 +152,126 @@ fn a_model_whose_template_cannot_be_applied_is_refused_for_it() {
     let refused = bench.engine().load_model(&gguf(path));
 
     // Found in the server's log, whose words may change with a build.
-    assert_eq!(refused, Err(InferenceError::UnsupportedChatTemplate));
+    let Err(InferenceError::Unusable { reason, details }) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(reason, Reason::UnsupportedChatTemplate);
+    assert_told(details, "chat template");
+}
+
+/// What the server said is there for a bug report, without the user's
+/// folders.
+fn assert_told(details: Option<String>, what: &str) {
+    let details = details.expect("no details");
+    assert!(details.contains(what), "{details}");
+    assert!(details.contains("llama.cpp b"), "{details}");
+    assert!(!details.contains(env!("CARGO_TARGET_TMPDIR")), "{details}");
+}
+
+#[test]
+#[ignore = "needs a real model: set LIBRIA_TEST_MODEL, then run `just test-model`"]
+fn a_model_cut_short_is_refused_as_damaged_by_our_check_or_by_the_server_s() {
+    let mut bench = RealBench::new();
+    let path = bench.folder.path().join("cut.gguf");
+    fs::copy(model_path(), &path).unwrap();
+    let whole = fs::metadata(&path).unwrap().len();
+    let cut_at = |length: u64| {
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_len(length).unwrap();
+    };
+
+    // In the middle of the last tensor: only the server can tell.
+    cut_at(whole - 32);
+    let by_the_server = bench.engine().load_model(&gguf(&path));
+    cut_at(whole / 2);
+    let by_us = bench.engine().load_model(&gguf(&path));
+
+    let Err(InferenceError::Unusable { reason, details }) = by_the_server else {
+        panic!("{by_the_server:?}");
+    };
+    assert_eq!(reason, Reason::DamagedFile);
+    assert_told(details, "corrupted or incomplete");
+    assert_eq!(by_us, Err(Reason::DamagedFile.into()));
+}
+
+#[test]
+#[ignore = "needs a real model: set LIBRIA_TEST_MODEL, then run `just test-model`"]
+fn a_model_that_lacks_a_tensor_is_refused_as_incomplete() {
+    let mut bench = RealBench::new();
+    let path = bench.folder.path().join("lacking.gguf");
+    fs::copy(model_path(), &path).unwrap();
+    overwrite(&path, b"blk.1.attn_q.weight", b"blk.1.attn_z");
+
+    let refused = bench.engine().load_model(&gguf(&path));
+
+    let Err(InferenceError::Unusable { reason, details }) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(reason, Reason::MissingFiles(None));
+    assert_told(details, "blk.1.attn_q.weight");
+}
+
+#[test]
+#[ignore = "needs a real model: set LIBRIA_TEST_MODEL, then run `just test-model`"]
+fn weights_of_a_type_the_engine_does_not_know_are_refused_before_it_starts() {
+    let mut bench = RealBench::new();
+    let path = bench.folder.path().join("exotic.gguf");
+    fs::copy(model_path(), &path).unwrap();
+    // After the name: the number of dimensions, two of 8 bytes, the type.
+    let name = find(&path, b"blk.1.attn_q.weight");
+    write_at(&path, name + 19 + 4 + 16, &145u32.to_le_bytes());
+
+    let refused = bench.engine().load_model(&gguf(&path));
+
+    assert_eq!(
+        refused,
+        Err(Reason::UnknownTensorType("145".to_owned()).into())
+    );
+}
+
+#[test]
+#[ignore = "needs a real model: set LIBRIA_TEST_MODEL, then run `just test-model`"]
+fn a_model_the_computer_s_memory_cannot_hold_may_fit_in_its_graphics_card_s() {
+    let memory = || FakeSystemMemory::with_available(1);
+    let settings = LlamaServerSettings::default();
+    let model = gguf(model_path());
+
+    let checked = engine_with_memory(settings, memory()).check_model(&model, 0);
+
+    match checked {
+        // This machine has a graphics card with room for the model.
+        Ok(()) => {}
+        // It has none, or one that is full: its memory was counted.
+        Err(InferenceError::Unusable {
+            reason:
+                Reason::TooLarge(Some(MemoryShortage {
+                    needed_bytes,
+                    available_bytes,
+                })),
+            details: None,
+        }) => assert!((1..needed_bytes).contains(&available_bytes)),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Where `text` first is in the header of the file at `path`.
+fn find(path: &Path, text: &[u8]) -> u64 {
+    let mut header = Vec::new();
+    let file = File::open(path).unwrap();
+    file.take(64 << 20).read_to_end(&mut header).unwrap();
+    let found = header.windows(text.len()).position(|w| w == text);
+    found.expect("the model lacks it") as u64
+}
+
+fn write_at(path: &Path, position: u64, bytes: &[u8]) {
+    let mut file = File::options().write(true).open(path).unwrap();
+    file.seek(SeekFrom::Start(position)).unwrap();
+    file.write_all(bytes).unwrap();
+}
+
+/// Writes `new` over the start of the first `old` in the header.
+fn overwrite(path: &Path, old: &[u8], new: &[u8]) {
+    write_at(path, find(path, old), new);
 }
 
 /// Makes the first statement of a model's chat template, `{% … %}`, one no

@@ -20,7 +20,12 @@
 //!     executable: "/opt/libria/engine/llama-server".into(),
 //!     checksum: "the SHA-256 pinned in engines/llama-server.toml".to_owned(),
 //! };
-//! let mut engine = LlamaServerEngine::new(program, LlamaServerSettings::default());
+//! # struct MachineMemory;
+//! # impl libria_application::ports::SystemMemory for MachineMemory {
+//! #     fn available_bytes(&self) -> Option<u64> { None }
+//! # }
+//! let settings = LlamaServerSettings::default();
+//! let mut engine = LlamaServerEngine::new(program, settings, Box::new(MachineMemory));
 //! let model = ModelDescriptor::new("Qwen", "/models/qwen.gguf", ModelFormat::Gguf)?;
 //! engine.load_model(&model)?;
 //!
@@ -37,11 +42,13 @@ mod capabilities;
 mod client;
 mod command;
 mod description;
+mod devices;
 mod engine;
 mod log;
 mod model_file;
 mod program;
 mod reasoning;
+mod refusal;
 mod request;
 mod server;
 mod settings;

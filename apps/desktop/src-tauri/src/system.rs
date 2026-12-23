@@ -44,9 +44,8 @@ pub struct MachineMemory;
 impl SystemMemory for MachineMemory {
     fn available_bytes(&self) -> Option<u64> {
         // A fresh reading each time: the port is asked rarely (when a
-        // repository's files are listed, and before a safetensors model
-        // loads, just after the model before it was freed), and reading
-        // only the RAM is quick.
+        // repository's files are listed, and before a model loads), and
+        // reading only the RAM is quick.
         let mut system = System::new();
         system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
         // 0 is what sysinfo gives when the system did not tell.
@@ -56,8 +55,8 @@ impl SystemMemory for MachineMemory {
 
 /// The engines that run the models on this computer, one per format:
 /// llama.cpp's server, `server`, for GGUF models (ADR 0002), and candle for
-/// safetensors models (ADR 0001), which checks the memory to spare before
-/// it loads one. Public so that the real-model tests run the app's own
+/// safetensors models (ADR 0001). Both check the memory to spare before
+/// they load one. Public so that the real-model tests run the app's own
 /// engines.
 pub fn engines(server: ServerProgram) -> EngineRegistry {
     let mut engines = EngineRegistry::default();
@@ -66,6 +65,7 @@ pub fn engines(server: ServerProgram) -> EngineRegistry {
         Box::new(LlamaServerEngine::new(
             server,
             LlamaServerSettings::default(),
+            Box::new(MachineMemory),
         )),
     );
     engines.register(
@@ -237,7 +237,7 @@ mod tests {
     fn without_a_server_the_log_says_how_to_get_one_and_no_gguf_model_loads() {
         let engines = TempDir::new().unwrap();
         let model = engines.path().join("model.gguf");
-        std::fs::write(&model, GgufBytes::saying(&gguf_chat_header()).build()).unwrap();
+        std::fs::write(&model, GgufBytes::saying(&gguf_chat_header()).build_file()).unwrap();
         let model = ModelDescriptor::new("Model", model, ModelFormat::Gguf).unwrap();
 
         let mut server = None;

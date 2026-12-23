@@ -73,6 +73,12 @@ fn main() {
     if let Some(template) = value_of(&arguments, "--chat-template-file") {
         judge_template(Path::new(template));
     }
+    if arguments
+        .iter()
+        .any(|argument| argument == "--list-devices")
+    {
+        list_devices();
+    }
     let model = value_of(&arguments, "--model").expect("a model");
     let script: Script = fs::read(format!("{model}.script.json"))
         .map(|bytes| serde_json::from_slice(&bytes).unwrap())
@@ -129,6 +135,14 @@ fn judge_template(file: &Path) -> ! {
         process::exit(1);
     }
     println!("----- common params -----");
+    process::exit(0);
+}
+
+/// Lists the devices written beside this program, or none.
+fn list_devices() -> ! {
+    let beside = env::current_exe().unwrap().with_file_name("devices.txt");
+    let devices = fs::read_to_string(beside).unwrap_or("  (none)\n".to_owned());
+    print!("Available devices:\n{devices}");
     process::exit(0);
 }
 

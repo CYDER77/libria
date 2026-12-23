@@ -11,9 +11,10 @@
 import { SvelteSet } from 'svelte/reactivity'
 
 import {
-  errorCode,
+  failureOf,
   type DownloadView,
   type ErrorCode,
+  type Failure,
   type FileChoice,
   type LocalModelView,
   type RemoteModelView,
@@ -57,7 +58,7 @@ export class ModelsSession {
    * files were listed: cancelled, or complete then removed.
    */
   #discarded = new SvelteSet<string>()
-  #error = $state<ErrorCode | null>(null)
+  #error = $state<Failure | null>(null)
   #stopListening: (() => void)[] = []
   #disposed = false
 
@@ -78,8 +79,13 @@ export class ModelsSession {
   }
 
   /** The last failure, until dismissed or a new action starts. */
-  get error(): ErrorCode | null {
+  get failure(): Failure | null {
     return this.#error
+  }
+
+  /** The code of that failure. */
+  get error(): ErrorCode | null {
+    return this.#error?.code ?? null
   }
 
   /** What the top bar says of the downloads; null when there is nothing to say. */
@@ -108,7 +114,7 @@ export class ModelsSession {
       }
       this.#onDownloads(await this.#backend.listDownloads())
     } catch (rejection) {
-      this.#error = errorCode(rejection)
+      this.#error = failureOf(rejection)
     }
     await this.#refresh()
   }
@@ -124,7 +130,7 @@ export class ModelsSession {
     try {
       this.#library = await this.#backend.listModels()
     } catch (rejection) {
-      this.#error ??= errorCode(rejection)
+      this.#error ??= failureOf(rejection)
     }
   }
 
@@ -169,7 +175,7 @@ export class ModelsSession {
         await this.#backend.importModel(path)
       }
     } catch (rejection) {
-      this.#error = errorCode(rejection)
+      this.#error = failureOf(rejection)
     }
     await this.#refresh()
   }
@@ -183,7 +189,7 @@ export class ModelsSession {
         this.#discarded.add(keyOf(model.origin.repository, model.origin.file))
       }
     } catch (rejection) {
-      this.#error = errorCode(rejection)
+      this.#error = failureOf(rejection)
     }
     await this.#refresh()
   }
@@ -230,7 +236,7 @@ export class ModelsSession {
       await action()
       return true
     } catch (rejection) {
-      this.#error = errorCode(rejection)
+      this.#error = failureOf(rejection)
       return false
     }
   }

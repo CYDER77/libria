@@ -48,6 +48,17 @@ pub fn estimate_memory_needed(file_size_bytes: u64) -> u64 {
     file_size_bytes.saturating_add(file_size_bytes / 5)
 }
 
+/// How far a model is from the memory there is for it.
+///
+/// The fields are public because it is plain data: no rule links them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryShortage {
+    /// The least memory the model needs, in bytes.
+    pub needed_bytes: u64,
+    /// What the machine had to spare for it, in bytes.
+    pub available_bytes: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

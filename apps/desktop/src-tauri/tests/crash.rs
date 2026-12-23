@@ -49,6 +49,14 @@ impl InferenceEngine for EndlessEngine {
         Ok(())
     }
 
+    fn check_model(&self, _: &ModelDescriptor, _: u64) -> Result<(), InferenceError> {
+        Ok(())
+    }
+
+    fn held_bytes(&self) -> u64 {
+        0
+    }
+
     fn unload_model(&mut self) {}
 
     fn loaded_model(&self) -> Option<&ModelDescriptor> {

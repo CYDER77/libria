@@ -1,4 +1,4 @@
-use crate::{CandidateForm, ChatTemplate, EngineAbilities, Reason};
+use crate::{CandidateForm, ChatTemplate, EngineAbilities, MemoryShortage, Reason};
 
 /// What a model's file says of itself in its header, before its weights:
 /// known without loading the model, nor even having all of the file.
@@ -17,6 +17,15 @@ pub struct HeaderFacts {
     /// of layers. The first part of a split model stands for the others,
     /// which may hold them all.
     pub holds_layers: bool,
+    /// The types of the numbers its weights hold, by the numbers GGUF gives
+    /// them, each once.
+    pub tensor_types: Vec<u32>,
+    /// The fewest bytes the whole file takes, which its header tells: a
+    /// shorter file was cut.
+    pub least_file_bytes: u64,
+    /// The memory each word piece (token) of a conversation takes in the
+    /// model, in bytes, or 0 when the header does not tell.
+    pub bytes_per_token: u64,
     /// The chat template in the file, if there is one.
     pub chat_template: Option<ChatTemplate>,
 }
@@ -25,17 +34,21 @@ pub struct HeaderFacts {
 const UNNAMED: &str = "(none named)";
 
 impl HeaderFacts {
-    /// Why `engine` cannot chat with the model, or `None` when its header
-    /// proves nothing against it: the engine may still refuse it, for its
-    /// chat template or its weights, which a header does not judge.
+    /// Why `engine` cannot chat with the model of this file of `file_bytes`
+    /// bytes, or `None` when its header proves nothing against it: the
+    /// engine may still refuse it, for its chat template or its weights,
+    /// which a header does not judge.
     ///
     /// The checks run in the order of [`Reason`]'s variants, as
     /// [`judge`](crate::judge)'s do.
-    pub fn refusal(&self, engine: &EngineAbilities) -> Option<Reason> {
+    pub fn refusal(&self, engine: &EngineAbilities, file_bytes: u64) -> Option<Reason> {
         match self.form {
             CandidateForm::Companion => return Some(Reason::CompanionFile),
-            CandidateForm::Incomplete => return Some(Reason::MissingFiles),
+            CandidateForm::Incomplete => return Some(Reason::MissingFiles(None)),
             CandidateForm::Model | CandidateForm::Split => {}
+        }
+        if file_bytes < self.least_file_bytes {
+            return Some(Reason::DamagedFile);
         }
         let Some(architecture) = &self.architecture else {
             return Some(Reason::NotChatModel(UNNAMED.to_owned()));
@@ -46,12 +59,42 @@ impl HeaderFacts {
         if !self.holds_layers && !matches!(refusal, Some(Reason::NotChatModel(_))) {
             return Some(Reason::CompanionFile);
         }
-        refusal.or_else(|| {
-            let no_template = self.chat_template.is_none();
-            no_template.then_some(Reason::NoChatTemplate)
+        refusal
+            .or_else(|| self.unknown_tensor_type(engine))
+            .or_else(|| {
+                let no_template = self.chat_template.is_none();
+                no_template.then_some(Reason::NoChatTemplate)
+            })
+    }
+
+    /// The first type of numbers in the weights that `engine` does not know.
+    fn unknown_tensor_type(&self, engine: &EngineAbilities) -> Option<Reason> {
+        self.tensor_types
+            .iter()
+            .find(|number| !engine.tensor_type_numbers.contains(number))
+            .map(|number| Reason::UnknownTensorType(number.to_string()))
+    }
+
+    /// By how much the model, whose file takes `file_bytes`, clearly cannot
+    /// fit in `available_bytes` of memory; `None` when it may fit.
+    ///
+    /// Counts the least a model needs, so as never to refuse one that would
+    /// run: its weights, as large as its file, and the shortest conversation
+    /// of any use, [`SHORTEST_CONTEXT`] tokens.
+    pub fn memory_shortage(&self, file_bytes: u64, available_bytes: u64) -> Option<MemoryShortage> {
+        let conversation = self.bytes_per_token.saturating_mul(SHORTEST_CONTEXT);
+        let needed_bytes = file_bytes.saturating_add(conversation);
+        (needed_bytes > available_bytes).then_some(MemoryShortage {
+            needed_bytes,
+            available_bytes,
         })
     }
 }
+
+/// The shortest context window worth loading a model for, in tokens. Longer
+/// ones are not counted against a model: many keep less than every token in
+/// memory, by means a header does not all tell.
+const SHORTEST_CONTEXT: u64 = 512;
 
 #[cfg(test)]
 mod tests {
@@ -66,6 +109,7 @@ mod tests {
             chat_architectures: strings(&["qwen2", "llama"]),
             not_chat_architectures: strings(&["bert", "clip"]),
             tensor_types: strings(&["F16", "Q4_K"]),
+            tensor_type_numbers: vec![1, 12],
             quantization_methods: Vec::new(),
         }
     }
@@ -76,13 +120,16 @@ mod tests {
             form: CandidateForm::Model,
             architecture: Some("qwen2".to_owned()),
             holds_layers: true,
+            tensor_types: vec![1, 12],
+            least_file_bytes: 1_000,
+            bytes_per_token: 0,
             chat_template: Some(ChatTemplate::new("{{ messages }}")),
         }
     }
 
     #[test]
     fn a_chat_model_the_engine_knows_is_not_refused() {
-        assert_eq!(qwen().refusal(&llama()), None);
+        assert_eq!(qwen().refusal(&llama(), 1_000), None);
     }
 
     #[test]
@@ -94,7 +141,10 @@ mod tests {
             ..qwen()
         };
 
-        assert_eq!(projector.refusal(&llama()), Some(Reason::CompanionFile));
+        assert_eq!(
+            projector.refusal(&llama(), 1_000),
+            Some(Reason::CompanionFile)
+        );
     }
 
     #[test]
@@ -104,7 +154,10 @@ mod tests {
             ..qwen()
         };
 
-        assert_eq!(head.refusal(&llama()), Some(Reason::MissingFiles));
+        assert_eq!(
+            head.refusal(&llama(), 1_000),
+            Some(Reason::MissingFiles(None))
+        );
     }
 
     #[test]
@@ -116,11 +169,11 @@ mod tests {
         };
 
         assert_eq!(
-            of("bert").refusal(&llama()),
+            of("bert").refusal(&llama(), 1_000),
             Some(Reason::NotChatModel("bert".to_owned()))
         );
         assert_eq!(
-            of("strata-ple").refusal(&llama()),
+            of("strata-ple").refusal(&llama(), 1_000),
             Some(Reason::UnknownArchitecture("strata-ple".to_owned()))
         );
     }
@@ -137,7 +190,7 @@ mod tests {
             };
 
             assert_eq!(
-                embeddings.refusal(&llama()),
+                embeddings.refusal(&llama(), 1_000),
                 Some(Reason::CompanionFile),
                 "{architecture}"
             );
@@ -158,11 +211,11 @@ mod tests {
         };
 
         assert_eq!(
-            voice.refusal(&llama()),
+            voice.refusal(&llama(), 1_000),
             Some(Reason::NotChatModel("bert".to_owned()))
         );
         assert_eq!(
-            generator.refusal(&llama()),
+            generator.refusal(&llama(), 1_000),
             Some(Reason::NotChatModel("(none named)".to_owned()))
         );
     }
@@ -177,7 +230,7 @@ mod tests {
         };
 
         assert_eq!(
-            generator.refusal(&llama()),
+            generator.refusal(&llama(), 1_000),
             Some(Reason::NotChatModel("(none named)".to_owned()))
         );
     }
@@ -189,6 +242,78 @@ mod tests {
             ..qwen()
         };
 
-        assert_eq!(base.refusal(&llama()), Some(Reason::NoChatTemplate));
+        assert_eq!(base.refusal(&llama(), 1_000), Some(Reason::NoChatTemplate));
+    }
+
+    #[test]
+    fn a_file_shorter_than_its_header_says_is_damaged() {
+        assert_eq!(
+            qwen().refusal(&llama(), 999),
+            Some(Reason::DamagedFile),
+            "cut"
+        );
+        assert_eq!(qwen().refusal(&llama(), 5_000), None);
+    }
+
+    #[test]
+    fn a_file_cut_short_is_damaged_whatever_its_architecture() {
+        let unknown = HeaderFacts {
+            architecture: Some("lfm9".to_owned()),
+            ..qwen()
+        };
+
+        assert_eq!(unknown.refusal(&llama(), 10), Some(Reason::DamagedFile));
+    }
+
+    #[test]
+    fn numbers_of_a_type_the_engine_does_not_know_are_refused_with_its_number() {
+        // llama.cpp's numbers have holes: 100 is below the largest it knows.
+        let exotic = HeaderFacts {
+            tensor_types: vec![1, 145, 100],
+            chat_template: None,
+            ..qwen()
+        };
+
+        assert_eq!(
+            exotic.refusal(&llama(), 1_000),
+            Some(Reason::UnknownTensorType("145".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_model_larger_than_the_memory_is_short_of_it() {
+        let shortage = qwen().memory_shortage(8_000, 5_000);
+
+        assert_eq!(
+            shortage,
+            Some(MemoryShortage {
+                needed_bytes: 8_000,
+                available_bytes: 5_000
+            })
+        );
+        assert_eq!(qwen().memory_shortage(5_000, 5_000), None);
+    }
+
+    #[test]
+    fn a_short_conversation_must_fit_in_memory_beside_the_weights() {
+        let model = HeaderFacts {
+            bytes_per_token: 10,
+            ..qwen()
+        };
+
+        assert_eq!(model.memory_shortage(5_000, 10_120), None);
+        assert_eq!(
+            model.memory_shortage(5_000, 10_119),
+            Some(MemoryShortage {
+                needed_bytes: 10_120,
+                available_bytes: 10_119
+            })
+        );
+        // A header may claim anything.
+        let absurd = HeaderFacts {
+            bytes_per_token: u64::MAX,
+            ..qwen()
+        };
+        assert!(absurd.memory_shortage(5_000, 10_000).is_some());
     }
 }

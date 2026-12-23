@@ -9,7 +9,8 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use libria_application::ports::{InferenceEngine, InferenceError};
+use libria_application::fakes::FakeSystemMemory;
+use libria_application::ports::{InferenceEngine, InferenceError, SystemMemory};
 use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat, Role};
 use libria_gguf::test_support::GgufBytes;
 use libria_llama_server::{LlamaServerEngine, LlamaServerSettings, ServerProgram};
@@ -59,8 +60,27 @@ impl FakeInstall {
         }
     }
 
+    /// An engine on a computer with plenty of memory.
     pub fn engine(&self, settings: LlamaServerSettings) -> LlamaServerEngine {
-        LlamaServerEngine::new(self.program(), settings)
+        self.engine_with_memory(settings, FakeSystemMemory::with_available(u64::MAX))
+    }
+
+    pub fn engine_with_memory(
+        &self,
+        settings: LlamaServerSettings,
+        memory: impl SystemMemory + Send + 'static,
+    ) -> LlamaServerEngine {
+        LlamaServerEngine::new(self.program(), settings, Box::new(memory))
+    }
+
+    /// Has the fake server list `devices`, as lines of the real one. To be
+    /// called before the engine is made: the list is one of its files.
+    pub fn with_devices(self, devices: &str) -> Self {
+        fs::write(self.engine_folder().join("devices.txt"), devices).unwrap();
+        let line = format!("{}  devices.txt\n", sha256(devices.as_bytes()));
+        let list = fs::read_to_string(self.list()).unwrap() + &line;
+        fs::write(self.list(), list).unwrap();
+        self
     }
 
     /// Where the file `name` of a model goes.
@@ -73,13 +93,18 @@ impl FakeInstall {
 
     /// A model the fake server runs as the tiny model.
     pub fn model(&self) -> ScriptedModel {
-        let path = self.model_path("tiny.gguf");
+        self.model_named("tiny.gguf")
+    }
+
+    /// The same, in a file of this name.
+    pub fn model_named(&self, name: &str) -> ScriptedModel {
+        let path = self.model_path(name);
         let header = GgufBytes::default()
             .text("general.architecture", "qwen2")
             .text("tokenizer.chat_template", "{{ messages }}")
             .tensor("token_embd.weight")
             .tensor("blk.0.attn_q.weight");
-        fs::write(&path, header.build()).unwrap();
+        fs::write(&path, header.build_file()).unwrap();
         ScriptedModel { path }
     }
 

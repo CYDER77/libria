@@ -9,10 +9,11 @@ use crate::census::{Census, List, Row};
 
 /// The reasons, in the order of the checks: their code in the table and
 /// their name in the report.
-const REASONS: [(&str, &str); 11] = [
+const REASONS: [(&str, &str); 12] = [
     ("companion_file", "Companion file"),
     ("split_model", "Split model"),
     ("missing_files", "Missing files"),
+    ("damaged_file", "Damaged file"),
     ("not_chat_model", "Not a chat model"),
     ("unknown_architecture", "Unknown architecture"),
     (
@@ -419,7 +420,8 @@ fn reason_code(reason: &Reason) -> (&'static str, Option<&str>) {
     match reason {
         Reason::CompanionFile => ("companion_file", None),
         Reason::SplitModel => ("split_model", None),
-        Reason::MissingFiles => ("missing_files", None),
+        Reason::MissingFiles(file) => ("missing_files", file.as_deref()),
+        Reason::DamagedFile => ("damaged_file", None),
         Reason::NotChatModel(name) => ("not_chat_model", Some(name)),
         Reason::UnknownArchitecture(name) => ("unknown_architecture", Some(name)),
         Reason::UnsupportedQuantization(method) => ("unsupported_quantization", Some(method)),
@@ -427,7 +429,7 @@ fn reason_code(reason: &Reason) -> (&'static str, Option<&str>) {
         Reason::NoChatTemplate => ("no_chat_template", None),
         Reason::UnsupportedChatTemplate => ("unsupported_chat_template", None),
         Reason::Gated => ("gated", None),
-        Reason::TooLarge => ("too_large", None),
+        Reason::TooLarge(_) => ("too_large", None),
     }
 }
 
@@ -543,6 +545,7 @@ mod tests {
     fn engines() -> Vec<EngineAbilities> {
         vec![
             EngineAbilities {
+                tensor_type_numbers: Vec::new(),
                 format: ModelFormat::Gguf,
                 engine: "llama.cpp b13368 (llama-server)".to_owned(),
                 chat_architectures: vec!["qwen2".to_owned(), "llama".to_owned()],
@@ -551,6 +554,7 @@ mod tests {
                 quantization_methods: Vec::new(),
             },
             EngineAbilities {
+                tensor_type_numbers: Vec::new(),
                 format: ModelFormat::Safetensors,
                 engine: "candle 0.11.1".to_owned(),
                 chat_architectures: vec!["qwen2".to_owned()],
@@ -658,6 +662,28 @@ mod tests {
                 repository: RepositoryId::new("gone/Model").unwrap(),
                 error: "the hub did not answer".to_owned(),
             }],
+        }
+    }
+
+    #[test]
+    fn every_reason_has_its_line_in_the_table() {
+        let name = || "some name".to_owned();
+        for reason in [
+            Reason::CompanionFile,
+            Reason::SplitModel,
+            Reason::MissingFiles(None),
+            Reason::DamagedFile,
+            Reason::NotChatModel(name()),
+            Reason::UnknownArchitecture(name()),
+            Reason::UnsupportedQuantization(name()),
+            Reason::UnknownTensorType(name()),
+            Reason::NoChatTemplate,
+            Reason::UnsupportedChatTemplate,
+            Reason::Gated,
+            Reason::TooLarge(None),
+        ] {
+            let (code, _) = reason_code(&reason);
+            assert!(REASONS.iter().any(|(known, _)| *known == code), "{code}");
         }
     }
 

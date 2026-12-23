@@ -1,4 +1,5 @@
 use libria_application::ports::InferenceError;
+use libria_domain::{MemoryShortage, Reason};
 
 /// The size of a model's weights, read from the headers of its
 /// safetensors files before they load.
@@ -102,10 +103,11 @@ pub(crate) fn check_fits(
 ) -> Result<(), InferenceError> {
     match available_bytes {
         Some(available_bytes) if needed_bytes > available_bytes => {
-            Err(InferenceError::NotEnoughMemory {
+            Err(Reason::TooLarge(Some(MemoryShortage {
                 needed_bytes,
                 available_bytes,
-            })
+            }))
+            .into())
         }
         _ => Ok(()),
     }
@@ -183,10 +185,11 @@ mod tests {
     fn a_model_larger_than_the_memory_to_spare_is_refused_with_both_counts() {
         assert_eq!(
             check_fits(5_000, Some(4_000)),
-            Err(InferenceError::NotEnoughMemory {
+            Err(Reason::TooLarge(Some(MemoryShortage {
                 needed_bytes: 5_000,
                 available_bytes: 4_000,
-            })
+            }))
+            .into())
         );
     }
 

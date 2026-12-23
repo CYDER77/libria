@@ -1,6 +1,6 @@
 use crate::{
-    Candidate, CandidateForm, MemoryFit, MissingFact, ModelFormat, Quantization, Reason, Verdict,
-    Warning, estimate_memory_fit,
+    Candidate, CandidateForm, MemoryFit, MemoryShortage, MissingFact, ModelFormat, Quantization,
+    Reason, Verdict, Warning, estimate_memory_fit,
 };
 
 /// What the engine of one format can run, as plain data its adapter
@@ -23,6 +23,9 @@ pub struct EngineAbilities {
     /// The types of numbers it reads in weights, as the format names them
     /// ("Q4_K", "BF16", "F8_E4M3"...).
     pub tensor_types: Vec<String>,
+    /// The numbers that stand for these types in GGUF files, which do not
+    /// name them. Empty for an engine of another format.
+    pub tensor_type_numbers: Vec<u32>,
     /// The methods of compressed safetensors weights it reads, as a
     /// model's `quantization_config` names them (`quant_method`).
     pub quantization_methods: Vec<String>,
@@ -31,7 +34,7 @@ pub struct EngineAbilities {
 impl EngineAbilities {
     /// Why the engine cannot chat with a model of `architecture`, in its
     /// format, or `None` when it can.
-    pub(crate) fn refusal_of(&self, architecture: &str) -> Option<Reason> {
+    pub fn refusal_of(&self, architecture: &str) -> Option<Reason> {
         let named = |list: &[String]| list.iter().any(|name| name == architecture);
         if named(&self.chat_architectures) {
             None
@@ -141,7 +144,7 @@ fn files(facts: &ModelFacts, _: &EngineAbilities) -> Outcome {
         CandidateForm::Model => Outcome::Passes,
         CandidateForm::Companion => Outcome::Fails(Reason::CompanionFile),
         CandidateForm::Split => Outcome::Fails(Reason::SplitModel),
-        CandidateForm::Incomplete => Outcome::Fails(Reason::MissingFiles),
+        CandidateForm::Incomplete => Outcome::Fails(Reason::MissingFiles(None)),
     }
 }
 
@@ -204,8 +207,13 @@ fn access(facts: &ModelFacts, _: &EngineAbilities) -> Outcome {
 
 /// Whether the model's weights fit in the machine's memory, when known.
 fn memory(facts: &ModelFacts, _: &EngineAbilities) -> Outcome {
-    match memory_fit(facts) {
-        Some(MemoryFit::TooLarge) => Outcome::Fails(Reason::TooLarge),
+    match (memory_fit(facts), facts.available_memory) {
+        (Some(MemoryFit::TooLarge), Some(available_bytes)) => {
+            Outcome::Fails(Reason::TooLarge(Some(MemoryShortage {
+                needed_bytes: facts.candidate.weights_bytes(),
+                available_bytes,
+            })))
+        }
         _ => Outcome::Passes,
     }
 }
@@ -271,6 +279,7 @@ mod tests {
             chat_architectures: strings(&["qwen2", "llama", "qwen35"]),
             not_chat_architectures: strings(&["bert", "clip"]),
             tensor_types: strings(&["F16", "Q4_K", "Q6_K"]),
+            tensor_type_numbers: Vec::new(),
             quantization_methods: Vec::new(),
         }
     }
@@ -282,6 +291,7 @@ mod tests {
             chat_architectures: strings(&["qwen2"]),
             not_chat_architectures: Vec::new(),
             tensor_types: strings(&["BF16", "F16", "F32"]),
+            tensor_type_numbers: Vec::new(),
             quantization_methods: Vec::new(),
         }
     }
@@ -352,7 +362,7 @@ mod tests {
 
         assert_eq!(
             judge(&incomplete, &candle()),
-            Verdict::Unusable(Reason::MissingFiles)
+            Verdict::Unusable(Reason::MissingFiles(None))
         );
     }
 
@@ -473,7 +483,13 @@ mod tests {
             ..qwen()
         };
 
-        assert_eq!(judge(&large, &llama()), Verdict::Unusable(Reason::TooLarge));
+        assert_eq!(
+            judge(&large, &llama()),
+            Verdict::Unusable(Reason::TooLarge(Some(MemoryShortage {
+                needed_bytes: large.candidate.weights_bytes(),
+                available_bytes: large.available_memory.unwrap(),
+            })))
+        );
         assert_eq!(judge(&unknown_memory, &llama()), Verdict::Usable);
     }
 

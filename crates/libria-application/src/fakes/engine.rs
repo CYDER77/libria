@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
@@ -21,6 +22,8 @@ pub struct FakeEngine {
     context_window: Option<usize>,
     requires_loaded_model: bool,
     loaded_model: Option<ModelDescriptor>,
+    model_bytes: u64,
+    freed_bytes: Cell<Option<u64>>,
     load_calls: Vec<ModelDescriptor>,
     generate_calls: Vec<GenerateCall>,
 }
@@ -107,6 +110,20 @@ impl FakeEngine {
         }
     }
 
+    /// The same engine, whose loaded model takes `bytes` of memory.
+    pub fn holding(self, bytes: u64) -> Self {
+        Self {
+            model_bytes: bytes,
+            ..self
+        }
+    }
+
+    /// The memory it was last told others would free, when it was asked to
+    /// check a model.
+    pub fn freed_bytes(&self) -> Option<u64> {
+        self.freed_bytes.get()
+    }
+
     /// Every model it was asked to load, oldest first.
     pub fn load_calls(&self) -> &[ModelDescriptor] {
         &self.load_calls
@@ -150,6 +167,15 @@ impl FakeEngine {
 }
 
 impl InferenceEngine for FakeEngine {
+    fn check_model(&self, model: &ModelDescriptor, freed_bytes: u64) -> Result<(), InferenceError> {
+        self.freed_bytes.set(Some(freed_bytes));
+        self.refusal_of(model).map_or(Ok(()), Err)
+    }
+
+    fn held_bytes(&self) -> u64 {
+        self.loaded_model.as_ref().map_or(0, |_| self.model_bytes)
+    }
+
     fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), InferenceError> {
         self.load_calls.push(model.clone());
         if let Some(refusal) = self.refusal_of(model) {
@@ -240,6 +266,7 @@ impl crate::contract::inference_engine::EngineBench for FakeEngineBench {
         ])
         .requiring_a_loaded_model()
         .running_only(ModelFormat::Gguf)
+        .holding(1_000)
         .with_context_window(CONTEXT_WINDOW_TOKENS as usize)
         .refusing_to_load(self.missing_model().path(), InferenceError::ModelNotFound)
         .refusing_to_load(

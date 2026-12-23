@@ -11,7 +11,8 @@ pub fn gguf_abilities() -> EngineAbilities {
         engine: "fake engine".to_owned(),
         chat_architectures: strings(&["qwen2"]),
         not_chat_architectures: strings(&["bert", "clip"]),
-        tensor_types: strings(&["Q4_K"]),
+        tensor_types: strings(&["F32", "Q4_K"]),
+        tensor_type_numbers: vec![0, 12],
         quantization_methods: Vec::new(),
     }
 }
@@ -23,6 +24,9 @@ pub fn gguf_chat_header() -> HeaderFacts {
         form: CandidateForm::Model,
         architecture: Some("qwen2".to_owned()),
         holds_layers: true,
+        tensor_types: Vec::new(),
+        least_file_bytes: 0,
+        bytes_per_token: 0,
         chat_template: Some(ChatTemplate::new("{{ messages }}")),
     }
 }

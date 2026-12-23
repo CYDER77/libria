@@ -16,7 +16,8 @@ use libria_application::fakes::FakeSystemMemory;
 use libria_application::ports::{InferenceEngine, InferenceError, SystemMemory};
 use libria_candle::{CandleEngine, CandleSettings};
 use libria_domain::{
-    GenerationParams, MaxTokens, Message, ModelDescriptor, Role, Seed, Temperature,
+    GenerationParams, MaxTokens, MemoryShortage, Message, ModelDescriptor, Reason, Role, Seed,
+    Temperature,
 };
 use support::{TRAINED_CONTEXT, Writes, write_tiny_model};
 use tempfile::TempDir;
@@ -179,7 +180,7 @@ fn each_file_a_model_folder_lacks_is_named() {
 
         assert_eq!(
             engine().load_model(&model),
-            Err(InferenceError::MissingModelFile(lacking.to_owned()))
+            Err(Reason::MissingFiles(Some(lacking.to_owned())).into())
         );
     }
 }
@@ -192,7 +193,7 @@ fn a_model_of_another_architecture_is_refused_by_its_name() {
 
     assert_eq!(
         engine().load_model(&model),
-        Err(InferenceError::UnsupportedArchitecture("mamba".to_owned()))
+        Err(Reason::UnknownArchitecture("mamba".to_owned()).into())
     );
 }
 
@@ -207,7 +208,7 @@ fn a_model_without_a_chat_template_is_refused() {
 
     assert_eq!(
         engine().load_model(&model),
-        Err(InferenceError::MissingChatTemplate)
+        Err(Reason::NoChatTemplate.into())
     );
 }
 
@@ -219,8 +220,28 @@ fn weights_that_lack_a_layer_the_architecture_needs_are_an_incomplete_model() {
 
     assert_eq!(
         engine().load_model(&model),
-        Err(InferenceError::IncompleteModel)
+        Err(Reason::MissingFiles(None).into())
     );
+}
+
+#[test]
+fn weights_cut_short_are_refused_as_damaged_without_naming_the_user_s_folder() {
+    let (folder, model) = tiny_model(Writes::Letter('a'));
+    let weights = model.path().join("model.safetensors");
+    let length = fs::metadata(&weights).unwrap().len();
+    let file = fs::File::options().write(true).open(&weights).unwrap();
+    file.set_len(length - 1).unwrap();
+
+    let refused = engine().load_model(&model);
+
+    let Err(InferenceError::Unusable { reason, details }) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(reason, Reason::DamagedFile);
+    let details = details.unwrap();
+    assert!(details.contains("model.safetensors"), "{details}");
+    let folder = folder.path().to_string_lossy().into_owned();
+    assert!(!details.contains(&folder), "{details}");
 }
 
 #[test]
@@ -246,9 +267,12 @@ fn a_model_that_needs_more_memory_than_the_computer_has_to_spare_is_refused() {
     assert!(
         matches!(
             refused,
-            Err(InferenceError::NotEnoughMemory {
-                needed_bytes,
-                available_bytes: 1_000,
+            Err(InferenceError::Unusable {
+                reason: Reason::TooLarge(Some(MemoryShortage {
+                    needed_bytes,
+                    available_bytes: 1_000,
+                })),
+                details: None,
             }) if needed_bytes > 1_000
         ),
         "{refused:?}"
@@ -271,9 +295,41 @@ fn the_memory_to_spare_is_measured_once_the_model_loaded_is_freed() {
 
     assert!(matches!(
         refused,
-        Err(InferenceError::NotEnoughMemory { .. })
+        Err(InferenceError::Unusable {
+            reason: Reason::TooLarge(_),
+            ..
+        })
     ));
     assert_eq!(engine.loaded_model(), None);
+}
+
+#[test]
+fn a_model_clearly_too_large_is_refused_before_the_one_loaded_is_freed() {
+    let available = Arc::new(AtomicU64::new(u64::MAX));
+    let (_folder, model) = tiny_model(Writes::Letter('a'));
+    let mut engine = engine_with_memory(SharedMemory(Arc::clone(&available)));
+    assert_eq!(engine.held_bytes(), 0);
+    available.store(0, Ordering::SeqCst);
+
+    let alone = engine.check_model(&model, 0);
+    let beside_another = engine.check_model(&model, 1 << 30);
+
+    assert!(
+        matches!(
+            alone,
+            Err(InferenceError::Unusable {
+                reason: Reason::TooLarge(_),
+                ..
+            })
+        ),
+        "{alone:?}"
+    );
+    // What another engine is about to free counts, and so does its own.
+    assert_eq!(beside_another, Ok(()));
+    available.store(u64::MAX, Ordering::SeqCst);
+    engine.load_model(&model).unwrap();
+    available.store(0, Ordering::SeqCst);
+    assert_eq!(engine.check_model(&model, 0), Ok(()));
 }
 
 #[test]

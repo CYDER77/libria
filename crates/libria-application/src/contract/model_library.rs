@@ -74,7 +74,7 @@ macro_rules! model_library_contract {
             a_file_imported_twice_is_in_the_library_once,
             importing_a_file_that_does_not_exist_is_not_found_and_adds_nothing,
             importing_a_file_that_is_not_gguf_is_unsupported_and_adds_nothing,
-            importing_a_gguf_file_with_a_damaged_header_is_unsupported_and_adds_nothing,
+            importing_a_gguf_file_with_a_damaged_header_is_refused_as_damaged_and_adds_nothing,
             importing_a_gguf_file_that_cannot_chat_is_refused_with_the_reason,
             an_imported_safetensors_folder_enters_the_library_with_the_size_of_its_files,
             importing_a_folder_that_holds_no_safetensors_model_is_unsupported,
@@ -369,8 +369,9 @@ pub fn importing_a_file_that_is_not_gguf_is_unsupported_and_adds_nothing(
 }
 
 /// Importing a file that starts like GGUF but whose header is cut or
-/// damaged fails with [`LibraryError::UnsupportedFormat`], and adds nothing.
-pub fn importing_a_gguf_file_with_a_damaged_header_is_unsupported_and_adds_nothing(
+/// damaged fails with [`LibraryError::Unusable`], as a damaged file, and
+/// adds nothing.
+pub fn importing_a_gguf_file_with_a_damaged_header_is_refused_as_damaged_and_adds_nothing(
     mut library: impl ModelLibrary + LibraryDisk,
 ) {
     let contents = [b"GGUF".to_vec(), gguf_content(8), gguf_content(1_000)];
@@ -379,7 +380,7 @@ pub fn importing_a_gguf_file_with_a_damaged_header_is_unsupported_and_adds_nothi
 
         assert_eq!(
             library.import(&path, at(5_000), &gguf_abilities()),
-            Err(LibraryError::UnsupportedFormat),
+            Err(LibraryError::Unusable(Reason::DamagedFile)),
             "{} bytes",
             content.len()
         );
@@ -414,10 +415,24 @@ pub fn importing_a_gguf_file_that_cannot_chat_is_refused_with_the_reason(
         chat_template: None,
         ..chat()
     };
+    let exotic = HeaderFacts {
+        tensor_types: vec![0, 145],
+        ..chat()
+    };
+    let cut = HeaderFacts {
+        least_file_bytes: 5_000,
+        ..chat()
+    };
     let cases = [
+        ("cut", cut, Reason::DamagedFile),
+        (
+            "exotic",
+            exotic,
+            Reason::UnknownTensorType("145".to_owned()),
+        ),
         ("projector", projector, Reason::CompanionFile),
         ("embeddings", embeddings, Reason::CompanionFile),
-        ("part", part, Reason::MissingFiles),
+        ("part", part, Reason::MissingFiles(None)),
         (
             "embedding",
             of("bert"),

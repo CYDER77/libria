@@ -86,6 +86,7 @@ macro_rules! inference_engine_contract {
         $crate::inference_engine_contract!(@rules $new_bench; [];
             a_new_engine_has_no_model_loaded,
             a_reply_asked_before_any_load_is_refused,
+            checking_a_missing_model_is_refused_as_not_found,
             loading_a_missing_model_is_refused_as_not_found,
             loading_a_damaged_model_fails_and_leaves_no_model,
             loading_a_model_in_a_format_it_does_not_run_is_unsupported,
@@ -97,6 +98,7 @@ macro_rules! inference_engine_contract {
             a_reply_stops_as_soon_as_the_caller_says_break,
             a_reply_stops_at_max_tokens,
             a_conversation_longer_than_the_context_window_is_refused,
+            checking_a_model_changes_nothing,
             loading_a_missing_model_keeps_the_model_loaded,
             loading_a_model_replaces_the_one_loaded_before,
             unloading_frees_the_model_and_replies_are_refused,
@@ -193,6 +195,18 @@ pub fn a_reply_asked_before_any_load_is_refused(mut bench: impl EngineBench) {
 }
 
 /// A model where nothing is on disk is refused with
+/// [`InferenceError::ModelNotFound`] without trying to load it.
+pub fn checking_a_missing_model_is_refused_as_not_found(mut bench: impl EngineBench) {
+    let engine = bench.engine();
+    let missing = bench.missing_model();
+
+    assert_eq!(
+        engine.check_model(&missing, 0),
+        Err(InferenceError::ModelNotFound)
+    );
+}
+
+/// A model where nothing is on disk is refused with
 /// [`InferenceError::ModelNotFound`], and nothing is loaded.
 pub fn loading_a_missing_model_is_refused_as_not_found(mut bench: impl EngineBench) {
     let mut engine = bench.engine();
@@ -240,6 +254,7 @@ pub fn unloading_an_engine_with_no_model_does_nothing(mut bench: impl EngineBenc
     engine.unload_model();
 
     assert_eq!(engine.loaded_model(), None);
+    assert_eq!(engine.held_bytes(), 0);
 }
 
 /// Once loaded, a model is reported exactly as it was described.
@@ -324,6 +339,26 @@ pub fn a_conversation_longer_than_the_context_window_is_refused(mut bench: impl 
 
     assert_eq!(outcome, Err(InferenceError::ContextTooLong));
     assert_eq!(chunks, Vec::<String>::new());
+}
+
+/// A check loads nothing and lets nothing go, whatever it finds: the model
+/// loaded still replies. A model that loads passes it, and the engine says
+/// what the model loaded takes.
+pub fn checking_a_model_changes_nothing(mut bench: impl EngineBench) {
+    let mut engine = engine_with_chat_model(&mut bench);
+    let chat_model = bench.chat_model();
+    let missing = bench.missing_model();
+
+    assert_eq!(engine.check_model(&chat_model, 0), Ok(()));
+    assert_eq!(
+        engine.check_model(&missing, 0),
+        Err(InferenceError::ModelNotFound)
+    );
+
+    assert_eq!(engine.loaded_model(), Some(&chat_model));
+    assert!(engine.held_bytes() > 0, "the model takes no memory");
+    let (outcome, _) = generate(&mut engine, &long_story(), deterministic(5), |_| true);
+    assert_eq!(outcome, Ok(()));
 }
 
 /// A model where nothing is on disk is refused before the model loaded

@@ -6,29 +6,20 @@ use crate::ports::InferenceEngine;
 /// Use case: the user picks a model of the library, which the engine loads
 /// so that the next replies use it. The model is named after its file.
 ///
-/// A refused load leaves no model loaded, not even the one before, which
-/// an engine may keep when it refuses a model before reading it: the
-/// window then says that no model is loaded, and that model must not go
-/// on taking memory, nor stay in use where no one can choose it.
+/// A model refused before the engine tries to load it leaves the one before
+/// loaded; one that fails to load may leave none. After a failure,
+/// [`InferenceEngine::loaded_model`] tells which.
 pub fn load_model(
     engine: &mut dyn InferenceEngine,
     model: &LocalModel,
 ) -> Result<(), ApplicationError> {
-    let loaded = load(engine, model);
-    if loaded.is_err() {
-        engine.unload_model();
-    }
-    loaded
-}
-
-fn load(engine: &mut dyn InferenceEngine, model: &LocalModel) -> Result<(), ApplicationError> {
     engine.load_model(&model.descriptor()?)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::{DomainError, ModelDescriptor, ModelFormat, Timestamp};
+    use libria_domain::{DomainError, ModelDescriptor, ModelFormat, Reason, Timestamp};
 
     use super::*;
     use crate::fakes::FakeEngine;
@@ -80,24 +71,25 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_model_leaves_no_model_loaded_not_even_the_one_before() {
-        // The engine keeps the model it had, as a check before loading
-        // lets it.
+    fn a_model_refused_before_it_loads_leaves_the_one_before_in_use() {
         let mut engine = FakeEngine::default()
-            .refusing_to_load(broken_model().path(), InferenceError::IncompleteModel);
+            .refusing_to_load(broken_model().path(), Reason::CompanionFile.into());
         load_model(&mut engine, &some_model()).unwrap();
 
         let loaded = load_model(&mut engine, &broken_model());
 
         assert_eq!(
             loaded,
-            Err(ApplicationError::Inference(InferenceError::IncompleteModel))
+            Err(ApplicationError::Inference(Reason::CompanionFile.into()))
         );
-        assert_eq!(engine.loaded_model(), None);
+        assert_eq!(
+            engine.loaded_model(),
+            Some(&some_model().descriptor().unwrap())
+        );
     }
 
     #[test]
-    fn a_model_refused_before_the_engine_leaves_no_model_loaded_either() {
+    fn a_model_refused_before_the_engine_leaves_the_one_before_in_use_too() {
         let mut engine = FakeEngine::default();
         load_model(&mut engine, &some_model()).unwrap();
         let nameless =
@@ -105,7 +97,10 @@ mod tests {
                 .unwrap();
 
         assert!(load_model(&mut engine, &nameless).is_err());
-        assert_eq!(engine.loaded_model(), None);
+        assert_eq!(
+            engine.loaded_model(),
+            Some(&some_model().descriptor().unwrap())
+        );
     }
 
     #[test]

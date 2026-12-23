@@ -1,4 +1,4 @@
-use crate::Candidate;
+use crate::{Candidate, MemoryShortage};
 
 /// Whether LibrIA can run a model, as [`judge`](crate::judge) decides it
 /// from what is known of the model and of the engine of its format.
@@ -30,8 +30,12 @@ pub enum Reason {
     /// LibrIA cannot download together yet.
     SplitModel,
     /// Part of the model is missing: a file the engine of safetensors
-    /// models reads, or some layers of a GGUF file.
-    MissingFiles,
+    /// models reads, named here when it is known, or some layers of a GGUF
+    /// file.
+    MissingFiles(Option<String>),
+    /// The file is damaged: it was cut short, by an interrupted copy for
+    /// example, or its header makes no sense.
+    DamagedFile,
     /// The engine knows the architecture, named here, as no chat model's:
     /// an embedding model, an image encoder, a voice... Or the file names
     /// none, as those of image and video generators.
@@ -43,7 +47,7 @@ pub enum Reason {
     /// not read.
     UnsupportedQuantization(String),
     /// The weights hold numbers of the type named here, which the engine
-    /// does not know.
+    /// does not know. A GGUF file gives no name, only a number.
     UnknownTensorType(String),
     /// The model has no chat template, so it cannot be given a
     /// conversation: often a base model, trained to continue a text.
@@ -53,8 +57,9 @@ pub enum Reason {
     /// The repository asks users to accept terms or to be approved before
     /// they may download its files, which LibrIA cannot do.
     Gated,
-    /// The model's weights alone are larger than the machine's memory.
-    TooLarge,
+    /// The machine has too little memory for the model, by these sizes when
+    /// they are known: the engine may say so without giving any.
+    TooLarge(Option<MemoryShortage>),
 }
 
 impl Reason {
@@ -64,15 +69,16 @@ impl Reason {
         match self {
             Self::CompanionFile => 1,
             Self::SplitModel => 2,
-            Self::MissingFiles => 3,
-            Self::NotChatModel(_) => 4,
-            Self::UnknownArchitecture(_) => 5,
-            Self::UnsupportedQuantization(_) => 6,
-            Self::UnknownTensorType(_) => 7,
-            Self::NoChatTemplate => 8,
-            Self::UnsupportedChatTemplate => 9,
-            Self::Gated => 10,
-            Self::TooLarge => 11,
+            Self::MissingFiles(_) => 3,
+            Self::DamagedFile => 4,
+            Self::NotChatModel(_) => 5,
+            Self::UnknownArchitecture(_) => 6,
+            Self::UnsupportedQuantization(_) => 7,
+            Self::UnknownTensorType(_) => 8,
+            Self::NoChatTemplate => 9,
+            Self::UnsupportedChatTemplate => 10,
+            Self::Gated => 11,
+            Self::TooLarge(_) => 12,
         }
     }
 }
@@ -185,7 +191,11 @@ mod tests {
                 Verdict::UsableWithWarnings(vec![Warning::ReasoningModel]),
             ),
             judged("usable.gguf", GIB, Verdict::Usable),
-            judged("unusable.gguf", GIB, Verdict::Unusable(Reason::TooLarge)),
+            judged(
+                "unusable.gguf",
+                GIB,
+                Verdict::Unusable(Reason::TooLarge(None)),
+            ),
         ];
 
         assert_eq!(best_name(&judgements), Some("usable.gguf"));
@@ -228,7 +238,7 @@ mod tests {
             judged(
                 "model-Q8_0.gguf",
                 9 * GIB,
-                Verdict::Unusable(Reason::TooLarge),
+                Verdict::Unusable(Reason::TooLarge(None)),
             ),
             judged(
                 "model-00001-of-00002.gguf",
@@ -250,12 +260,12 @@ mod tests {
             judged(
                 "model-Q8_0.gguf",
                 80 * GIB,
-                Verdict::Unusable(Reason::TooLarge),
+                Verdict::Unusable(Reason::TooLarge(None)),
             ),
             judged(
                 "model-Q4_K_M.gguf",
                 40 * GIB,
-                Verdict::Unusable(Reason::TooLarge),
+                Verdict::Unusable(Reason::TooLarge(None)),
             ),
         ];
 
@@ -283,7 +293,8 @@ mod tests {
         let reasons = [
             Reason::CompanionFile,
             Reason::SplitModel,
-            Reason::MissingFiles,
+            Reason::MissingFiles(None),
+            Reason::DamagedFile,
             Reason::NotChatModel("bert".to_owned()),
             Reason::UnknownArchitecture("lfm3".to_owned()),
             Reason::UnsupportedQuantization("fp8".to_owned()),
@@ -291,10 +302,10 @@ mod tests {
             Reason::NoChatTemplate,
             Reason::UnsupportedChatTemplate,
             Reason::Gated,
-            Reason::TooLarge,
+            Reason::TooLarge(None),
         ];
 
         let steps: Vec<u8> = reasons.iter().map(Reason::step).collect();
-        assert_eq!(steps, (1..=11).collect::<Vec<u8>>());
+        assert_eq!(steps, (1..=12).collect::<Vec<u8>>());
     }
 }

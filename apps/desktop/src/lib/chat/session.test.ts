@@ -66,6 +66,39 @@ describe('using a model', () => {
     expect(session.model).toEqual({ status: 'ready', file: MODEL.name, path: MODEL.path })
   })
 
+  it('keeps the model loaded before when the worker refused the new one before loading it', async () => {
+    await loadAModel()
+
+    const loading = session.useModel(OTHER_MODEL)
+    await flush()
+    backend.failLoading('not_enough_memory', {
+      neededBytes: 9_000,
+      availableBytes: 4_000,
+      modelKept: true,
+    })
+    await loading
+
+    expect(session.model).toEqual({ status: 'ready', file: MODEL.name, path: MODEL.path })
+    expect(session.canSend).toBe(true)
+    expect(session.failure).toMatchObject({
+      code: 'not_enough_memory',
+      neededBytes: 9_000,
+      availableBytes: 4_000,
+    })
+  })
+
+  it('has no model any more when the load failed after the one before was freed', async () => {
+    await loadAModel()
+
+    const loading = session.useModel(OTHER_MODEL)
+    await flush()
+    backend.failLoading('engine_failure', { details: 'invalid vector subscript' })
+    await loading
+
+    expect(session.model).toEqual({ status: 'none' })
+    expect(session.failure?.details).toBe('invalid vector subscript')
+  })
+
   it('reports a failed load and leaves no model', async () => {
     const loading = session.useModel(MODEL)
     await flush()

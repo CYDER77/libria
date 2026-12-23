@@ -10,9 +10,11 @@
 // another one is shown.
 
 import {
-  errorCode,
+  failureOf,
+  loadFailureOf,
   type ConversationSummary,
   type ErrorCode,
+  type Failure,
   type GenerationState,
   type GenerationStateChange,
   type LocalModelView,
@@ -57,7 +59,7 @@ class Thread {
   /** Whether it is being read from the worker, to be shown. */
   reading = $state(false)
   /** Why its last reply, or its loading, failed. */
-  error = $state<ErrorCode | null>(null)
+  error = $state<Failure | null>(null)
   /** Set once the user has deleted it: nothing is reloaded or reported for it any more. */
   deleted = false
 
@@ -82,7 +84,7 @@ export class ChatSession {
   /** How many replies asked from this page have not ended. */
   #replies = $state(0)
   /** A failure that belongs to no conversation (model, list, rename, delete). */
-  #error = $state<ErrorCode | null>(null)
+  #error = $state<Failure | null>(null)
   /** Counts the list requests, so that only the latest answer is kept. */
   #listRequests = 0
   #stopListening: (() => void) | null = null
@@ -128,8 +130,13 @@ export class ChatSession {
   }
 
   /** The last failure, until it is dismissed or a new action starts. */
-  get error(): ErrorCode | null {
+  get failure(): Failure | null {
     return this.#error ?? this.#shown.error
+  }
+
+  /** The code of that failure. */
+  get error(): ErrorCode | null {
+    return this.failure?.code ?? null
   }
 
   /** Whether a message can be sent now. */
@@ -166,7 +173,7 @@ export class ChatSession {
     try {
       this.#startupProblem = await this.#backend.startupProblem()
     } catch (rejection) {
-      this.#error = errorCode(rejection)
+      this.#error = failureOf(rejection)
     }
     if (this.#startupProblem !== null) {
       return
@@ -181,7 +188,7 @@ export class ChatSession {
         this.#stopListening = stop
       }
     } catch (rejection) {
-      this.#error = errorCode(rejection)
+      this.#error = failureOf(rejection)
     }
     await this.#refresh()
     const last = readStored(LAST_CONVERSATION_KEY)
@@ -218,26 +225,27 @@ export class ChatSession {
         this.#conversations = conversations
       }
     } catch (rejection) {
-      this.#error ??= errorCode(rejection)
+      this.#error ??= failureOf(rejection)
     }
   }
 
   /** Loads `model`, from the library, unless another cannot be chosen now. */
   async useModel(model: LocalModelView): Promise<void> {
-    // The worker would refuse it as busy, and the failed load would then
-    // claim that no model is loaded while one is still running.
+    // The worker would refuse it as busy.
     if (!this.canChooseModel) {
       return
     }
     this.#error = null
+    const before = this.#model
     this.#model = { status: 'loading', file: model.name, path: model.path }
     try {
       await this.#backend.loadModel(model.path)
       this.#model = { status: 'ready', file: model.name, path: model.path }
     } catch (rejection) {
-      // A refused load leaves no model, not even the previous one.
-      this.#model = { status: 'none' }
-      this.#error = errorCode(rejection)
+      const failure = loadFailureOf(rejection)
+      // A model refused before its load leaves the one before in place.
+      this.#model = failure.modelKept ? before : { status: 'none' }
+      this.#error = failure
     }
   }
 
@@ -298,7 +306,7 @@ export class ChatSession {
       })
     } catch (rejection) {
       if (!thread.deleted) {
-        thread.error = errorCode(rejection)
+        thread.error = failureOf(rejection)
       }
     } finally {
       streaming = false
@@ -338,7 +346,7 @@ export class ChatSession {
       const conversation = await this.#backend.openConversation(thread.id)
       thread.messages = conversation.messages.map(shown)
     } catch (rejection) {
-      thread.error ??= errorCode(rejection)
+      thread.error ??= failureOf(rejection)
       for (const message of thread.messages) {
         message.streaming = false
       }
@@ -354,7 +362,7 @@ export class ChatSession {
     try {
       await this.#backend.stopGeneration(id)
     } catch (rejection) {
-      this.#error = errorCode(rejection)
+      this.#error = failureOf(rejection)
     }
   }
 
@@ -376,7 +384,7 @@ export class ChatSession {
     try {
       await this.#backend.renameConversation(id, wanted)
     } catch (rejection) {
-      this.#error = errorCode(rejection)
+      this.#error = failureOf(rejection)
     }
     await this.#refresh()
   }
@@ -395,13 +403,13 @@ export class ChatSession {
     try {
       await this.#backend.deleteConversation(id)
     } catch (rejection) {
-      const code = errorCode(rejection)
+      const failure = failureOf(rejection)
       // Gone already is what the user asked for.
-      if (code !== 'conversation_not_found') {
+      if (failure.code !== 'conversation_not_found') {
         if (thread !== undefined) {
           thread.deleted = false
         }
-        this.#error = code
+        this.#error = failure
         await this.#refresh()
         return
       }

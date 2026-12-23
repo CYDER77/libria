@@ -31,6 +31,11 @@ fn capabilities() -> &'static Capabilities {
     &CAPABILITIES
 }
 
+/// The name and version of the engine, for reports.
+pub(crate) fn engine_name() -> String {
+    format!("llama.cpp {} (llama-server)", capabilities().build)
+}
+
 /// The same, as the domain judges models with them.
 pub(crate) fn abilities() -> EngineAbilities {
     let capabilities = capabilities();
@@ -39,9 +44,10 @@ pub(crate) fn abilities() -> EngineAbilities {
     tensor_types.sort_by_key(|(_, number)| **number);
     EngineAbilities {
         format: ModelFormat::Gguf,
-        engine: format!("llama.cpp {} (llama-server)", capabilities.build),
+        engine: engine_name(),
         chat_architectures: capabilities.chat_architectures.clone(),
         not_chat_architectures: capabilities.not_chat_architectures.clone(),
+        tensor_type_numbers: tensor_types.iter().map(|(_, number)| **number).collect(),
         tensor_types: tensor_types.into_iter().map(|(n, _)| n.clone()).collect(),
         // GGUF files hold their compressed types themselves.
         quantization_methods: Vec::new(),

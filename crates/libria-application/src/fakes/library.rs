@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use libria_domain::{EngineAbilities, HeaderFacts, LocalModel, ModelFormat, Timestamp};
+use libria_domain::{EngineAbilities, HeaderFacts, LocalModel, ModelFormat, Reason, Timestamp};
 
 use crate::contract::model_library::LibraryDisk;
 use crate::fakes::gguf_chat_header;
@@ -114,8 +114,14 @@ impl FakeModelLibrary {
     ) -> Result<LocalModel, LibraryError> {
         let (format, size_bytes) = match self.content(path) {
             Some(content) => {
-                let header = self.header(path).ok_or(LibraryError::UnsupportedFormat)?;
-                if let Some(reason) = header.refusal(gguf_engine) {
+                let header = match self.header(path) {
+                    Some(header) => header,
+                    None if content.starts_with(b"GGUF") => {
+                        return Err(LibraryError::Unusable(Reason::DamagedFile));
+                    }
+                    None => return Err(LibraryError::UnsupportedFormat),
+                };
+                if let Some(reason) = header.refusal(gguf_engine, content.len() as u64) {
                     return Err(LibraryError::Unusable(reason));
                 }
                 (ModelFormat::Gguf, content.len() as u64)

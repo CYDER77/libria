@@ -2,6 +2,7 @@ use candle_core::{DType, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::qwen2;
 use libria_application::ports::InferenceError;
+use libria_domain::Reason;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -29,7 +30,7 @@ pub(crate) enum Architecture {
 
 impl Architecture {
     /// The architecture `config` (the text of `config.json`) describes.
-    /// Any other is refused with [`InferenceError::UnsupportedArchitecture`],
+    /// Any other is refused with [`Reason::UnknownArchitecture`],
     /// named as the file names it.
     pub(crate) fn from_config(config: &str) -> Result<Self, InferenceError> {
         let ModelType { model_type } = parse(config)?;
@@ -38,7 +39,7 @@ impl Architecture {
         })?;
         match model_type.as_str() {
             QWEN2 => Ok(Self::Qwen2(parse(config)?)),
-            _ => Err(InferenceError::UnsupportedArchitecture(model_type)),
+            _ => Err(Reason::UnknownArchitecture(model_type).into()),
         }
     }
 
@@ -189,7 +190,10 @@ mod tests {
             assert!(
                 !matches!(
                     Architecture::from_config(&config),
-                    Err(InferenceError::UnsupportedArchitecture(_))
+                    Err(InferenceError::Unusable {
+                        reason: Reason::UnknownArchitecture(_),
+                        ..
+                    })
                 ),
                 "{name}"
             );
@@ -203,7 +207,7 @@ mod tests {
 
         assert_eq!(
             Architecture::from_config(config).unwrap_err(),
-            InferenceError::UnsupportedArchitecture("mamba".to_owned())
+            Reason::UnknownArchitecture("mamba".to_owned()).into()
         );
     }
 

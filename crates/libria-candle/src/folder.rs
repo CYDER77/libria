@@ -4,6 +4,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use libria_application::ports::InferenceError;
+use libria_domain::Reason;
 use serde::Deserialize;
 
 use crate::errors::failure;
@@ -44,7 +45,7 @@ impl ModelFolder {
     ///
     /// Returns [`InferenceError::ModelNotFound`] when nothing is at `path`,
     /// [`InferenceError::UnsupportedFormat`] when it is a file rather than
-    /// a folder, and [`InferenceError::MissingModelFile`] naming the first
+    /// a folder, and [`Reason::MissingFiles`] naming the first
     /// file it lacks: `config.json`, `tokenizer.json`,
     /// `tokenizer_config.json`, then the weights, `model.safetensors` or
     /// each file that `model.safetensors.index.json` lists.
@@ -88,13 +89,13 @@ impl ModelFolder {
     }
 }
 
-/// The file `name` of `folder`, or [`InferenceError::MissingModelFile`].
+/// The file `name` of `folder`, or [`Reason::MissingFiles`].
 fn require(folder: &Path, name: &str) -> Result<PathBuf, InferenceError> {
     let file = folder.join(name);
     if file.is_file() {
         Ok(file)
     } else {
-        Err(InferenceError::MissingModelFile(name.to_owned()))
+        Err(Reason::MissingFiles(Some(name.to_owned())).into())
     }
 }
 
@@ -180,7 +181,7 @@ mod tests {
     }"#;
 
     fn missing(name: &str) -> Result<ModelFolder, InferenceError> {
-        Err(InferenceError::MissingModelFile(name.to_owned()))
+        Err(Reason::MissingFiles(Some(name.to_owned())).into())
     }
 
     #[test]

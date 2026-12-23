@@ -14,7 +14,7 @@ use libria_application::fakes::{gguf_abilities, gguf_chat_header};
 use libria_application::ports::{ConversationRepository, LibraryError, ModelLibrary};
 use libria_domain::{
     Conversation, ConversationId, GitBlobSha1, LocalModel, ModelFile, ModelFormat, ModelPackage,
-    RemotePackage, RepositoryId, Sha256, Timestamp,
+    Reason, RemotePackage, RepositoryId, Sha256, Timestamp,
 };
 use libria_gguf::test_support::GgufBytes;
 use libria_store::{SqliteConversationRepository, SqliteModelLibrary};
@@ -97,7 +97,7 @@ fn write_gguf_with_vocabulary(path: &Path, words: usize) {
     let header = GgufBytes::saying(&gguf_chat_header())
         .texts("tokenizer.ggml.tokens", &vec![word.as_str(); words]);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, header.build()).unwrap();
+    fs::write(path, header.build_file()).unwrap();
 }
 
 #[test]
@@ -157,7 +157,7 @@ fn a_file_whose_header_takes_megabytes_is_read_to_its_end() {
     write_gguf_with_vocabulary(&whole, 50_000);
     let cut = folder.path().join("cut.gguf");
     let content = fs::read(&whole).unwrap();
-    fs::write(&cut, &content[..content.len() - 1]).unwrap();
+    fs::write(&cut, &content[..content.len() / 2]).unwrap();
     let mut library = open(&path);
 
     let imported = library.import(&whole, at(0), &gguf_abilities()).unwrap();
@@ -165,7 +165,7 @@ fn a_file_whose_header_takes_megabytes_is_read_to_its_end() {
 
     assert_eq!(imported.size_bytes(), content.len() as u64);
     assert!(content.len() > 5_000_000);
-    assert_eq!(refused, Err(LibraryError::UnsupportedFormat));
+    assert_eq!(refused, Err(LibraryError::Unusable(Reason::DamagedFile)));
 }
 
 #[test]

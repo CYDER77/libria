@@ -5,7 +5,7 @@ use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, TcpListener};
 use std::ops::ControlFlow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,10 +13,12 @@ use std::time::{Duration, Instant};
 use libria_application::ports::InferenceError;
 use libria_domain::{GenerationParams, Message};
 
+use crate::capabilities::engine_name;
 use crate::client::{Answer, Client, is_timeout};
 use crate::command::{self, ApiKey};
-use crate::log::ServerLog;
+use crate::log::{LastLines, ServerLog};
 use crate::reasoning::ReplyText;
+use crate::refusal::reason_in;
 use crate::request::chat_request;
 use crate::sse::{ReplyEvent, error_in, next_event};
 use crate::tied_child::TiedChild;
@@ -29,10 +31,6 @@ const READY_POLL: Duration = Duration::from_millis(20);
 /// ended: its connections close a moment before its process does.
 const LAST_BREATH: Duration = Duration::from_secs(1);
 
-/// What the server logs when it cannot apply a model's chat template. A
-/// test with the real server keeps it in step with the pinned build.
-const TEMPLATE_REFUSED: &str = "chat template parsing error";
-
 /// The kind of the error for a conversation longer than the context.
 const TOO_LONG: &str = "exceed_context_size_error";
 
@@ -41,6 +39,8 @@ pub(crate) struct Server {
     log: ServerLog,
     client: Client,
     settings: LlamaServerSettings,
+    /// The folders of the model and of the engine, which its log names.
+    folders: [PathBuf; 2],
 }
 
 impl fmt::Debug for Server {
@@ -76,6 +76,7 @@ impl Server {
             log: ServerLog::follow(output).map_err(|error| failure(&error))?,
             client: Client::new(port, &key, settings.silence_timeout),
             settings,
+            folders: [model, &program.executable].map(folder_of),
         };
         server.wait_until_ready()?;
         Ok(server)
@@ -141,22 +142,38 @@ impl Server {
     /// Why the server ended while it loaded its model. It exits with a
     /// status of its own when it refuses the file, and logs why.
     fn refusal(&self, status: ExitStatus) -> InferenceError {
-        if is_crash(status) {
-            return self.crash(status);
-        }
         let last_lines = self.log.last_lines();
-        if last_lines.contains(TEMPLATE_REFUSED) {
-            return InferenceError::UnsupportedChatTemplate;
+        let details = self.details(&status.to_string(), &last_lines);
+        match reason_in(&last_lines.errors) {
+            Some(reason) => InferenceError::Unusable {
+                reason,
+                details: Some(details),
+            },
+            None if is_crash(status) => InferenceError::EngineCrashed(details),
+            None => InferenceError::EngineFailure(details),
         }
-        InferenceError::EngineFailure(format!("the server refused the model: {last_lines}"))
     }
 
     fn crash(&self, status: ExitStatus) -> InferenceError {
-        InferenceError::EngineCrashed(format!("{status}: {}", self.log.last_lines()))
+        InferenceError::EngineCrashed(self.details(&status.to_string(), &self.log.last_lines()))
     }
 
     fn timed_out(&self, what: &str) -> InferenceError {
-        InferenceError::EngineTimedOut(what.to_owned())
+        // The server still runs: its log has not ended.
+        InferenceError::EngineTimedOut(self.details(what, &self.log.lines_so_far()))
+    }
+
+    /// What a bug report needs: the engine, what happened to it, and its
+    /// last lines, without the user's folders, whose names tell who they
+    /// are, nor anything but text.
+    fn details(&self, what: &str, last_lines: &LastLines) -> String {
+        let mut said = last_lines.all.clone();
+        for folder in self.folders.iter().filter(|f| f.file_name().is_some()) {
+            let folder = format!("{}{}", folder.display(), std::path::MAIN_SEPARATOR);
+            said = said.replace(&folder, "");
+        }
+        said.retain(|character| character == '\n' || !character.is_control());
+        format!("{}, {what}\n{said}", engine_name())
     }
 
     /// What became of a server that no longer answers: silent, gone, or
@@ -177,6 +194,10 @@ impl Drop for Server {
         let status = self.process.stop(self.settings.stop_timeout);
         tracing::debug!(?status, "llama-server stopped");
     }
+}
+
+fn folder_of(file: &Path) -> PathBuf {
+    file.parent().unwrap_or(Path::new("")).to_owned()
 }
 
 /// Whether a program ended against its will: by a signal, or on Windows

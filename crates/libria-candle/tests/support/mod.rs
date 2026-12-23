@@ -64,7 +64,70 @@ pub fn write_tiny_model(folder: &Path, writes: Writes) -> ModelDescriptor {
     write_tiny_model_with_template(folder, writes, TEMPLATE)
 }
 
-/// The same, with this chat template.
+/// When a tiny model's numbers are too large for F16, though not for F32.
+#[derive(Debug, Clone, Copy)]
+pub enum OutgrowsF16 {
+    /// Whatever it reads, as DeepSeek-R1-Distill-Qwen-1.5B.
+    Always,
+    /// Once this ASCII character is in the conversation.
+    Reading(char),
+}
+
+/// A tiny model that always writes `writes`, but whose attention gives
+/// numbers F16 cannot hold.
+pub fn write_tiny_model_outgrowing_f16(
+    folder: &Path,
+    writes: Writes,
+    when: OutgrowsF16,
+) -> ModelDescriptor {
+    let model = write_tiny_model(folder, writes);
+    let mut weights = weights(writes);
+    outgrow_f16(&mut weights, when);
+    candle_core::safetensors::save(&weights, folder.join("model.safetensors")).unwrap();
+    model
+}
+
+/// Makes the attention's queries and keys worth thousands, so that their
+/// products pass 65,504, the largest number F16 holds. What they weigh
+/// stays zero: in F32, the model writes what it wrote.
+fn outgrow_f16(weights: &mut HashMap<String, Tensor>, when: OutgrowsF16) {
+    let replaced = |weight: &Tensor, values: Vec<f32>| {
+        let weight = Tensor::from_vec(values, weight.shape(), &Device::Cpu).unwrap();
+        weight.to_dtype(DType::BF16).unwrap()
+    };
+    let attention = |name: &str, end: &str| {
+        name.ends_with(&format!("q_proj.{end}")) || name.ends_with(&format!("k_proj.{end}"))
+    };
+    for (name, weight) in weights.iter_mut() {
+        let size = weight.elem_count();
+        match when {
+            OutgrowsF16::Always if attention(name, "bias") => {
+                *weight = replaced(weight, vec![1_024.0; size]);
+            }
+            // The difference between a token's first two values: none for
+            // the ones of every token but the chosen one.
+            OutgrowsF16::Reading(_) if attention(name, "weight") => {
+                let width = weight.dim(1).unwrap();
+                let row = (0..size).map(|place| match place % width {
+                    0 => 1_024.0,
+                    1 => -1_024.0,
+                    _ => 0.0,
+                });
+                *weight = replaced(weight, row.collect());
+            }
+            OutgrowsF16::Reading(letter) if name.contains("embed_tokens") => {
+                let width = weight.dim(1).unwrap();
+                let second = usize::from(u8::try_from(letter).unwrap()) * width + 1;
+                let mut values = vec![1.0; size];
+                values[second] = 0.0;
+                *weight = replaced(weight, values);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The same as [`write_tiny_model`], with this chat template.
 pub fn write_tiny_model_with_template(
     folder: &Path,
     writes: Writes,

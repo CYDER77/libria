@@ -199,10 +199,11 @@ Version 0.4.0 is deliberately small. In particular:
   above the answer and, with most GGUF models, stops at 1024 tokens so that
   the answer keeps room; with gpt-oss and with safetensors models nothing
   stops it early.
-- **Some safetensors models write only "!".** The numbers of
-  DeepSeek-R1-Distill-Qwen-1.5B outgrow the 16-bit format LibrIA converts
-  weights to; other Qwen2 models may do the same. Their GGUF versions are
-  not concerned.
+- **Some safetensors models need twice the memory announced.** The numbers
+  of a few, such as DeepSeek-R1-Distill-Qwen-1.5B, outgrow the 16-bit format
+  LibrIA converts weights to, which only shows once they are loaded: they are
+  loaded again in 32 bits, or refused if the memory lacks. Discover announces
+  the 16-bit size.
 - **Safetensors models run on the CPU only.** `libria-candle` can use a
   GPU (its `cuda` and `metal` features), but the desktop app does not
   enable them yet.

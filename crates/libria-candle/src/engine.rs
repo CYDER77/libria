@@ -3,12 +3,12 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use candle_core::safetensors::MmapedSafetensors;
-use candle_core::{Device, Tensor};
+use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 use libria_application::ports::{
     InferenceEngine, InferenceError, OnChunk, StopReason, SystemMemory, ThinkingControls,
 };
-use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat};
+use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat, Role};
 use tokenizers::Tokenizer;
 
 use crate::architecture::{Architecture, Model};
@@ -23,6 +23,11 @@ use crate::prompt::Prompt;
 use crate::reasoning::{ReasoningSplitter, ReplyStart};
 use crate::stop_tokens::stop_tokens;
 use crate::{CandleSettings, device, generation, limits, sampling};
+
+/// The type of the weights of a model whose numbers outgrow its
+/// architecture's ([`Architecture::dtype`]): for twice the memory of F16, the
+/// range of BF16, in which most models are trained.
+const WIDE: DType = DType::F32;
 
 /// Runs safetensors models with candle: the adapter behind the
 /// application's [`InferenceEngine`] port for models in Hugging Face's
@@ -69,8 +74,10 @@ impl CandleEngine {
         let files = ModelFiles::read(model.path())?;
         let to_be_freed = self.held_bytes().saturating_add(freed_bytes);
         let available = self.memory.available_bytes();
+        // Only the weights could tell that this model needs a wider type.
+        let dtype = files.architecture.dtype();
         check_fits(
-            files.needed_bytes(self.context_size(&files)),
+            files.needed_bytes(self.context_size(&files), dtype),
             available.map(|bytes| bytes.saturating_add(to_be_freed)),
         )?;
         Ok(files)
@@ -109,8 +116,8 @@ impl InferenceEngine for CandleEngine {
     /// checked without the weights is checked first, so that such a refusal
     /// keeps the current model loaded. Then the current model is unloaded,
     /// the memory to spare is measured again, now that it is known and not
-    /// guessed, and the weights load: if either fails, no model is loaded
-    /// afterwards.
+    /// guessed, and the weights load, twice for a model whose numbers outgrow
+    /// F16: if any of this fails, no model is loaded afterwards.
     fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), InferenceError> {
         let files = self.checked(model, 0)?;
         let context_size = self.context_size(&files);
@@ -118,10 +125,10 @@ impl InferenceEngine for CandleEngine {
         // it counts as memory to spare.
         self.loaded = None;
         check_fits(
-            files.needed_bytes(context_size),
+            files.needed_bytes(context_size, files.architecture.dtype()),
             self.memory.available_bytes(),
         )?;
-        self.loaded = Some(files.load(model, context_size)?);
+        self.loaded = Some(files.load(model, context_size, self.memory.as_ref())?);
         Ok(())
     }
 
@@ -197,41 +204,66 @@ impl ModelFiles {
         })
     }
 
-    /// The memory the model needs to load and to write a reply that fills
-    /// a window of `context_size` tokens.
-    fn needed_bytes(&self, context_size: NonZeroU32) -> u64 {
+    /// The memory the model needs to load, its weights converted to `dtype`,
+    /// and to write a reply that fills a window of `context_size` tokens.
+    fn needed_bytes(&self, context_size: NonZeroU32, dtype: DType) -> u64 {
         let mut weights = WeightsSize::default();
         for (_, tensor) in self.weights.tensors() {
             let elements = tensor.shape().iter().copied().map(count).product();
             weights.add_tensor(elements, count(tensor.data().len()));
         }
-        let dtype_bytes = count(self.architecture.dtype().size_in_bytes());
         needed_bytes(
             weights,
-            dtype_bytes,
+            count(dtype.size_in_bytes()),
             self.architecture.attention(),
             u64::from(context_size.get()),
         )
     }
 
+    /// What the model reads when it is first tried: the start of a
+    /// conversation, laid out by its own template.
+    fn sample_prompt(&self, context_size: NonZeroU32) -> Result<Vec<u32>, InferenceError> {
+        let hello = Message::new(Role::User, "Hello")
+            .map_err(|error| failure("the sample conversation cannot be written", error))?;
+        let rendering = Rendering {
+            thinking: true,
+            with_reasoning: false,
+        };
+        let prompt = Prompt::new(&self.template, &[hello], rendering)?;
+        let mut tokens = tokens_of(&self.tokenizer, prompt.text)?;
+        tokens.truncate(usize::try_from(context_size.get()).unwrap_or(usize::MAX));
+        Ok(tokens)
+    }
+
     /// Loads the weights, converted to the architecture's type, on the
-    /// device that runs the model.
+    /// device that runs the model, and tries it. When its numbers outgrow
+    /// that type, loads them again in [`WIDE`], if `memory` has room.
     fn load(
         self,
         descriptor: &ModelDescriptor,
         context_size: NonZeroU32,
+        memory: &dyn SystemMemory,
     ) -> Result<LoadedModel, InferenceError> {
-        let needed_bytes = self.needed_bytes(context_size);
+        let dtype = self.architecture.dtype();
+        let mut needed_bytes = self.needed_bytes(context_size, dtype);
+        let wide_bytes = self.needed_bytes(context_size, WIDE);
+        let sample = self.sample_prompt(context_size)?;
         let device = device::device();
-        let weights = VarBuilder::from_backend(
-            Box::new(self.weights),
-            self.architecture.dtype(),
-            device.clone(),
-        );
-        let model = self
-            .architecture
-            .build(weights)
-            .map_err(from_candle("the weights cannot be loaded"))?;
+        let weights = VarBuilder::from_backend(Box::new(self.weights), dtype, device.clone());
+        let build = |weights| {
+            self.architecture
+                .build(weights)
+                .map_err(from_candle("the weights cannot be loaded"))
+        };
+        let mut model = build(weights.clone())?;
+        if !keeps_to_its_type(&mut model, &sample, &device)? {
+            tracing::info!("the model's numbers outgrow {dtype:?}: loading it in {WIDE:?}");
+            // Freed first: there may not be room for both.
+            drop(model);
+            needed_bytes = wide_bytes;
+            check_fits(needed_bytes, memory.available_bytes())?;
+            model = build(weights.set_dtype(WIDE))?;
+        }
         Ok(LoadedModel {
             descriptor: descriptor.clone(),
             needed_bytes,
@@ -243,6 +275,57 @@ impl ModelFiles {
             context_size,
         })
     }
+}
+
+/// Whether every score `model` gives after reading `prompt` is a number: one
+/// too large for the type of its weights turns them all into NaN.
+fn keeps_to_its_type(
+    model: &mut Model,
+    prompt: &[u32],
+    device: &Device,
+) -> Result<bool, InferenceError> {
+    let finite = device.with_context(|| all_finite(&scores_after(model, prompt, 0, device)?));
+    model.forget();
+    finite.map_err(from_candle("the model failed when first tried"))
+}
+
+/// The model's score for each token to come after `input`, whose first
+/// token sits at `position`.
+fn scores_after(
+    model: &mut Model,
+    input: &[u32],
+    position: usize,
+    device: &Device,
+) -> candle_core::Result<Tensor> {
+    let input = Tensor::new(input, device)?.unsqueeze(0)?;
+    model
+        .next_token_scores(&input, position)?
+        .squeeze(0)?
+        .squeeze(0)
+}
+
+/// Whether `scores` holds neither NaN nor an infinity: a sum keeps both.
+fn all_finite(scores: &Tensor) -> candle_core::Result<bool> {
+    let sum = scores.to_dtype(DType::F32)?.sum_all()?;
+    Ok(sum.to_scalar::<f32>()?.is_finite())
+}
+
+/// The tokens of `prompt`, a text laid out by a chat template.
+fn tokens_of(tokenizer: &Tokenizer, prompt: String) -> Result<Vec<u32>, InferenceError> {
+    // The template writes markers such as `<|im_start|>`, which the
+    // tokenizer reads as the special tokens they stand for; it adds no
+    // start-of-text token of its own, since the template writes it when the
+    // model wants one.
+    let encoding = tokenizer
+        .encode(prompt, false)
+        .map_err(|error| failure("the conversation cannot be tokenized", error))?;
+    let tokens = encoding.get_ids().to_vec();
+    if tokens.is_empty() {
+        return Err(InferenceError::EngineFailure(
+            "the chat template wrote an empty prompt".to_owned(),
+        ));
+    }
+    Ok(tokens)
 }
 
 /// Maps the weights files into memory, which reads only their headers:
@@ -295,11 +378,12 @@ impl LoadedModel {
             // per physical core, once inside this context.
             device
                 .with_context(|| {
-                    let input = Tensor::new(input, device)?.unsqueeze(0)?;
-                    let scores = model
-                        .next_token_scores(&input, position)?
-                        .squeeze(0)?
-                        .squeeze(0)?;
+                    let scores = scores_after(model, input, position, device)?;
+                    // Sampled all the same, they would give token 0, "!"
+                    // for many models, again and again.
+                    if !all_finite(&scores)? {
+                        candle_core::bail!("its numbers are too large for the type of its weights");
+                    }
                     sampler.sample(&scores)
                 })
                 .map_err(from_candle("the model failed while writing"))
@@ -339,7 +423,7 @@ impl LoadedModel {
                 with_reasoning,
             };
             let prompt = Prompt::new(&self.template, messages, rendering)?;
-            let tokens = self.tokens_of(prompt.text)?;
+            let tokens = tokens_of(&self.tokenizer, prompt.text)?;
             let budget = limits::reply_budget(tokens.len(), self.context_size, params.max_tokens)?;
             Ok((tokens, budget, prompt.start))
         };
@@ -348,25 +432,6 @@ impl LoadedModel {
             Ok(_) | Err(InferenceError::ContextTooLong) => read(false),
             Err(other) => Err(other),
         }
-    }
-
-    /// The tokens of a prompt.
-    fn tokens_of(&self, prompt: String) -> Result<Vec<u32>, InferenceError> {
-        // The template writes markers such as `<|im_start|>`, which the
-        // tokenizer reads as the special tokens they stand for; it adds no
-        // start-of-text token of its own, since the template writes it
-        // when the model wants one.
-        let encoding = self
-            .tokenizer
-            .encode(prompt, false)
-            .map_err(|error| failure("the conversation cannot be tokenized", error))?;
-        let tokens = encoding.get_ids().to_vec();
-        if tokens.is_empty() {
-            return Err(InferenceError::EngineFailure(
-                "the chat template wrote an empty prompt".to_owned(),
-            ));
-        }
-        Ok(tokens)
     }
 }
 

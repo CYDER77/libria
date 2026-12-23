@@ -267,3 +267,16 @@ loads (`LlamaModel::lora_adapter_init`). It gives no way to fine-tune.
   back to the CPU itself.
 - The user should be told that a safetensors model runs slower than its
   GGUF version on the CPU.
+
+## F16 is a matter of model, not of family (2026-12-23)
+
+The decision above takes F32 "for a family that needs it". Within `qwen2`
+itself, Qwen2.5-0.5B runs in F16 and DeepSeek-R1-Distill-Qwen-1.5B does not:
+every score is NaN from the first token, on every step. In F32 it answers at
+about the same speed (24 tokens in 4.3 s, against 3.4 s in F16; 13.8 s in
+BF16). No file of the model says it, so each model is tried on a short
+prompt once loaded in F16, and loaded again in F32 if its scores are not
+numbers, rather than running every model in F32 for twice the memory.
+The price: the load reads the weights twice for those models, and every
+estimate made before it (the catalogue's, the first check of a load) is
+F16's, too low for them.

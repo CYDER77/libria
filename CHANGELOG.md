@@ -86,8 +86,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cut, and each conversation's choice to let the model think. The reasoning
   of older replies, kept between `<think>` tags, moves out of their text.
 - In `libria-candle`: reasoning told from the answer by `<think>` and
-  `</think>`, and replies that go on. DeepSeek-R1-Distill-Qwen-1.5B, which
-  thinks, does not work yet: its numbers outgrow F16.
+  `</think>`, and replies that go on.
+- In `libria-candle`: a model whose numbers outgrow F16 is loaded again in
+  F32, for twice the memory, instead of writing "!" without end:
+  DeepSeek-R1-Distill-Qwen-1.5B works. Each model is tried on a short
+  prompt as it loads. A reply that meets such numbers later fails, where it
+  went on with "!".
 - `just test-thinking`: the rules of a model that thinks, on real ones.
 - LibrIA has its logo: as the app's icon, beside its name in the top bar,
   and on the first screen. On Linux, `just install-launcher` adds the app

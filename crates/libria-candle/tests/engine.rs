@@ -20,7 +20,10 @@ use libria_domain::{
     GenerationParams, Interruption, MaxTokens, MemoryShortage, Message, ModelDescriptor, Reason,
     Reply, ReplyPart, Role, Seed, Temperature,
 };
-use support::{TRAINED_CONTEXT, Writes, write_tiny_model, write_tiny_model_with_template};
+use support::{
+    OutgrowsF16, TRAINED_CONTEXT, Writes, write_tiny_model, write_tiny_model_outgrowing_f16,
+    write_tiny_model_with_template,
+};
 use tempfile::TempDir;
 
 /// An engine on a computer with plenty of memory to spare.
@@ -446,6 +449,83 @@ fn a_model_loads_when_the_system_does_not_say_how_much_memory_it_has_to_spare() 
     let mut engine = engine_with_memory(FakeSystemMemory::unknown());
 
     assert_eq!(engine.load_model(&model), Ok(()));
+}
+
+/// The memory held by a tiny model that runs in F16.
+fn bytes_in_f16() -> u64 {
+    let (_folder, model) = tiny_model(Writes::Letter('a'));
+    let mut engine = engine();
+    engine.load_model(&model).unwrap();
+    engine.held_bytes()
+}
+
+fn tiny_model_outgrowing_f16(when: OutgrowsF16) -> (TempDir, ModelDescriptor) {
+    let folder = TempDir::new().unwrap();
+    let path = folder.path().join("model");
+    let model = write_tiny_model_outgrowing_f16(&path, Writes::Letter('a'), when);
+    (folder, model)
+}
+
+#[test]
+fn a_model_whose_numbers_outgrow_f16_runs_in_f32_and_counts_its_memory() {
+    let (_folder, model) = tiny_model_outgrowing_f16(OutgrowsF16::Always);
+    let mut engine = engine();
+
+    engine.load_model(&model).unwrap();
+
+    let (outcome, chunks) = generate(&mut engine, &hello(), deterministic(3), usize::MAX);
+    assert_eq!(outcome, Ok(StopReason::MaxTokens));
+    assert_eq!(chunks, ["a", "a", "a"]);
+    let in_f16 = bytes_in_f16();
+    assert!(
+        engine.held_bytes() > in_f16 * 3 / 2,
+        "{} bytes, {in_f16} in F16",
+        engine.held_bytes()
+    );
+}
+
+#[test]
+fn a_model_that_needs_f32_is_refused_when_only_f16_would_fit() {
+    let (_folder, model) = tiny_model_outgrowing_f16(OutgrowsF16::Always);
+    let in_f16 = bytes_in_f16();
+    let mut engine = engine_with_memory(FakeSystemMemory::with_available(in_f16));
+
+    let refused = engine.load_model(&model);
+
+    assert!(
+        matches!(
+            refused,
+            Err(InferenceError::Unusable {
+                reason: Reason::TooLarge(Some(MemoryShortage {
+                    needed_bytes,
+                    available_bytes,
+                })),
+                details: None,
+            }) if needed_bytes > in_f16 && available_bytes == in_f16
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(engine.loaded_model(), None);
+}
+
+#[test]
+fn a_reply_whose_numbers_outgrow_f16_fails_instead_of_being_gibberish() {
+    // The first try, as the model loads, cannot meet every conversation.
+    let (_folder, model) = tiny_model_outgrowing_f16(OutgrowsF16::Reading('Z'));
+    let mut engine = engine();
+    engine.load_model(&model).unwrap();
+    let message = [Message::new(Role::User, "Z").unwrap()];
+
+    let (outcome, chunks) = generate(&mut engine, &message, deterministic(3), usize::MAX);
+
+    assert!(
+        matches!(&outcome, Err(InferenceError::EngineFailure(text)) if text.contains("too large")),
+        "{outcome:?}"
+    );
+    assert!(chunks.is_empty(), "{chunks:?}");
+    let (outcome, chunks) = generate(&mut engine, &hello(), deterministic(3), usize::MAX);
+    assert_eq!(outcome, Ok(StopReason::MaxTokens));
+    assert_eq!(chunks, ["a", "a", "a"]);
 }
 
 /// A computer whose memory to spare the test changes as it goes.

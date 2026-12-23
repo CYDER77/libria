@@ -60,18 +60,30 @@ Then:
   weights is checked first (files, architecture, template, tokenizer,
   weights headers, and the memory, counting what the model loaded will
   give back), so such a refusal keeps the model loaded. Then the
-  model loaded is freed, the memory measured again, and the weights load: a
-  refusal or a failure there leaves no model loaded.
+  model loaded is freed, the memory measured again, and the weights load
+  (twice for a model that needs F32, see Precision): a refusal or a failure
+  there leaves no model loaded.
 - **Damaged weights**: a weights file with a wrong header or cut short is
   refused for `Reason::DamagedFile`, with the library's words as details,
   which name the file and not its folder.
 - **Precision**: weights are converted to F16 as they load. BF16, their
-  usual type, runs about five times slower on the CPU (ADR 0001).
-  **F16 is too small for some models:** with
+  usual type, runs about five times slower on the CPU (ADR 0001). But F16
+  holds nothing above 65,504, and some models go beyond: with
   [DeepSeek-R1-Distill-Qwen-1.5B](https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B)
-  every score is NaN and the model writes only "!". In F32 it answers, at
-  about the same speed (24 tokens in 4.3 s, 3.4 s in F16) and for twice the
-  memory. Not solved yet.
+  every score is then NaN, and the model writes only "!". Neither the
+  weights' headers nor `config.json` tells. So each model, once loaded,
+  reads a short conversation laid out by its template; when its scores are
+  not numbers, it is freed, the memory it needs in F32 is compared with what
+  the computer has to spare, and it is loaded again in F32. A model that
+  passes this try and meets such numbers in a later conversation fails that
+  reply with an `EngineFailure`, rather than writing gibberish.
+
+  Measured on 2026-12-23 (release build, the machine below):
+
+  | Model | Runs in | Load, without the try | Load, with it | Memory estimated |
+  |---|---|---|---|---|
+  | Qwen2.5-0.5B-Instruct | F16 | 0.7 s | 1.2 s | 2.1 GiB |
+  | DeepSeek-R1-Distill-Qwen-1.5B | F32 | 2.5 s (F16, no answer) | 4.2 s | 8.8 GiB (4.6 in F16) |
 - **Reasoning**: told from the answer by the marks `<think>` and
   `</think>`, which are left out, even when they come in pieces or when the
   template opens the first one itself, as DeepSeek-R1's does. A template
@@ -174,16 +186,16 @@ build was compiled for the ADR, not run: there is no NVIDIA GPU here.
   (`tests/support`): a Qwen2 network of a few thousand weights set to
   always write the same token, with a one-token-per-byte tokenizer. It
   checks max_tokens, end tokens, cancelling, the context window, each
-  missing file, the memory check and which refusals keep the model
-  loaded;
+  missing file, the memory check, which refusals keep the model
+  loaded, and models whose numbers outgrow F16;
 - `tests/contract.rs` runs the `InferenceEngine` contract of
   `libria-application`, the rules every engine follows. The rules that
   need a real chat model are ignored by default.
 
 `tests/thinking_model.rs`, ignored, runs the rules of a model that thinks
 on the one `LIBRIA_TEST_SAFETENSORS_THINKING_MODEL` names (`just
-test-thinking`). DeepSeek-R1-Distill-Qwen-1.5B passes them in F32, tried by
-hand, and fails them in F16 as this crate runs it.
+test-thinking`), such as DeepSeek-R1-Distill-Qwen-1.5B (3.6 GB, MIT
+licence): about a minute, and 11 GB of memory at the peak.
 
 The other ignored tests need a small safetensors chat model; this one is
 suggested:

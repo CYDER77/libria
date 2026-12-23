@@ -43,10 +43,11 @@ impl Architecture {
         }
     }
 
-    /// The type the weights are converted to when they load. F16 halves the
-    /// memory of F32 and runs fastest on the CPU; BF16, the type most
-    /// weights are stored in, runs five times slower there (ADR 0001). A
-    /// family whose numbers outgrow F16 would need F32.
+    /// The type the weights are first converted to when they load. F16
+    /// halves the memory of F32; BF16, the type most weights are stored in,
+    /// runs five times slower on the CPU (ADR 0001). It suits a family, not
+    /// each of its models: the engine loads one whose numbers outgrow it
+    /// again in F32.
     pub(crate) fn dtype(&self) -> DType {
         match self {
             Self::Qwen2(_) => DType::F16,

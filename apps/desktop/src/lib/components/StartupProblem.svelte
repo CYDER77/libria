@@ -7,6 +7,7 @@
 <script lang="ts">
   import type { StartupProblem } from '../api'
   import { i18n } from '../i18n'
+  import Brand from './Brand.svelte'
   import LanguageSwitch from './LanguageSwitch.svelte'
 
   interface Props {
@@ -21,7 +22,7 @@
 
 <div class="page">
   <header class="top">
-    <span class="brand">{i18n.m.app.name}</span>
+    <Brand />
     <LanguageSwitch />
   </header>
 
@@ -48,10 +49,6 @@
     min-height: 3.25rem;
     padding: 0.5rem 1.25rem;
     border-bottom: 1px solid var(--border);
-  }
-
-  .brand {
-    font-weight: 600;
   }
 
   .problem {

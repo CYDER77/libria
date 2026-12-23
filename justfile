@@ -119,5 +119,23 @@ dev: web-deps engine
 build: web-deps engine
     cd {{web_dir}} && npm run tauri build
 
+# Where a Linux desktop looks for the user's own applications and icons.
+data_home := env("XDG_DATA_HOME", home_directory() / ".local/share")
+
+# For the current user only, until there is an installer. It starts the app
+# built in this folder, and gives its icon to the windows of `just dev` too:
+# on Wayland, a window has no other. The README says how to remove it.
+# Add LibrIA, built by `just build`, to the desktop's applications (Linux).
+[linux]
+install-launcher:
+    @test -x target/release/libria || { echo "Run \`just build\` first: the launcher starts target/release/libria." >&2; exit 1; }
+    install -Dm644 {{web_dir}}/src-tauri/icons/32x32.png "{{data_home}}/icons/hicolor/32x32/apps/libria.png"
+    install -Dm644 {{web_dir}}/src-tauri/icons/64x64.png "{{data_home}}/icons/hicolor/64x64/apps/libria.png"
+    install -Dm644 {{web_dir}}/src-tauri/icons/128x128.png "{{data_home}}/icons/hicolor/128x128/apps/libria.png"
+    install -Dm644 {{web_dir}}/src-tauri/icons/128x128@2x.png "{{data_home}}/icons/hicolor/256x256/apps/libria.png"
+    install -Dm644 {{web_dir}}/src-tauri/icons/icon.png "{{data_home}}/icons/hicolor/512x512/apps/libria.png"
+    install -Dm644 {{web_dir}}/linux/libria.desktop "{{data_home}}/applications/libria.desktop"
+    echo 'Exec="{{justfile_directory()}}/target/release/libria"' >> "{{data_home}}/applications/libria.desktop"
+
 # Everything a change must pass before it is committed.
 ci: fmt lint test web deny

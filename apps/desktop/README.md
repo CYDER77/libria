@@ -346,7 +346,7 @@ src/
     markdown.ts            Markdown to safe HTML
     autoscroll.ts          the auto-scroll rule
     i18n/                  texts in English and French
-    components/            TopBar, LanguageSwitch, Sidebar,
+    components/            TopBar, Brand, Logo, LanguageSwitch, Sidebar,
                            ConversationItem, ConfirmDialog,
                            ModelEmptyState, MessageList, MessageItem,
                            Markdown, ErrorBanner, Composer,
@@ -476,6 +476,16 @@ default.
 picks one with `prefers-color-scheme`. On Linux, Tauri reads the
 desktop's colour-scheme setting (through the XDG portal) and passes it
 on to the webview, so the dark theme follows GNOME's.
+
+### Logo and icons
+
+`app-icon.png` is the logo (1024 × 1024). After changing it, run
+`npm run tauri icon` in this folder, which writes the icons of every system
+in `src-tauri/icons`; keep only those `tauri.conf.json` lists. The page
+shows the same icon (`Logo.svelte`), so nothing else is to change.
+
+On Wayland, a window has no icon of its own: the desktop shows that of the
+entry `linux/libria.desktop`, once `just install-launcher` has installed it.
 
 ### Tests
 

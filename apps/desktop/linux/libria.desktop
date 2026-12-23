@@ -1,0 +1,15 @@
+# The entry of LibrIA in a Linux desktop's list of applications. `just
+# install-launcher` adds the Exec line, which holds this folder's path.
+#
+# On Wayland a window has no icon of its own: the desktop looks for the
+# entry named after the window's app id, here "libria", and shows its icon.
+[Desktop Entry]
+Type=Application
+Name=LibrIA
+Comment=Chat with language models running on your computer
+Comment[fr]=Discuter avec des modèles de langage sur votre ordinateur
+Icon=libria
+Categories=Utility;
+Terminal=false
+StartupNotify=true
+StartupWMClass=libria

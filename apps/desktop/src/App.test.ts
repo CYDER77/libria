@@ -40,6 +40,39 @@ function messages(): HTMLElement[] {
   return within(screen.getByRole('log')).getAllByRole('listitem')
 }
 
+/** The logo within `element`: an image that says nothing, as the name is written. */
+function logoIn(element: HTMLElement): HTMLImageElement {
+  return within(element).getByRole<HTMLImageElement>('presentation')
+}
+
+describe('the logo', () => {
+  it('shows beside the name of the app and above the invitation', () => {
+    renderApp()
+
+    const banner = screen.getByRole('banner')
+    expect(logoIn(banner).nextElementSibling?.textContent).toBe(en.app.name)
+    const invitation = screen.getByRole('region', { name: en.model.emptyTitle })
+    expect(logoIn(invitation).src).toBe(logoIn(banner).src)
+  })
+
+  it('leaves the invitation once a model is ready, and stays in the bar', async () => {
+    renderApp()
+
+    await loadModel()
+
+    expect(screen.getAllByRole('presentation')).toEqual([logoIn(screen.getByRole('banner'))])
+  })
+
+  it('shows when the app opened without its conversations', async () => {
+    backend.startupProblemAnswer = { problem: 'database', path: '/home/user/libria.db' }
+    renderApp()
+
+    await screen.findByRole('heading', { name: en.startup.title })
+
+    expect(logoIn(screen.getByRole('banner')).nextElementSibling?.textContent).toBe(en.app.name)
+  })
+})
+
 describe('choosing a model', () => {
   it('invites the user to choose a model', () => {
     renderApp()

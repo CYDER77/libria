@@ -1,10 +1,11 @@
 <!--
-  What the window shows before any model is loaded: an invitation to
-  choose one, which opens the models screen, then the load in progress.
+  What the window shows before any model is loaded: the logo, an invitation
+  to choose one, which opens the models screen, then the load in progress.
 -->
 <script lang="ts">
   import type { ModelState } from '../chat/session.svelte'
   import { i18n } from '../i18n'
+  import Logo from './Logo.svelte'
 
   interface Props {
     /** Where the model stands: none yet, or loading. */
@@ -17,6 +18,7 @@
 </script>
 
 <section class="empty" aria-labelledby="empty-title">
+  <div class="logo"><Logo size={64} /></div>
   <h1 id="empty-title">{i18n.m.model.emptyTitle}</h1>
   <p class="lead">{i18n.m.model.emptyBody}</p>
 
@@ -41,6 +43,10 @@
     max-width: var(--column);
     margin: 0 auto;
     padding: 2rem 1.5rem 4rem;
+  }
+
+  .logo {
+    margin-bottom: 1.5rem;
   }
 
   h1 {

@@ -71,6 +71,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reason when they can, and its last lines are shown as technical details,
   folded, to copy into a bug report. They name the model's file, never the
   user's folders.
+- LibrIA has its logo: as the app's icon, beside its name in the top bar,
+  and on the first screen. On Linux, `just install-launcher` adds the app
+  to the desktop's applications, which Wayland needs to show the icon of
+  its windows.
 
 ### Changed
 

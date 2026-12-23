@@ -60,6 +60,15 @@ to the terminal it was started from: warnings and errors only, which is
 where the reason for an `engine failure` is written. For llama-server's
 detailed messages, start it with `RUST_LOG=info ./target/release/libria`.
 
+On Linux, `just install-launcher` adds LibrIA to your desktop's
+applications, for your user only; on Wayland, its windows have the app's
+icon only then. To remove it:
+
+```sh
+rm ~/.local/share/applications/libria.desktop \
+  ~/.local/share/icons/hicolor/*/apps/libria.png
+```
+
 ### 4. Choose a model
 
 LibrIA needs a **chat** (instruct) model, either a **GGUF** file, run
@@ -283,6 +292,7 @@ and does not need it: only the recipes that run a model do.
 just              # list the recipes
 just dev          # start the desktop app, reloading on save
 just build        # build the release app into target/release/libria
+just install-launcher  # add that app to the Linux desktop's applications
 just ci           # format, clippy, tests, frontend checks and cargo-deny
 just fetch-engine # download and verify the pinned llama-server again
                   # (dev and build do it when needed; `cpu`: a variant)

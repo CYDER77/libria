@@ -1,6 +1,6 @@
 <!--
   The thin bar at the top: the button that shows or hides the list of
-  conversations, the app's name, the model in use with a button to change
+  conversations, the app's logo and name, the model in use with a button to change
   it, how the downloads go, the button to the models screen, and the
   language switch.
 -->
@@ -9,6 +9,7 @@
   import { i18n } from '../i18n'
   import { formatPercent } from '../models/format'
   import type { Indicator } from '../models/models.svelte'
+  import Brand from './Brand.svelte'
   import LanguageSwitch from './LanguageSwitch.svelte'
 
   interface Props {
@@ -61,7 +62,7 @@
       <path d="M7 3v12" stroke="currentColor" stroke-width="1.4" />
     </svg>
   </button>
-  <span class="brand">{i18n.m.app.name}</span>
+  <Brand />
 
   <div class="model">
     {#if showModel}
@@ -134,11 +135,6 @@
   .toggle:hover {
     background: var(--surface-sunken);
     color: var(--text);
-  }
-
-  .brand {
-    font-weight: 650;
-    letter-spacing: 0.01em;
   }
 
   .model {

@@ -101,7 +101,7 @@ impl ModelFile {
     }
 
     /// Whether the file is, by its name, a companion of a model rather
-    /// than a model: it goes with one and cannot chat alone. Five kinds
+    /// than a model: it goes with one and cannot chat alone. Six kinds
     /// are known, named as their publishers name them, a "word" being a
     /// run of letters and digits of the file name:
     /// - a vision projector, the image encoder of a model that sees
@@ -111,6 +111,9 @@ impl ModelFile {
     ///   [`Self::is_multi_token_prediction_head`]);
     /// - a DFlash draft, which guesses the next tokens for its model and
     ///   needs it: a word "dflash", a version number may follow;
+    /// - a DSpark or EAGLE-3 draft, which does the same: a word "dspark",
+    ///   or a file name starting with "eagle3-" (Eagle is also a family of
+    ///   whole models);
     /// - an importance matrix, the statistics a quantization was made
     ///   with: a file name starting with "imatrix", or a name ending with
     ///   it before the extension;
@@ -132,6 +135,8 @@ impl ModelFile {
             || has_word("mmproj")
             || self.is_multi_token_prediction_head()
             || words.iter().any(is_dflash)
+            || has_word("dspark")
+            || file_name.starts_with("eagle3-")
             || stem.starts_with("imatrix")
             || stem.ends_with("imatrix")
             || (has_word("lora") && !has_word("merged"))
@@ -360,6 +365,32 @@ mod tests {
         let models = [
             "Qwen4-35B-A3B-Dflashy-Q4_K_M.gguf",
             "DFlash/model-Q8_0.gguf",
+        ];
+
+        for name in drafts {
+            let file = ModelFile::new(name, 1, some_sha256()).unwrap();
+            assert!(file.is_companion(), "{name}");
+        }
+        for name in models {
+            let file = ModelFile::new(name, 1, some_sha256()).unwrap();
+            assert!(!file.is_companion(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_draft_that_guesses_for_its_model_is_told_apart_by_its_name() {
+        let drafts = [
+            "dspark-Inkling-2-Mini-Q8_0.gguf",
+            "dspark/dspark-Inkling-2-Mini-BF16.gguf",
+            "DeepSeek-V4-Flash-DSpark-support.gguf",
+            "eagle3-gpt-oss-20b-Q8_0.gguf",
+        ];
+        let models = [
+            "Sparkle-7B-Q4_K_M.gguf",
+            "dspark/Inkling-2-Mini-Q8_0.gguf",
+            // Eagle is also a family of models that see images.
+            "nvidia-Eagle3-8B-Q4_K_M.gguf",
+            "eagle3x-7B-Q4_K_M.gguf",
         ];
 
         for name in drafts {

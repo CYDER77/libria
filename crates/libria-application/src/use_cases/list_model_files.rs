@@ -363,10 +363,13 @@ mod tests {
     }
 
     #[test]
-    fn the_multi_token_prediction_heads_are_left_out() {
+    fn the_files_that_go_with_a_model_are_left_out() {
         let catalog = catalog_with(vec![
             file("Qwen3.8-Flash-Next-Q4_K_M.gguf", 40 * GIB),
             file("MTP/mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf", 3 * GIB),
+            file("mmproj-F16.gguf", GIB),
+            file("dspark-Qwen3.8-Flash-Next-Q8_0.gguf", GIB),
+            file("imatrix_unsloth.gguf", 1_000),
         ]);
 
         let listed = list(
@@ -376,6 +379,25 @@ mod tests {
         );
 
         assert_eq!(names(&listed), ["Qwen3.8-Flash-Next-Q4_K_M.gguf"]);
+    }
+
+    #[test]
+    fn a_repository_whose_only_whole_file_is_a_projector_offers_nothing() {
+        // The four Qwen3.8-Flash-Next repositories: every quantization is
+        // split, and the projector looked like the model.
+        let catalog = catalog_with(vec![
+            file("Q2_0/Qwen3.8-Flash-Next-Q2_0-00001-of-00002.gguf", 40 * GIB),
+            file("Q2_0/Qwen3.8-Flash-Next-Q2_0-00002-of-00002.gguf", 30 * GIB),
+            file("mmproj-BF16.gguf", GIB),
+        ]);
+
+        let listed = list(
+            &catalog,
+            FakeSystemMemory::unknown(),
+            &FakeModelDownloader::default(),
+        );
+
+        assert!(listed.files.is_empty(), "{listed:?}");
     }
 
     #[test]

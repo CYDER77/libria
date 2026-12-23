@@ -13,6 +13,10 @@ pub struct HeaderFacts {
     /// The architecture the file names, or `None` when it names none, as
     /// the files of image and video generators do.
     pub architecture: Option<String>,
+    /// Whether the file holds some layer of a model: a chat model is made
+    /// of layers. The first part of a split model stands for the others,
+    /// which may hold them all.
+    pub holds_layers: bool,
     /// The chat template in the file, if there is one.
     pub chat_template: Option<ChatTemplate>,
 }
@@ -36,7 +40,13 @@ impl HeaderFacts {
         let Some(architecture) = &self.architecture else {
             return Some(Reason::NotChatModel(UNNAMED.to_owned()));
         };
-        engine.refusal_of(architecture).or_else(|| {
+        let refusal = engine.refusal_of(architecture);
+        // A file without layers may be a voice, whose parts have other
+        // names: only then is it no companion.
+        if !self.holds_layers && !matches!(refusal, Some(Reason::NotChatModel(_))) {
+            return Some(Reason::CompanionFile);
+        }
+        refusal.or_else(|| {
             let no_template = self.chat_template.is_none();
             no_template.then_some(Reason::NoChatTemplate)
         })
@@ -65,6 +75,7 @@ mod tests {
         HeaderFacts {
             form: CandidateForm::Model,
             architecture: Some("qwen2".to_owned()),
+            holds_layers: true,
             chat_template: Some(ChatTemplate::new("{{ messages }}")),
         }
     }
@@ -80,6 +91,7 @@ mod tests {
             form: CandidateForm::Companion,
             architecture: Some("clip".to_owned()),
             chat_template: None,
+            ..qwen()
         };
 
         assert_eq!(projector.refusal(&llama()), Some(Reason::CompanionFile));
@@ -110,6 +122,48 @@ mod tests {
         assert_eq!(
             of("strata-ple").refusal(&llama()),
             Some(Reason::UnknownArchitecture("strata-ple".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_file_without_the_layers_of_the_model_it_names_goes_with_that_model() {
+        // The per-layer embeddings of a model, published apart, whether the
+        // engine knows the architecture named or not.
+        for architecture in ["qwen2", "strata-ple"] {
+            let embeddings = HeaderFacts {
+                architecture: Some(architecture.to_owned()),
+                holds_layers: false,
+                ..qwen()
+            };
+
+            assert_eq!(
+                embeddings.refusal(&llama()),
+                Some(Reason::CompanionFile),
+                "{architecture}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_model_of_another_kind_without_layers_does_not_chat_rather_than_go_with_one() {
+        // A voice, or an image generator whose file says nothing of it.
+        let voice = HeaderFacts {
+            architecture: Some("bert".to_owned()),
+            holds_layers: false,
+            ..qwen()
+        };
+        let generator = HeaderFacts {
+            architecture: None,
+            ..voice.clone()
+        };
+
+        assert_eq!(
+            voice.refusal(&llama()),
+            Some(Reason::NotChatModel("bert".to_owned()))
+        );
+        assert_eq!(
+            generator.refusal(&llama()),
+            Some(Reason::NotChatModel("(none named)".to_owned()))
         );
     }
 

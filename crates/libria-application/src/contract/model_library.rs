@@ -406,12 +406,17 @@ pub fn importing_a_gguf_file_that_cannot_chat_is_refused_with_the_reason(
         form: CandidateForm::Incomplete,
         ..chat()
     };
+    let embeddings = HeaderFacts {
+        holds_layers: false,
+        ..chat()
+    };
     let base = HeaderFacts {
         chat_template: None,
         ..chat()
     };
     let cases = [
         ("projector", projector, Reason::CompanionFile),
+        ("embeddings", embeddings, Reason::CompanionFile),
         ("part", part, Reason::MissingFiles),
         (
             "embedding",

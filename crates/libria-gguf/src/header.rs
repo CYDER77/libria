@@ -322,6 +322,7 @@ mod tests {
             HeaderFacts {
                 form: CandidateForm::Model,
                 architecture: Some("qwen2".to_owned()),
+                holds_layers: true,
                 chat_template: Some(ChatTemplate::new(TEMPLATE)),
             }
         );
@@ -334,6 +335,7 @@ mod tests {
             HeaderFacts {
                 form: CandidateForm::Model,
                 architecture: None,
+                holds_layers: false,
                 chat_template: None,
             }
         );

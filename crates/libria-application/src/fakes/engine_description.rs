@@ -22,6 +22,7 @@ pub fn gguf_chat_header() -> HeaderFacts {
     HeaderFacts {
         form: CandidateForm::Model,
         architecture: Some("qwen2".to_owned()),
+        holds_layers: true,
         chat_template: Some(ChatTemplate::new("{{ messages }}")),
     }
 }

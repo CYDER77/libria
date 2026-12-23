@@ -95,6 +95,7 @@ mod tests {
         GgufBytes::default()
             .text("general.architecture", architecture)
             .tensor("token_embd.weight")
+            .tensor("blk.0.attn_q.weight")
     }
 
     /// The same, with a chat template.
@@ -180,7 +181,15 @@ mod tests {
 
     #[test]
     fn a_file_that_goes_with_a_model_is_refused_as_such() {
-        assert_eq!(check(&model("clip")), Err(InferenceError::CompanionFile));
+        let projector = chat_model("qwen35").text("general.type", "mmproj");
+        // The per-layer embeddings of a model, published apart.
+        let embeddings = GgufBytes::default()
+            .text("general.architecture", "qwen4exp")
+            .tensor("per_layer_token_embd.weight");
+
+        for companion in [model("clip"), projector, embeddings] {
+            assert_eq!(check(&companion), Err(InferenceError::CompanionFile));
+        }
     }
 
     #[test]

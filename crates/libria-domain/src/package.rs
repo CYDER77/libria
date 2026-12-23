@@ -51,7 +51,8 @@ impl ModelPackage {
     ///
     /// - each GGUF file, but not the parts of a model split into several
     ///   files, which cannot be loaded alone and are not supported yet, nor
-    ///   the multi-token prediction heads, which cannot chat alone;
+    ///   the files that go with a model and cannot chat alone (see
+    ///   [`ModelFile::is_companion`]);
     /// - the safetensors model at the repository's root, when it has every
     ///   file the engine reads: `config.json`, `tokenizer.json`,
     ///   `tokenizer_config.json`, and its weights, `model.safetensors` (taken
@@ -63,11 +64,7 @@ impl ModelPackage {
     pub fn in_repository(files: &[ModelFile]) -> Vec<Self> {
         let gguf = files
             .iter()
-            .filter(|file| {
-                is_gguf(file.name())
-                    && !file.is_split_part()
-                    && !file.is_multi_token_prediction_head()
-            })
+            .filter(|file| is_gguf(file.name()) && !file.is_split_part() && !file.is_companion())
             .map(|file| Self {
                 format: ModelFormat::Gguf,
                 files: vec![file.clone()],

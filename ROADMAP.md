@@ -12,16 +12,6 @@ Most models downloaded by 2026-12-03 did not work: the
 gives each reason, and the [prompts](#prompts) section has a task
 prompt for each item, in the suggested order.
 
-- **Leave companion files out of Discover.** The file list offers vision
-  projectors (`mmproj-….gguf`) as if they were models (diagnosis, point
-  1), 5.8 GB of them once. Importing or loading one is refused with its
-  reason since task 4b.4, from its header, but only after the download.
-  Approach: as for the multi-token prediction heads, tell them apart by
-  their name and leave them out of `list_model_files`
-  (`Candidate::in_repository` already knows the names). Also judge a file
-  that holds no layer at all, such as the `per_layer_token_embd` companion
-  of point 6: `libria-gguf` says nothing of a file without any `blk.`
-  tensor, which is then left to the server.
 - **Say why a model was refused: what the header does not tell.** Since
   task 4b.4 the header, read before the server starts, tells a companion, a
   part of a model, a model that does not chat, an unknown architecture and
@@ -210,7 +200,8 @@ through a throwaway example that was not kept. Every refusal reached
 the user as the same `engine_failure`.
 
 What task 4b.4 changed (2026-12-23), with llama-server `b13368`: the files
-of point 1 are refused with their reason as they are imported or loaded;
+of point 1 are refused with their reason as they are imported or loaded,
+and since task 4b.5 Discover no longer offers them;
 those of point 2 load and answer; those of point 3, whose header names no
 architecture, are refused as no chat model; the model of point 5 answers
 a simple question, its own template being used. Points 4 and 6 stand.
@@ -277,43 +268,7 @@ Task prompts for the model-support items, ready to paste, in the
 suggested order. They rely on CLAUDE.md for the method and the
 definition of done. Remove a prompt along with its item.
 
-### 1. Leave companion files out of Discover
-
-```text
-Task: stop offering GGUF files that are not chat models but companions
-of one, starting with vision projectors (ROADMAP.md, item "Leave
-companion files out of Discover", diagnosis point 1).
-
-Context: six `mmproj-….gguf` files (5.8 GB) came from the catalogue
-into the library. Importing or loading one is refused since task 4b.4
-(`HeaderFacts::refusal`, `Reason::CompanionFile`, code
-`companion_file`), but the file list still offers them. Publishers name
-them `mmproj…` (`mmproj-F16.gguf`,
-`mmproj-Qwen3.8-Flash-Next-BF16.gguf`), as llama.cpp's tools do.
-Multi-token prediction heads are already left out: follow
-`ModelFile::is_multi_token_prediction_head` and `list_model_files`; the
-domain's `Candidate::in_repository` already knows companions by name.
-
-Wanted:
-1. `list_model_files` leaves the companions out, by one rule shared
-   with `Candidate::in_repository`.
-2. libria-gguf: a file whose header gives a `block_count` but holds no
-   layer tensor at all, only `per_layer_token_embd` (the 28.8 GB
-   companion of the "Gyro" quantizations, diagnosis point 6), is told
-   from a model: `lacks_layers` answers "not sure" today when no `blk.`
-   tensor is present. Mind T5, whose layers are named `enc.blk.…` and
-   `dec.blk.…`, and the first part of a split model, which may hold no
-   tensor.
-
-Out of scope: using projectors for images, removing the files already
-in the library (the user does it), reading a file's header from the
-hub before downloading it (item "Read a GGUF file's header").
-
-Ask me before coding: whether point 2 is an incomplete model or a
-companion.
-```
-
-### 2. Say why a model was refused
+### 1. Say why a model was refused
 
 ```text
 Task: when llama-server refuses a model the header check let through,
@@ -343,7 +298,7 @@ Out of scope: checks before download (item "Read a GGUF file's
 header").
 ```
 
-### 3. Tell the model's reasoning from its answer
+### 2. Tell the model's reasoning from its answer
 
 ```text
 Task: show a reasoning model's thinking apart from its answer, and
@@ -388,7 +343,7 @@ finished one", "Editable generation settings" (which could let the user
 turn thinking off: the server passes `enable_thinking` to the template).
 ```
 
-### 4. Flag coarse quantizations
+### 3. Flag coarse quantizations
 
 ```text
 Task: in a repository's file list, help the user avoid quantizations
@@ -413,7 +368,7 @@ Ask me before coding: the levels and their names; whether Unsloth's
 nothing fits.
 ```
 
-### 5. Download models split into several files
+### 4. Download models split into several files
 
 ```text
 Task: download a model split into several files (ROADMAP.md, item

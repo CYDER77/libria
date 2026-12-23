@@ -50,6 +50,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   say so before a download. Each result names the architecture of each
   format it offers.
 
+- Discover no longer offers the files that go with a model and cannot
+  chat alone: vision projectors (`mmproj-….gguf`), drafts (DFlash, DSpark,
+  EAGLE-3), importance matrices and LoRA adapters, told by their names, as
+  the multi-token prediction heads already were.
+- A GGUF file is refused as a companion, at import and at load, when it
+  gives itself any type but `model` (`general.type`), or when it holds no
+  layer of the model it names, such as embeddings published apart.
+
 ### Changed
 
 - In `libria-domain`: the temperature and the top-p of `GenerationParams`

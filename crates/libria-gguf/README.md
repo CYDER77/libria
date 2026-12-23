@@ -11,7 +11,7 @@ downloaded and ranges asked of a server.
 
 - `HeaderReading::Facts`: what the header says, the domain's `HeaderFacts`
   (what the file is: a model, a companion of one or part of one; its
-  architecture; its chat template). `HeaderFacts::refusal` then tells
+  architecture; whether it holds layers; its chat template). `HeaderFacts::refusal` then tells
   whether an engine can chat with it.
 - `HeaderReading::MoreNeeded(n)`: the header goes on for `n` more bytes at
   least. Read them and ask again, with the prefix whole: nothing is kept

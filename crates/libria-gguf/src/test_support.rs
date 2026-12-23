@@ -47,6 +47,9 @@ impl GgufBytes {
         if let Some(template) = &facts.chat_template {
             header = header.text("tokenizer.chat_template", template.source());
         }
+        if facts.holds_layers {
+            header = header.tensor("blk.0.attn_q.weight");
+        }
         match facts.form {
             CandidateForm::Companion => header.text("general.type", "mmproj"),
             // The second part of a split model.

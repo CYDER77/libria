@@ -77,7 +77,8 @@ impl FakeInstall {
         let header = GgufBytes::default()
             .text("general.architecture", "qwen2")
             .text("tokenizer.chat_template", "{{ messages }}")
-            .tensor("token_embd.weight");
+            .tensor("token_embd.weight")
+            .tensor("blk.0.attn_q.weight");
         fs::write(&path, header.build()).unwrap();
         ScriptedModel { path }
     }

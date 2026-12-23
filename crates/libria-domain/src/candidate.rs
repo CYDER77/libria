@@ -8,7 +8,7 @@ pub enum CandidateForm {
     /// file its engine reads.
     Model,
     /// A file that goes with a model and cannot chat alone (see
-    /// [`ModelFile::is_companion`]).
+    /// [`ModelFile::is_companion_among`]).
     Companion,
     /// A model split into several files (see [`ModelFile::is_split_part`]),
     /// all its parts together.
@@ -56,22 +56,23 @@ impl Candidate {
         let mut split_models = Vec::new();
         for file in files.iter().filter(|file| is_gguf(file.name())) {
             match file.split_model_name() {
-                Some(_) if file.is_companion() => candidates.push(Self::of_gguf_file(file)),
+                Some(_) if file.is_companion() => candidates.push(Self::of_gguf_file(file, files)),
                 Some(split_model) if !split_models.contains(&split_model) => {
                     split_models.push(split_model);
                     candidates.push(Self::of_split_model(split_model, files));
                 }
                 Some(_) => {}
-                None => candidates.push(Self::of_gguf_file(file)),
+                None => candidates.push(Self::of_gguf_file(file, files)),
             }
         }
         candidates.extend(safetensors_candidate(files));
         candidates
     }
 
-    /// The candidate a GGUF file that is no part of a split model is.
-    fn of_gguf_file(file: &ModelFile) -> Self {
-        let form = if file.is_companion() {
+    /// The candidate a GGUF file of `repository`, which is no part of a
+    /// split model, is.
+    fn of_gguf_file(file: &ModelFile, repository: &[ModelFile]) -> Self {
+        let form = if file.is_companion_among(repository) {
             CandidateForm::Companion
         } else {
             CandidateForm::Model
@@ -183,6 +184,35 @@ mod tests {
             .iter()
             .map(|candidate| (candidate.name(), candidate.form()))
             .collect()
+    }
+
+    #[test]
+    fn a_prediction_head_is_told_from_the_models_beside_it() {
+        let files = [
+            lfs("DeepSeek-V4-Flash-MTP-F32.gguf", 4 * GIB),
+            lfs("DeepSeek-V4-Flash-IQ2.gguf", 80 * GIB),
+            lfs("DeepSeek-V4-Flash-MTP-IQ2.gguf", 83 * GIB),
+        ];
+
+        let candidates = Candidate::in_repository(&files);
+
+        assert_eq!(
+            forms(&candidates),
+            [
+                ("DeepSeek-V4-Flash-MTP-F32.gguf", CandidateForm::Companion),
+                ("DeepSeek-V4-Flash-IQ2.gguf", CandidateForm::Model),
+                ("DeepSeek-V4-Flash-MTP-IQ2.gguf", CandidateForm::Model),
+            ]
+        );
+        let offered = ModelPackage::in_repository(&files);
+        let names: Vec<&str> = offered.iter().map(ModelPackage::name).collect();
+        assert_eq!(
+            names,
+            [
+                "DeepSeek-V4-Flash-IQ2.gguf",
+                "DeepSeek-V4-Flash-MTP-IQ2.gguf"
+            ]
+        );
     }
 
     #[test]

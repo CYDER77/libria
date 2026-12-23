@@ -29,7 +29,7 @@ top_gguf,27,DavidAU/Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensor
 top_gguf,28,prism-ml/Ternary-Bonsai-2-2B-gguf,2700104,gguf,usable_with_warnings,,,reasoning_model,,Ternary-Bonsai-2-2B-PQ2_0.gguf,517312992,qwen35,false
 top_gguf,29,mradermacher/Ornith-1.5-9B-uncensored-GGUF,2560572,gguf,usable_with_warnings,,,reasoning_model,,Ornith-1.5-9B-uncensored.f16.gguf,17920697504,qwen35,false
 top_gguf,30,peasantsmith/GLM-5.3-Flash-Maya-GGUF,2504935,gguf,not_judged,,,,architecture;chat_template,vision/GLM-5.3-Flash-vocab.gguf,9426880,,false
-top_gguf,31,city96/umt5-xxl-encoder-gguf,2452472,gguf,unusable,not_chat_model,t5encoder,,,umt5-xxl-encoder-Q3_K_S.gguf,2858489696,t5encoder,false
+top_gguf,31,city96/umt5-xxl-encoder-gguf,2452472,gguf,unusable,companion_file,,,,umt5-xxl-encoder-Q3_K_S.gguf,2858489696,,false
 top_gguf,32,peculiar-ragdoll/Tiel-Coder-35B-A3B-GGUF-MTP,2313437,gguf,not_judged,,,,architecture;chat_template,Tiel-Coder-35B-A3B-MTP-UD-Q8_K_XL.gguf,38840606560,,false
 top_gguf,33,huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF,2310074,gguf,not_judged,,,,architecture;chat_template,patch-unsloth/patch-unsloth-all/Huihui-Qwen4-35B-A3B-patch-all-2.gguf,14124779808,,false
 top_gguf,34,unsloth/Qwen3.6-35B-A3B-GGUF,2284772,gguf,usable_with_warnings,,,reasoning_model,,Qwen3.6-35B-A3B-UD-Q8_K_XL.gguf,38451182560,qwen35moe,false
@@ -64,7 +64,7 @@ top_gguf,62,mradermacher/Qwen3.8-27B-Fable-5-Coding-Distilled-GGUF,1621397,gguf,
 top_gguf,63,jegreene/Swift-1.5-Qwen3.8-27B-heretic-GSQ-RCO-GGUF,1586301,gguf,usable_with_warnings,,,reasoning_model,,Swift-1.5-Qwen3.8-27B-heretic-GSQ-RCO-IQ3_S-mtp.gguf,12120016480,qwen35,false
 top_gguf,64,mradermacher/Qwen3.5-9B-Kimi-k3-Distilled-GGUF,1537911,gguf,usable_with_warnings,,,reasoning_model,,Qwen3.5-9B-Kimi-k3-Distilled.f16.gguf,18407322496,qwen35,false
 top_gguf,65,huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF,1511015,gguf,not_judged,,,,architecture;chat_template,patch-unsloth/patch-unsloth-all/Huihui-Qwen3.8-Flash-Next-abliterated-patch-all.gguf,3561572544,,false
-top_gguf,66,DeepBeepMeep/Wan2.1,1465520,gguf,unusable,no_chat_template,,,,Qwen3_8_27B_Uncensored/Ternary-Bonsai-2.5-27B-MTP-Q4_0.gguf,238984416,qwen35,false
+top_gguf,66,DeepBeepMeep/Wan2.1,1465520,gguf,unusable,no_chat_template,,,,Qwen3_8_Flash_Next/Qwen3.8-Flash-Next-vision-BF16.gguf,907543008,qwen35,false
 top_gguf,67,tencent/Hy-MT2-7B-GGUF,1444141,gguf,usable,,,,,HY-MT2-7B-Q8_0.gguf,7981928896,hunyuan-dense,false
 top_gguf,68,mradermacher/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-GGUF,1429500,gguf,usable_with_warnings,,,reasoning_model,,DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic.f16.gguf,18407323488,qwen35,false
 top_gguf,69,unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF,1354163,gguf,usable,,,,,Qwen3-Coder-30B-A3B-Instruct-UD-Q8_K_XL.gguf,35989947552,qwen3moe,false
@@ -101,7 +101,7 @@ top_gguf,99,Qwen/Qwen3-8B-GGUF,1042429,gguf,usable_with_warnings,,,reasoning_mod
 top_gguf,100,CompendiumLabs/bge-small-en-v1.5-gguf,1042425,gguf,unusable,not_chat_model,bert,,,bge-small-en-v1.5-q4_k_m.gguf,24808576,bert,false
 top_gguf,101,AtomicChat/Qwen3.8-Flash-Next-GGUF,1040458,gguf,unusable,split_model,,,,Qwen3.8-Flash-Next-AD-3.84bpw-IQ4_XS-M64-00001-of-00003.gguf,84930921024,qwen4exp,false
 top_gguf,102,unsloth/gemma-4-E4B-it-GGUF,1034305,gguf,usable_with_warnings,,,reasoning_model,,gemma-4-E4B-it-BF16.gguf,15053097856,gemma4,false
-top_gguf,103,huihui-ai/Huihui-DeepSeek-V4-Flash-abliterated-ds4-GGUF,1021603,gguf,usable_with_warnings,,,reasoning_model,,DeepSeek-V4-Flash-MTP-Q4K-Q8_0-F32.gguf,3807602400,deepseek4,false
+top_gguf,103,huihui-ai/Huihui-DeepSeek-V4-Flash-abliterated-ds4-GGUF,1021603,gguf,unusable,too_large,,,,Huihui-DeepSeek-V4-Flash-BF16-abliterated-ds4-Q2.gguf,86720111200,deepseek4,false
 top_gguf,104,unsloth/DeepSeek-V4.1-Flash-1214-GGUF,1021422,gguf,unusable,split_model,,,,UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf,232979612925,deepseek41,false
 top_gguf,105,rippertnt/HyperCLOVAX-SEED-Text-Instruct-1.5B-Q4_K_M-GGUF,1020268,gguf,usable,,,,,hyperclovax-seed-text-instruct-1.5b-q4_k_m.gguf,1133974368,llama,false
 top_gguf,106,agentionai/Qwen3.8-Flash-Next-Gyro-abliterated-Huihui-GGUF,1013000,gguf,usable_with_warnings,,,reasoning_model,,Qwen3.8-Flash-Next-Gyro-L-abliterated-TQ3_0-noPLE.gguf,53923298688,qwen4exp,false
@@ -112,7 +112,7 @@ top_gguf,110,unsloth/Qwen3.5-2B-GGUF,946543,gguf,usable_with_warnings,,,reasonin
 top_gguf,111,SC117/Qwen4-35B-A3B-abliterated-Strata,934910,gguf,unusable,unknown_architecture,strata-ple,,,Qwen4-35B-A3B-PLE-Q4.gguf,11520226288,strata-ple,false
 top_gguf,112,unsloth/GLM-5.3-Flash-GGUF,924409,gguf,unusable,split_model,,,,UD-IQ1_S/GLM-5.3-Flash-UD-IQ1_S-00001-of-00003.gguf,93087245088,glm5-next,false
 top_gguf,113,AtomicChat/MiniCPM-V-4.7-35B-A3B-Uncensored-GGUF,920257,gguf,usable_with_warnings,,,reasoning_model,,MiniCPM-V-4.7-35B-A3B-Uncensored-AD-Q6_K.gguf,29100964352,qwen35moe,false
-top_gguf,114,Serveurperso/ACE-Step-1.5-GGUF,903134,gguf,unusable,unknown_architecture,acestep-lm,,,vae-BF16.gguf,337420928,acestep-lm,false
+top_gguf,114,Serveurperso/ACE-Step-1.5-GGUF,903134,gguf,unusable,unknown_architecture,acestep-lm,,,acestep-5Hz-lm-0.6B-Q8_0.gguf,709846656,acestep-lm,false
 top_gguf,115,mradermacher/DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic-GGUF,899433,gguf,usable_with_warnings,,,reasoning_model,,DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic.f16.gguf,8665622592,qwen35,false
 top_gguf,116,AtomicChat/Qwen4-35B-A3B-GGUF,866223,gguf,usable_with_warnings,,,reasoning_model,,Qwen4-35B-A3B-AD-Q6_K.gguf,53459521824,qwen4exp,false
 top_gguf,117,unsloth/gemma-4-31B-it-GGUF,865971,gguf,usable_with_warnings,,,reasoning_model,,gemma-4-31B-it-UD-Q8_K_XL.gguf,35020041152,gemma4,false
@@ -130,7 +130,7 @@ top_gguf,128,unsloth/Qwen3.5-0.8B-GGUF,785481,gguf,usable_with_warnings,,,reason
 top_gguf,129,soyaakinohara/Spark-X2.5-4B-Heretic-jp-gguf,784205,gguf,usable_with_warnings,,,reasoning_model,,Spark-X2.5-4B-Heretic-jp-BF16.gguf,8229920384,spark2_5,false
 top_gguf,130,philbert440/Qwen3.8-27B-Uncensored-Cyber-GGUF,778950,gguf,usable_with_warnings,,,reasoning_model,,Qwen3.8-27B-Uncensored-Cyber-Q8_0.gguf,28595764032,qwen35,false
 top_gguf,131,prism-ml/Ternary-Bonsai-2-4B-gguf,773132,gguf,not_judged,,,,architecture;chat_template,Ternary-Bonsai-2-4B-PQ2_0-MTP-Q8_0.gguf,1274642176,,false
-top_gguf,132,Serveurperso/YuE2-GGUF,760101,gguf,unusable,unknown_architecture,mert2,,,yue2-mothersuperior-realaudio-tokenizer-v4-Q8_0.gguf,46527328,mert2,false
+top_gguf,132,Serveurperso/YuE2-GGUF,760101,gguf,unusable,unknown_architecture,mert2,,,SheetSage2-Q8_0.gguf,105629856,mert2,false
 top_gguf,133,empero-ai/Qwen3.8-35B-A3B-Distill-GGUF,743755,gguf,usable_with_warnings,,,reasoning_model,,Qwen3.8-35B-A3B-Q8_0.gguf,37802149536,qwen35moe,false
 top_gguf,134,bartowski/Qwen4-35B-A3B-GGUF,738756,gguf,usable_with_warnings,,,reasoning_model,,Qwen4-35B-A3B-Q6_K.gguf,53339214112,qwen4exp,false
 top_gguf,135,unsloth/medgemma-2-26B-A4B-it-GGUF,735974,gguf,usable_with_warnings,,,reasoning_model,,medgemma-2-26B-A4B-it-UD-Q8_K_XL.gguf,27636233024,gemma4,false
@@ -180,8 +180,8 @@ top_gguf,178,orcarouter/Qwen4-35B-A3B-abliterated-GGUF,511301,gguf,unusable,gate
 top_gguf,179,ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF,498332,gguf,usable_with_warnings,,,reasoning_model,,NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q8_0.gguf,33585495648,nemotron_h_moe,false
 top_gguf,180,ukisai/Swift-Qwen3.8-27B-GGUF,494547,gguf,usable_with_warnings,,,reasoning_model,,Swift-Qwen3.8-27B-Q8_0.gguf,29116389280,qwen35,false
 top_gguf,181,LoyalAI/Underdog-Saluki-27B-1.0,494291,gguf,usable_with_warnings,,,reasoning_model,,Underdog-Saluki-27B-1.0-IQ2-mix.gguf,7898369152,qwen35,false
-top_gguf,182,antirez/deepseek-v4-gguf,490292,gguf,usable_with_warnings,,,reasoning_model,,DeepSeek-V4-Flash-MTP-Q4K-Q8_0-F32.gguf,3807602400,deepseek4,false
-top_gguf,183,city96/t5-v1_1-xxl-encoder-gguf,487769,gguf,unusable,not_chat_model,t5encoder,,,t5-v1_1-xxl-encoder-Q3_K_S.gguf,2099467456,t5encoder,false
+top_gguf,182,antirez/deepseek-v4-gguf,490292,gguf,unusable,too_large,,,,DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2.gguf,86720111200,deepseek4,false
+top_gguf,183,city96/t5-v1_1-xxl-encoder-gguf,487769,gguf,unusable,companion_file,,,,t5-v1_1-xxl-encoder-Q3_K_S.gguf,2099467456,,false
 top_gguf,184,mradermacher/Qwen3.8-9B-Distill-uncensored-heretic-GGUF,487046,gguf,usable_with_warnings,,,reasoning_model,,Qwen3.8-9B-Distill-uncensored-heretic.f16.gguf,18407321952,qwen35,false
 top_gguf,185,unsloth/Qwen3.5-35B-A3B-GGUF,482920,gguf,usable_with_warnings,,,reasoning_model,,Qwen3.5-35B-A3B-UD-Q8_K_XL.gguf,48688560768,qwen35moe,false
 top_gguf,186,SyndicateLabs/GLM-5.3-Flash-CYBERSECURITY-GGUF,481827,gguf,unusable,too_large,,,,GLM-5.3-Flash-CYBER-IQ1_M-MTP.gguf,101208277792,glm5-next,false

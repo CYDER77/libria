@@ -524,8 +524,9 @@ The desktop app runs GGUF models with `libria-llama-server` only;
 - **The census counts 150 usable GGUF repositories** of the 200 most
   downloaded, from 120, on the same facts
   ([report](../compat/census-2026-12-23.md)): what this decision expected.
-  (148 in that report since task 4b.5, which no longer takes the drafts of
-  two repositories, whose models are all split, for models.)
+  (146 in that report since task 4b.5, which no longer takes the drafts and
+  the prediction heads of four repositories for models: their models are
+  split, or too large for the machine.)
 - **A clean build takes 69 s instead of 121** (`cargo build --workspace`),
   and 106 s instead of 145 for the release app, on the development machine,
   and needs neither `cmake` nor `clang`.

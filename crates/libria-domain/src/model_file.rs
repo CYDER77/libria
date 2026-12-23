@@ -1,3 +1,4 @@
+use crate::package::is_gguf;
 use crate::{Checksum, DomainError, Quantization, RepositoryId};
 
 /// One file of a catalogue repository: its name, its size, its
@@ -91,7 +92,8 @@ impl ModelFile {
     /// Only the name can tell before the file is downloaded, so this
     /// follows how Unsloth names them, "MTP/mtp-….gguf": a folder named
     /// "mtp", or a file name starting with "mtp-", in any case. A head
-    /// named otherwise is still refused when it loads, as an incomplete
+    /// named after its model takes [`Self::is_companion_among`] to tell; one
+    /// that escapes both is still refused when it loads, as an incomplete
     /// model.
     pub fn is_multi_token_prediction_head(&self) -> bool {
         let lower = self.name.to_ascii_lowercase();
@@ -100,8 +102,8 @@ impl ModelFile {
         file_name.starts_with("mtp-") || components.any(|folder| folder == "mtp")
     }
 
-    /// Whether the file is, by its name, a companion of a model rather
-    /// than a model: it goes with one and cannot chat alone. Six kinds
+    /// Whether a GGUF file is, by its name, a companion of a model rather
+    /// than a model: it goes with one and cannot chat alone. These kinds
     /// are known, named as their publishers name them, a "word" being a
     /// run of letters and digits of the file name:
     /// - a vision projector, the image encoder of a model that sees
@@ -111,36 +113,99 @@ impl ModelFile {
     ///   [`Self::is_multi_token_prediction_head`]);
     /// - a DFlash draft, which guesses the next tokens for its model and
     ///   needs it: a word "dflash", a version number may follow;
-    /// - a DSpark or EAGLE-3 draft, which does the same: a word "dspark",
-    ///   or a file name starting with "eagle3-" (Eagle is also a family of
-    ///   whole models);
+    /// - a DSpark, EAGLE-3 or other draft, which does the same: a word
+    ///   "dspark" or "draft", or a file name starting with "eagle3-" (Eagle
+    ///   is also a family of whole models);
+    /// - a part of a model that sees, draws or speaks, published apart: a
+    ///   word "encoder", "vae" (what turns numbers into images or sounds,
+    ///   and back), "vocoder" or "tokenizer" (the same for a voice);
     /// - an importance matrix, the statistics a quantization was made
     ///   with: a file name starting with "imatrix", or a name ending with
     ///   it before the extension;
     /// - a LoRA adapter, which loads over a model: a word "lora", and no
     ///   word "merged", which names a model the adapter was merged into.
+    ///
+    /// [`Self::is_companion_among`] tells more, given the other files.
     pub fn is_companion(&self) -> bool {
-        let lower = self.name.to_ascii_lowercase();
-        let file_name = lower.rsplit('/').next().unwrap_or_default();
-        let stem = file_name.strip_suffix(".gguf").unwrap_or(file_name);
-        let words: Vec<&str> = stem
-            .split(|character: char| !character.is_ascii_alphanumeric())
-            .collect();
+        let stem = self.lowercase_stem();
+        let words: Vec<&str> = words_of(&stem).collect();
         let has_word = |word: &str| words.contains(&word);
         let is_dflash = |word: &&str| {
             word.strip_prefix("dflash")
                 .is_some_and(|version| version.bytes().all(|byte| byte.is_ascii_digit()))
         };
-        file_name.starts_with("mmproj")
-            || has_word("mmproj")
+        stem.starts_with("mmproj")
+            || PUBLISHED_APART.iter().any(|word| has_word(word))
             || self.is_multi_token_prediction_head()
             || words.iter().any(is_dflash)
-            || has_word("dspark")
-            || file_name.starts_with("eagle3-")
+            || stem.starts_with("eagle3-")
             || stem.starts_with("imatrix")
             || stem.ends_with("imatrix")
             || (has_word("lora") && !has_word("merged"))
     }
+
+    /// Whether the file is a companion, judged beside the files of its
+    /// `repository`, itself among them or not: by its name (see
+    /// [`Self::is_companion`]), or as a multi-token prediction head named
+    /// after its model, with a word "mtp".
+    ///
+    /// Most models with that word are whole ones, which hold their head, so
+    /// its size decides: a head is under a tenth of most of the repository's
+    /// models. A whole model is not: even 1.6 bits per weight, the coarsest
+    /// quantization, leave a tenth of what 16 bits take.
+    pub fn is_companion_among(&self, repository: &[Self]) -> bool {
+        self.is_companion() || self.is_small_prediction_head(repository)
+    }
+
+    fn is_small_prediction_head(&self, repository: &[Self]) -> bool {
+        // The first part of a split model may be small: it says nothing.
+        if !self.names_its_prediction_layers() || self.is_split_part() {
+            return false;
+        }
+        let models: Vec<&Self> = repository
+            .iter()
+            .filter(|file| is_gguf(&file.name))
+            .filter(|file| !file.is_companion() && !file.names_its_prediction_layers())
+            .collect();
+        let far_larger = models
+            .iter()
+            .filter(|model| model.size_bytes / 10 > self.size_bytes)
+            .count();
+        far_larger > models.len() / 2
+    }
+
+    /// Whether the file name has a word "mtp".
+    fn names_its_prediction_layers(&self) -> bool {
+        words_of(&self.lowercase_stem()).any(|word| word == "mtp")
+    }
+
+    /// The file name in lower case, without its folders and its extension.
+    fn lowercase_stem(&self) -> String {
+        let lower = self.name.to_ascii_lowercase();
+        let file_name = lower.rsplit('/').next().unwrap_or_default();
+        file_name
+            .strip_suffix(".gguf")
+            .unwrap_or(file_name)
+            .to_owned()
+    }
+}
+
+/// The words of a file name that name something published beside a model,
+/// for it.
+const PUBLISHED_APART: [&str; 7] = [
+    "mmproj",
+    "dspark",
+    "draft",
+    "encoder",
+    "vae",
+    "vocoder",
+    "tokenizer",
+];
+
+/// The runs of letters and digits of `stem`, and empty words between two
+/// other characters.
+fn words_of(stem: &str) -> impl Iterator<Item = &str> {
+    stem.split(|character: char| !character.is_ascii_alphanumeric())
 }
 
 /// Whether `text` is a part number as `gguf-split` writes it: five digits.
@@ -375,6 +440,79 @@ mod tests {
             let file = ModelFile::new(name, 1, some_sha256()).unwrap();
             assert!(!file.is_companion(), "{name}");
         }
+    }
+
+    fn sized(name: &str, size_bytes: u64) -> ModelFile {
+        ModelFile::new(name, size_bytes, some_sha256()).unwrap()
+    }
+
+    #[test]
+    fn a_part_of_a_model_published_apart_is_told_apart_by_its_name() {
+        let parts = [
+            "Qwen3.8-27B-Uncensored-draft-Q4_0.gguf",
+            "vae-BF16.gguf",
+            "YuE2-Vae-F32.gguf",
+            "vocoder-LFM2.5-Audio-1.5B-Q4_0.gguf",
+            "tokenizer-LFM2.5-Audio-1.5B-Q4_0.gguf",
+            "DeepSeek-V4-Flash-Vision-Encoder.gguf",
+            "t5-v1_1-xxl-encoder-Q4_K_M.gguf",
+        ];
+        let models = [
+            // Words that only hold the letters.
+            "Overdraft-7B-Q4_K_M.gguf",
+            "Vaela-3B-Q8_0.gguf",
+            "LFM2.5-Audio-1.5B-Q4_0.gguf",
+            // A folder says nothing of the file.
+            "draft/Llama-3.2-1B-Q4_K_M.gguf",
+        ];
+
+        for name in parts {
+            assert!(sized(name, 1).is_companion(), "{name}");
+        }
+        for name in models {
+            assert!(!sized(name, 1).is_companion(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_prediction_head_named_after_its_model_is_told_by_its_size() {
+        // The sizes of antirez/deepseek-v4-gguf, in megabytes.
+        let head = sized("DeepSeek-V4-Flash-MTP-Q4K-Q8_0-F32.gguf", 3_808);
+        let repository = [
+            sized("DeepSeek-V4-Flash-Vision-Encoder.gguf", 931),
+            head.clone(),
+            sized("DeepSeek-V4-Flash-IQ2XXS-w2Q2K.gguf", 86_720),
+            sized("DeepSeek-V4-Flash-MXFP4Experts.gguf", 155_980),
+        ];
+
+        assert!(head.is_companion_among(&repository));
+        // Its name alone does not tell.
+        assert!(!head.is_companion());
+        assert!(!head.is_companion_among(std::slice::from_ref(&head)));
+    }
+
+    #[test]
+    fn a_whole_model_that_holds_its_prediction_head_is_no_companion() {
+        // The smallest of its repository, beside its largest.
+        let smallest = sized("Qwen3.8-27B-IQ1_S-MTP.gguf", 7_600);
+        let part = sized("Qwen3.8-27B-MTP-BF16-00001-of-00002.gguf", 10);
+        let repository = [
+            smallest.clone(),
+            part.clone(),
+            sized("Qwen3.8-27B-Q4_K_M.gguf", 16_810),
+            sized("Qwen3.8-27B-F16.gguf", 54_260),
+        ];
+
+        assert!(!smallest.is_companion_among(&repository));
+        // The first part of a split model may hold no weights.
+        assert!(!part.is_companion_among(&repository));
+        // One model far larger than the others makes them no heads.
+        let collection = [
+            sized("Small-4B-MTP-Q4_K_M.gguf", 2_500),
+            sized("Small-4B-Q4_K_M.gguf", 2_400),
+            sized("Large-70B-Q4_K_M.gguf", 42_000),
+        ];
+        assert!(!collection[0].is_companion_among(&collection));
     }
 
     #[test]

@@ -1,0 +1,55 @@
+[package]
+name = "libria-llama-server"
+description = "LibrIA inference adapter: runs GGUF models with llama.cpp's own server, in a process apart."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Plays llama-server in the tests, without a model (tests/contract.rs and
+# tests/process.rs). Never shipped: the app takes only the library.
+[[bin]]
+name = "fake-llama-server"
+path = "tests/fake_server/llama_server.rs"
+test = false
+doc = false
+
+[dependencies]
+libria-application.workspace = true
+libria-domain.workspace = true
+# The key each server is given must not be guessable, and the standard
+# library has no source of secrets.
+getrandom = "0.4.4"
+# The chat requests and the reply's events are JSON.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+# The checksums of the engine's files, checked before each start.
+sha2 = "0.11.3"
+# Hands a chat template to llama-server, which reads it from a file.
+tempfile = "3.27.0"
+thiserror.workspace = true
+# Reads the capabilities of the pinned build, engines/llama-server-capabilities.toml.
+toml = "1.2.3"
+# The server's log goes to the app's.
+tracing = "0.1.44"
+# A blocking HTTP client, as the port is: no async runtime. No default
+# feature: neither TLS nor compression, as the server is on this machine.
+ureq = { version = "3.6.0", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Asks Linux to end the server with the app, and asks the server to stop:
+# safe calls where `libc` would need more unsafe code.
+rustix = { version = "1.1.6", features = ["process"] }
+
+[target.'cfg(windows)'.dependencies]
+# A Job Object: Windows ends the server with the app.
+win32job = "2.1.0"
+
+[dev-dependencies]
+# The contract suites of `InferenceEngine` and `EngineDescription`.
+libria-application = { workspace = true, features = ["test-support"] }
+# Captures the server's log as the app would show it.
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[lints]
+workspace = true

@@ -410,7 +410,7 @@ mod tests {
             Conversation::with_system_prompt(some_id(), "Be brief.", at(1_000)).unwrap();
         let mut setup = Setup::holding(conversation, FakeEngine::replying(&["Hi"]));
         let params = GenerationParams {
-            temperature: Temperature::new(0.2).unwrap(),
+            temperature: Some(Temperature::new(0.2).unwrap()),
             ..Default::default()
         };
         setup.send("Hello");

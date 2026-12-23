@@ -5,13 +5,16 @@ use crate::DomainError;
 /// The fields are public because each one is already valid by its type and
 /// no rule links them, so any combination is valid. Change one setting and
 /// keep the others with:
-/// `GenerationParams { temperature: Temperature::new(0.2)?, ..Default::default() }`.
+/// `GenerationParams { temperature: Some(Temperature::new(0.2)?), ..Default::default() }`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct GenerationParams {
-    /// How random the choice of the next token is.
-    pub temperature: Temperature,
-    /// The share of probable tokens the model chooses from.
-    pub top_p: TopP,
+    /// How random the choice of the next token is. `None`, the default,
+    /// when the user asked for nothing: the engine then uses what the model
+    /// recommends, if it can tell, or [`Temperature::DEFAULT`].
+    pub temperature: Option<Temperature>,
+    /// The share of probable tokens the model chooses from. `None` as for
+    /// the temperature, with [`TopP::DEFAULT`].
+    pub top_p: Option<TopP>,
     /// The most tokens one reply may have.
     pub max_tokens: MaxTokens,
     /// Whether replies are reproducible.
@@ -31,7 +34,7 @@ impl Temperature {
     pub const MIN: f32 = 0.0;
     /// Highest accepted temperature.
     pub const MAX: f32 = 2.0;
-    /// Temperature used when the user sets none.
+    /// Temperature used when neither the user nor the model says one.
     pub const DEFAULT: f32 = 0.8;
 
     /// Returns the temperature, or [`DomainError::InvalidTemperature`] when
@@ -69,7 +72,7 @@ pub struct TopP(f32);
 impl TopP {
     /// Highest accepted value; it keeps every token.
     pub const MAX: f32 = 1.0;
-    /// Value used when the user sets none.
+    /// Value used when neither the user nor the model says one.
     pub const DEFAULT: f32 = 0.95;
 
     /// Returns the top_p, or [`DomainError::InvalidTopP`] when `value` is
@@ -249,11 +252,12 @@ mod tests {
     }
 
     #[test]
-    fn default_params_use_the_default_of_each_setting() {
+    fn default_params_leave_the_sampling_to_the_model() {
         let params = GenerationParams::default();
 
-        assert_eq!(params.temperature, Temperature::default());
-        assert_eq!(params.top_p, TopP::default());
+        // No temperature nor top_p: the model's own recommendation applies.
+        assert_eq!(params.temperature, None);
+        assert_eq!(params.top_p, None);
         assert_eq!(params.max_tokens, MaxTokens::default());
         assert_eq!(params.seed, Seed::random());
     }

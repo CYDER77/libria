@@ -6,12 +6,13 @@ use libria_domain::{GenerationParams, Seed};
 /// Picks each next token the way the settings ask: sharpen or flatten the
 /// model's scores by the temperature, keep the likeliest tokens up to
 /// `top_p`, then draw one at random. At temperature 0 the likeliest token
-/// is always picked, without a draw.
+/// is always picked, without a draw. A setting left out takes the
+/// domain's default: this engine does not read what a model recommends.
 pub(crate) fn sampler(params: GenerationParams) -> LogitsProcessor {
     LogitsProcessor::new(
         seed(params.seed),
-        Some(f64::from(params.temperature.value())),
-        Some(f64::from(params.top_p.value())),
+        Some(f64::from(params.temperature.unwrap_or_default().value())),
+        Some(f64::from(params.top_p.unwrap_or_default().value())),
     )
 }
 
@@ -41,7 +42,7 @@ mod tests {
     #[test]
     fn at_temperature_zero_the_likeliest_token_is_always_picked() {
         let params = GenerationParams {
-            temperature: Temperature::new(0.0).unwrap(),
+            temperature: Some(Temperature::new(0.0).unwrap()),
             seed: Seed::random(),
             ..GenerationParams::default()
         };
@@ -68,13 +69,36 @@ mod tests {
         // Two tokens of 47 % each, then one of 6 %: the first two reach
         // top_p, so only they are drawn, each in turn.
         let params = GenerationParams {
-            temperature: Temperature::new(1.0).unwrap(),
-            top_p: TopP::new(0.5).unwrap(),
+            temperature: Some(Temperature::new(1.0).unwrap()),
+            top_p: Some(TopP::new(0.5).unwrap()),
             seed: Seed::fixed(7).unwrap(),
             ..GenerationParams::default()
         };
 
         assert_eq!(picks(params, &[2.0, 2.0, 0.0], 100), [0, 1]);
+    }
+
+    #[test]
+    fn settings_left_out_take_the_domain_s_defaults() {
+        let seed = Seed::fixed(7).unwrap();
+        let left_out = GenerationParams {
+            seed,
+            ..GenerationParams::default()
+        };
+        let spelled_out = GenerationParams {
+            temperature: Some(Temperature::default()),
+            top_p: Some(TopP::default()),
+            ..left_out
+        };
+        let values = [2.0, 1.5, 1.0, 0.5];
+        let draws = |params| {
+            let mut sampler = sampler(params);
+            (0..50)
+                .map(|_| sampler.sample(&scores(&values)).unwrap())
+                .collect::<Vec<u32>>()
+        };
+
+        assert_eq!(draws(left_out), draws(spelled_out));
     }
 
     #[test]

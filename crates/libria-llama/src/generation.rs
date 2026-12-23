@@ -155,11 +155,12 @@ impl<'model> Reply<'model> {
 /// Picks each next token the way the settings ask: keep the likeliest
 /// tokens up to `top_p`, sharpen or flatten them by the temperature, then
 /// draw one at random. At temperature 0 only the likeliest token is left,
-/// so the draw always picks it.
+/// so the draw always picks it. A setting left out takes the domain's
+/// default: this engine does not read what a file recommends.
 fn sampler(params: GenerationParams) -> LlamaSampler {
     LlamaSampler::chain_simple([
-        LlamaSampler::top_p(params.top_p.value(), 1),
-        LlamaSampler::temp(params.temperature.value()),
+        LlamaSampler::top_p(params.top_p.unwrap_or_default().value(), 1),
+        LlamaSampler::temp(params.temperature.unwrap_or_default().value()),
         LlamaSampler::dist(llama_seed(params.seed)),
     ])
 }

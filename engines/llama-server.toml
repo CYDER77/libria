@@ -1,0 +1,197 @@
+# The one llama.cpp build LibrIA runs GGUF models with (ADR 0002), and where
+# each platform's engine comes from. Read by tools/engine: `just fetch-engine`
+# installs the engine of this machine, `just build-engine` builds the same
+# commit from source.
+#
+# To update: tools/engine/README.md.
+
+[llama_cpp]
+# The versioned release that names the build. Prefer such a build to the
+# several published each day.
+release = "v1.2.0"
+build = "b13368"
+commit = "7b923e60af99239b876f33c192b736623ab573cf"
+repository = "https://github.com/ggml-org/llama.cpp"
+
+# The licence of every piece of software compiled into the engines, read in
+# llama.cpp's sources at this commit. `cargo deny` sees none of it: an
+# installer must carry these notices.
+[licences]
+"llama.cpp" = "MIT"
+# In llama.cpp's vendor/ folder.
+"cpp-httplib" = "MIT"
+"nlohmann-json" = "MIT"
+"subprocess.h" = "Unlicense"
+"miniaudio" = "MIT-0"
+"wuffs" = "MIT OR Apache-2.0"
+"rotate-bits" = "MIT"
+"sha1" = "LicenseRef-public-domain"
+"sha256" = "LicenseRef-public-domain"
+"xxhash" = "BSD-2-Clause"
+# Mozilla's matrix product, in ggml/src/ggml-cpu/llamafile.
+"sgemm" = "MIT"
+# The shader compiler inside the Vulkan backend. The GPL part of glslang is
+# its Bison parser, whose exception lets any program carry it.
+"shaderc" = "Apache-2.0"
+"spirv-tools" = "Apache-2.0"
+"spirv-headers" = "MIT"
+"glslang" = "BSD-3-Clause AND BSD-2-Clause AND MIT AND Apache-2.0 AND LicenseRef-NVIDIA-preprocessor AND GPL-3.0-or-later WITH Bison-exception-2.2"
+# Compiled into the Windows and macOS engines. The Linux ones use the
+# system's OpenSSL 3.
+"boringssl" = "Apache-2.0"
+"llvm-openmp" = "Apache-2.0 WITH LLVM-exception"
+# NVIDIA's CUDA libraries, which their licence lets a program ship.
+"cuda" = "LicenseRef-NVIDIA-CUDA-EULA"
+
+# The engines, the default one of each platform first: the Vulkan engines
+# hold all that the CPU ones do, and fall back to the CPU without a GPU.
+#
+# `checksum` is the SHA-256 of the engine's SHA256SUMS, the list of its files
+# with their own checksums, which `just fetch-engine` writes: the adapter
+# checks every file from this one number before each start.
+# `files` are those llama-server needs, out of the archive's sixty.
+
+[[engines]]
+platform = "linux-x86_64"
+variant = "vulkan"
+checksum = "15a95811751d5bb3582120ac99b8ffb04cd860df70979e6ab7dad0b9e326cf9a"
+contains = [
+    "llama.cpp", "cpp-httplib", "nlohmann-json", "subprocess.h", "miniaudio",
+    "wuffs", "rotate-bits", "sha1", "sha256", "xxhash", "sgemm", "shaderc",
+    "spirv-tools", "spirv-headers", "glslang",
+]
+
+[[engines.archives]]
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-ubuntu-vulkan-x64.tar.gz"
+sha256 = "cf3808175fe69d93f2b5283a9585638603cb61a7b4e6bb7e03fc2f8994ebddd5"
+files = [
+    "LICENSE", "llama-server", "libllama-server-impl.so",
+    "libllama-common.so.1", "libllama.so.1", "libmtmd.so.1", "libggml.so.1",
+    "libggml-base.so.1", "libggml-cpu-*.so", "libggml-vulkan.so",
+]
+
+[[engines]]
+platform = "linux-x86_64"
+variant = "cpu"
+checksum = "5597472f8b112a5d7d1f4f71632b6fbaa93deb9284729db084376a61b4377bbd"
+contains = [
+    "llama.cpp", "cpp-httplib", "nlohmann-json", "subprocess.h", "miniaudio",
+    "wuffs", "rotate-bits", "sha1", "sha256", "xxhash", "sgemm",
+]
+
+[[engines.archives]]
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-ubuntu-x64.tar.gz"
+sha256 = "20bc773e5520fd593df1cd7f51d9845f4b7e565296fbda940db739727358ba83"
+files = [
+    "LICENSE", "llama-server", "libllama-server-impl.so",
+    "libllama-common.so.1", "libllama.so.1", "libmtmd.so.1", "libggml.so.1",
+    "libggml-base.so.1", "libggml-cpu-*.so",
+]
+
+[[engines]]
+platform = "linux-x86_64"
+variant = "cuda"
+checksum = "da199954acbd72fdd732f07cf204474f2c0dcc6cbfc3eaae3b47549894ccd062"
+contains = [
+    "llama.cpp", "cpp-httplib", "nlohmann-json", "subprocess.h", "miniaudio",
+    "wuffs", "rotate-bits", "sha1", "sha256", "xxhash", "sgemm", "cuda",
+]
+
+[[engines.archives]]
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-ubuntu-cuda-13.5-x64.tar.gz"
+sha256 = "5e02a5c20816617e12a1a80bccb28adb796effd60a277280bedece458d7f3ebd"
+files = [
+    "LICENSE", "llama-server", "libllama-server-impl.so",
+    "libllama-common.so.1", "libllama.so.1", "libmtmd.so.1", "libggml.so.1",
+    "libggml-base.so.1", "libggml-cpu-*.so", "libggml-cuda.so",
+]
+
+[[engines.archives]]
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b13368/cudart-llama-b13368-bin-ubuntu-cuda-13.5-x64.tar.gz"
+sha256 = "23b3f4a151e762dc15690450a4504b6d0e32cce441a6b6fbe9ae9c5cb3cb875d"
+files = [
+    "libcudart.so.13", "libcublas.so.13", "libcublasLt.so.13",
+]
+
+[[engines]]
+platform = "windows-x86_64"
+variant = "vulkan"
+checksum = "e3e42f80d50a4c569b3e103693830aa01b353497c20068b4cfce127fd4dfea0e"
+contains = [
+    "llama.cpp", "cpp-httplib", "nlohmann-json", "subprocess.h", "miniaudio",
+    "wuffs", "rotate-bits", "sha1", "sha256", "xxhash", "sgemm", "boringssl",
+    "llvm-openmp", "shaderc", "spirv-tools", "spirv-headers", "glslang",
+]
+
+[[engines.archives]]
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-win-vulkan-x64.zip"
+sha256 = "77549767d85ad0fa04d8c5823394baad7b24ee032e2f444b065c65d51e125a07"
+files = [
+    "LICENSE-LLVM-OpenMP", "llama-server.exe", "llama-server-impl.dll",
+    "llama-common.dll", "llama.dll", "mtmd.dll", "ggml.dll", "ggml-base.dll",
+    "ggml-cpu-*.dll", "libomp.dll", "ggml-vulkan.dll",
+]
+
+[[engines]]
+platform = "windows-x86_64"
+variant = "cpu"
+checksum = "4629173d500105f7943217b2bb39fd3e2009c87a8b0c82ba34b329a937815098"
+contains = [
+    "llama.cpp", "cpp-httplib", "nlohmann-json", "subprocess.h", "miniaudio",
+    "wuffs", "rotate-bits", "sha1", "sha256", "xxhash", "sgemm", "boringssl",
+    "llvm-openmp",
+]
+
+[[engines.archives]]
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-win-cpu-x64.zip"
+sha256 = "6ddc1b22f4d41c191097cb1474e6ccc64d76f006c2b178cb04c61e64cddc103f"
+files = [
+    "LICENSE-LLVM-OpenMP", "llama-server.exe", "llama-server-impl.dll",
+    "llama-common.dll", "llama.dll", "mtmd.dll", "ggml.dll", "ggml-base.dll",
+    "ggml-cpu-*.dll", "libomp.dll",
+]
+
+[[engines]]
+platform = "windows-x86_64"
+variant = "cuda"
+checksum = "53734371c1b09e60baf1c037cba9501968dcfc17d8a5eb2130490a9091db84ab"
+contains = [
+    "llama.cpp", "cpp-httplib", "nlohmann-json", "subprocess.h", "miniaudio",
+    "wuffs", "rotate-bits", "sha1", "sha256", "xxhash", "sgemm", "boringssl",
+    "llvm-openmp", "cuda",
+]
+
+[[engines.archives]]
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-win-cuda-13.5-x64.zip"
+sha256 = "587ec596e095bfdfa796197e47a8cd7116e580bf654d853f46fa5dd6e4efe70e"
+files = [
+    "LICENSE-LLVM-OpenMP", "llama-server.exe", "llama-server-impl.dll",
+    "llama-common.dll", "llama.dll", "mtmd.dll", "ggml.dll", "ggml-base.dll",
+    "ggml-cpu-*.dll", "libomp.dll", "ggml-cuda.dll",
+]
+
+[[engines.archives]]
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b13368/cudart-llama-bin-win-cuda-13.5-x64.zip"
+sha256 = "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba"
+files = [
+    "cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll",
+]
+
+[[engines]]
+platform = "macos-aarch64"
+variant = "metal"
+checksum = "1d98ac30ba6efa1a62d5f8d5e8cf2bb18fd8e5c79526f7166d5de0e95bc8790c"
+contains = [
+    "llama.cpp", "cpp-httplib", "nlohmann-json", "subprocess.h", "miniaudio",
+    "wuffs", "rotate-bits", "sha1", "sha256", "xxhash", "sgemm", "boringssl",
+]
+
+[[engines.archives]]
+url = "https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-macos-arm64.tar.gz"
+sha256 = "615d610946ca893197d29d6fe4fced29db4a65aafc06c6883617902cdf8b066c"
+files = [
+    "LICENSE", "llama-server", "libllama-server-impl.dylib",
+    "libllama-common.1.dylib", "libllama.1.dylib", "libmtmd.1.dylib",
+    "libggml.1.dylib", "libggml-base.1.dylib", "libggml-cpu.1.dylib",
+    "libggml-blas.1.dylib", "libggml-metal.1.dylib", "libggml-rpc.1.dylib",
+]

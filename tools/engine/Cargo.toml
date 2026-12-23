@@ -1,0 +1,25 @@
+[package]
+name = "libria-engine"
+description = "Fetches, builds and describes the llama.cpp build LibrIA runs. A developers' tool, never shipped."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+# Checks what is downloaded, and lists what is installed.
+sha2 = "0.11.3"
+# Unpacks and gathers files in folders of their own, removed whatever
+# happens.
+tempfile = "3.27.0"
+thiserror.workspace = true
+# Reads the pin, engines/llama-server.toml, and the capabilities written
+# before.
+toml = "1.2.3"
+# Progress and failures, on the standard error output.
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[lints]
+workspace = true

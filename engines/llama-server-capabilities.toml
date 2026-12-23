@@ -1,0 +1,252 @@
+# What the pinned llama.cpp build can run, read in its sources by
+# `just engine-capabilities`, which writes this file again after an update
+# (tools/engine/README.md). The compatibility verdict and the GGUF engine
+# read it. Only the sorting of the architectures is done by hand.
+
+build = "b13368"
+commit = "7b923e60af99239b876f33c192b736623ab573cf"
+
+# LibrIA chats with models of these architectures.
+chat_architectures = [
+    "llama",
+    "llama4",
+    "deci",
+    "falcon",
+    "grok",
+    "gpt2",
+    "gptj",
+    "gptneox",
+    "mpt",
+    "baichuan",
+    "starcoder",
+    "refact",
+    "bloom",
+    "stablelm",
+    "qwen",
+    "qwen2",
+    "qwen2moe",
+    "qwen2vl",
+    "sensenova_u1",
+    "qwen3",
+    "flint",
+    "qwen3moe",
+    "clover_moe",
+    "qwen3next",
+    "qwen3vl",
+    "qwen3vlmoe",
+    "qwen35",
+    "qwen35moe",
+    "qwen4exp",
+    "phi2",
+    "phi3",
+    "phimoe",
+    "plamo",
+    "plamo2",
+    "plamo3",
+    "codeshell",
+    "orion",
+    "internlm2",
+    "minicpm",
+    "minicpm3",
+    "gemma",
+    "gemma2",
+    "gemma3",
+    "gemma3n",
+    "gemma4",
+    "starcoder2",
+    "mamba",
+    "mamba2",
+    "maple",
+    "jamba",
+    "falcon-h1",
+    "xverse",
+    "command-r",
+    "cohere2",
+    "cohere2moe",
+    "dbrx",
+    "olmo",
+    "olmo2",
+    "olmoe",
+    "muse-glimmer",
+    "muse-spark",
+    "openelm",
+    "arctic",
+    "deepseek",
+    "deepseek2",
+    "deepseek32",
+    "deepseek4",
+    "deepseek41",
+    "xing4_0",
+    "chatglm",
+    "glm4",
+    "glm4moe",
+    "glm-dsa",
+    "bitnet",
+    "jais",
+    "jais2",
+    "nemotron",
+    "nemotron_h",
+    "nemotron_h_moe",
+    "metis16",
+    "exaone",
+    "exaone4",
+    "exaone-moe",
+    "rwkv6",
+    "rwkv6qwen2",
+    "rwkv7",
+    "arwkv7",
+    "granite",
+    "granitemoe",
+    "granitehybrid",
+    "graniteswitch",
+    "granite_swa",
+    "chameleon",
+    "plm",
+    "bailingmoe",
+    "bailingmoe2",
+    "bailingmoe3",
+    "dots1",
+    "dots3note",
+    "arcee",
+    "afmoe",
+    "minicpm5_moe",
+    "laguna",
+    "ernie4_5",
+    "ernie4_5-moe",
+    "hunyuan-moe",
+    "hunyuan-dense",
+    "hunyuan_vl",
+    "hy_v3",
+    "hy_v4",
+    "hy_v4_flash",
+    "smollm3",
+    "gpt-oss",
+    "lfm2",
+    "lfm2moe",
+    "lfm3",
+    "zaya1",
+    "smallthinker",
+    "seed_oss",
+    "grovemoe",
+    "apertus",
+    "minimax-01",
+    "hrm_text",
+    "limite",
+    "minimax-m2",
+    "minimax-m3",
+    "cogvlm",
+    "pangu-embedded",
+    "mistral3",
+    "mistral4",
+    "mistral-large4",
+    "mimo2",
+    "step35",
+    "spark2_5",
+    "maincoder",
+    "maion-coder",
+    "kimi-linear",
+    "kimi-k3",
+    "kimi-k31",
+    "raon1",
+    "glm5-next",
+    "talkie",
+    "mellum",
+    "nanbeige",
+    "k2-horizon",
+    "beam",
+    "ergo",
+    "bienenelfe1",
+    "kolibri1",
+    "ricursive",
+    "inkling2",
+    "inkling2_loop",
+    "domynedge",
+]
+
+# llama.cpp knows these too, but they do not chat: encoders, embedding
+# models, rerankers, decision models, speech, OCR, drafts that help another
+# model write, and text diffusion.
+not_chat_architectures = [
+    "clip",
+    "bert",
+    "modern-bert",
+    "nomic-bert",
+    "nomic-bert-moe",
+    "neo-bert",
+    "jina-bert-v2",
+    "jina-bert-v3",
+    "eurobert",
+    "clef",
+    "clef-omni",
+    "clef2",
+    "vllm-decision2",
+    "gemma4-assistant",
+    "gemma-embedding",
+    "gemma-embedding2",
+    "deepseek2-ocr",
+    "t5",
+    "t5encoder",
+    "cohere_asr_v2",
+    "wavtokenizer-dec",
+    "dream",
+    "llada",
+    "llada-moe",
+    "rnd1",
+    "eagle3",
+    "dflash",
+    "paddleocr",
+    "llama-embed",
+    "qwen3tts",
+    "pockettts",
+    "moshi",
+    "zonos3",
+    "kokoro",
+    "tiny-voca",
+]
+
+# New ones, to move by hand into one of the lists above.
+unsorted_architectures = []
+
+# GGML_TYPE_COUNT, one more than the highest number below. The numbers have
+# holes: a type is known when it is listed, not when it is below the count.
+tensor_type_count = 144
+
+# The types of numbers it reads in weights, with their number in GGUF files.
+[tensor_types]
+F32 = 0
+F16 = 1
+Q4_0 = 2
+Q4_1 = 3
+Q5_0 = 6
+Q5_1 = 7
+Q8_0 = 8
+Q8_1 = 9
+Q2_K = 10
+Q3_K = 11
+Q4_K = 12
+Q5_K = 13
+Q6_K = 14
+Q8_K = 15
+IQ2_XXS = 16
+IQ2_XS = 17
+IQ3_XXS = 18
+IQ1_S = 19
+IQ4_NL = 20
+IQ3_S = 21
+IQ2_S = 22
+IQ4_XS = 23
+I8 = 24
+I16 = 25
+I32 = 26
+I64 = 27
+F64 = 28
+IQ1_M = 29
+BF16 = 30
+TQ1_0 = 34
+TQ2_0 = 35
+MXFP4 = 39
+NVFP4 = 40
+Q1_0 = 41
+Q2_0 = 42
+F8_E4M3 = 43
+PTQ1_0 = 143

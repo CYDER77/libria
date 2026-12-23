@@ -113,6 +113,12 @@ pub(crate) fn code_of(error: ApplicationError) -> ErrorCode {
         ApplicationError::Inference(InferenceError::EngineFailure(details)) => {
             tracing::error!("inference engine failure: {details}");
         }
+        ApplicationError::Inference(InferenceError::EngineCrashed(details)) => {
+            tracing::error!("inference engine crashed: {details}");
+        }
+        ApplicationError::Inference(InferenceError::EngineTimedOut(details)) => {
+            tracing::error!("inference engine did not answer in time: {details}");
+        }
         ApplicationError::Inference(InferenceError::MissingModelFile(file)) => {
             tracing::warn!("the model's folder lacks {file}");
         }
@@ -278,7 +284,10 @@ impl From<InferenceError> for ErrorCode {
             InferenceError::ContextTooLong => Self::ContextTooLong,
             InferenceError::MissingChatTemplate => Self::MissingChatTemplate,
             InferenceError::UnsupportedChatTemplate => Self::UnsupportedChatTemplate,
-            InferenceError::EngineFailure(_) => Self::EngineFailure,
+            // To the user, an engine that crashed or went silent has failed.
+            InferenceError::EngineCrashed(_)
+            | InferenceError::EngineTimedOut(_)
+            | InferenceError::EngineFailure(_) => Self::EngineFailure,
         }
     }
 }
@@ -292,11 +301,21 @@ mod tests {
 
     #[test]
     fn the_details_a_code_drops_are_logged_first() {
-        let cases: [(ApplicationError, ErrorCode, &str); 10] = [
+        let cases: [(ApplicationError, ErrorCode, &str); 12] = [
             (
                 InferenceError::EngineFailure("out of memory".to_owned()).into(),
                 ErrorCode::EngineFailure,
                 "out of memory",
+            ),
+            (
+                InferenceError::EngineCrashed("signal: 11".to_owned()).into(),
+                ErrorCode::EngineFailure,
+                "signal: 11",
+            ),
+            (
+                InferenceError::EngineTimedOut("silent for 60 s".to_owned()).into(),
+                ErrorCode::EngineFailure,
+                "silent for 60 s",
             ),
             (
                 InferenceError::MissingModelFile("tokenizer.json".to_owned()).into(),
@@ -414,6 +433,14 @@ mod tests {
             ),
             (
                 InferenceError::EngineFailure("out of memory".to_owned()).into(),
+                ErrorCode::EngineFailure,
+            ),
+            (
+                InferenceError::EngineCrashed("signal: 11".to_owned()).into(),
+                ErrorCode::EngineFailure,
+            ),
+            (
+                InferenceError::EngineTimedOut("silent for 60 s".to_owned()).into(),
                 ErrorCode::EngineFailure,
             ),
             (

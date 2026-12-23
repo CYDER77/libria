@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `libria-llama-server`: an inference adapter that runs GGUF models with
+  llama.cpp's own server, in a process apart
+  ([ADR 0002](docs/adr/0002-gguf-engine-llama-server.md)). The server
+  listens on this machine only, on a random port, with a key per start; it
+  ends with the app, even a killed one, on Linux (on Windows, written but
+  never run; refused elsewhere). A model that crashes llama.cpp no longer
+  takes the app with it. The desktop app does not use it yet.
+- `engines/llama-server.toml` pins the build of llama.cpp (v1.2.0,
+  `b13368`) with the checksums and the licences of what it contains;
+  `just fetch-engine` installs it, `just build-engine` builds it from
+  source, and `just engine-capabilities` reads in its sources what it can
+  run.
+- In `libria-application`: `InferenceError::EngineCrashed` and
+  `InferenceError::EngineTimedOut`, for an engine in a process apart. The
+  desktop app reports both as an `engine_failure`.
 - In `libria-llama`: `SUPPORTED_ARCHITECTURES`, the architectures of the
   chat models the bundled llama.cpp runs, and `NOT_CHAT_ARCHITECTURES`,
   those it knows that are no chat models (embeddings, voices, image
@@ -24,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- In `libria-domain`: the temperature and the top-p of `GenerationParams`
+  are optional, and left out by default, so that an engine can apply what
+  the model recommends. `libria-llama` and `libria-candle` cannot tell, and
+  keep 0.8 and 0.95.
 - Discover lists only the models that write text: a GGUF repository
   filed under another task (speech, images, video, embeddings…) is left
   out; one filed under no task, as many chat models are, is kept.

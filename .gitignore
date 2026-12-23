@@ -7,3 +7,10 @@ CLAUDE.md
 
 # The hub answers the census keeps (`just census`), asked again at will.
 /compat/cache/
+
+# What `just fetch-engine`, `just build-engine` and `just engine-capabilities`
+# download, build and install; the pin and the capabilities are committed.
+/engines/downloads/
+/engines/installed/
+/engines/source/
+/engines/build/

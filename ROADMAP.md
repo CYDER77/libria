@@ -121,6 +121,58 @@ prompt for each item, in the suggested order.
   on the CPU. Forward them as features of the desktop crate (Vulkan is
   the path for the maintainer's AMD integrated GPU).
 
+## The GGUF engine: llama-server
+
+[ADR 0002](docs/adr/0002-gguf-engine-llama-server.md) chose llama.cpp's
+own server to run GGUF models. `libria-llama-server` does it since
+2026-12-23; the desktop app moves to it, and `libria-llama` goes, in task
+4b.4.
+
+- **Two user messages in a row** (settle it with task 4b.4). The server
+  runs the model's own Jinja template, and some (Gemma, Mistral) demand
+  that the user and the assistant take turns. Checked on build `b13368`
+  with such a template: it is accepted at load, then a conversation with
+  two user messages in a row is refused (HTTP 400, an `EngineFailure`).
+  LibrIA makes such conversations: one ends with the user's message after
+  a crash, an engine error or a stop before the first word. The refusal is
+  an engine error itself, so the conversation would stay stuck. The
+  built-in engine of `libria-llama` accepts them, so the move would be a
+  step back. To decide: join the two messages when asking the engine, or
+  not keep a message that got no reply.
+- **Cancel while the model reads the conversation.** A reply can only be
+  stopped between two pieces of text (`on_chunk`), so not before the first
+  word: 21 s for a conversation of 3,350 tokens on Qwen3.8-27B (Vulkan).
+  `libria-llama` has the same limit. Closing the connection does stop the
+  server, so what lacks is a way to ask: the server's signs of life, every
+  10 seconds, are too rare to serve as the moment to check. Approach: a
+  cancel signal the engine looks at while it waits, as downloads have.
+- **Count again what LibrIA can run.** The census still judges with
+  `LlamaDescription`. Give it `LlamaServerDescription` and run it offline
+  on the same facts: the ADR expects up to 150 usable GGUF repositories of
+  the 200 most downloaded, from 120.
+- **Run the engine on Windows.** The Job Object that ends the server with
+  the app compiles but was never run, and an app that ends between the
+  server's start and its entry in the job leaves it behind. To check on a
+  real machine: no orphan after a kill, no console window, the Visual C++
+  libraries the archive lacks.
+- **Run the engine on an NVIDIA GPU.** Neither the official CUDA archive
+  nor `just build-engine cuda` was run: no machine with CUDA was at hand.
+- **End the server with the app on macOS.** Nothing there kills a child
+  with its parent, so the adapter refuses to start the server rather than
+  risk one left behind with gigabytes of memory. To look into: a small
+  process of LibrIA's between the two, which watches the app (a pipe that
+  closes, or `kqueue`) and stops the server.
+- **Close the port's short race.** The app picks a free port, releases it
+  and gives it to the server; another program could take it in between.
+  The load then fails, but the program could answer first. `--port 0` lets
+  the server pick, and closes the race, but the port must then be read in
+  its log, whose words may change with a build.
+- **Ship the engine's licences.** An installer must carry the notices of
+  what the engine contains, which `cargo deny` does not see.
+  `engines/llama-server.toml` lists the software and its licences for each
+  archive; the texts are still to be gathered from the sources at the
+  pinned commit, and checked at each update.
+
 ## Safetensors models
 
 [ADR 0001](docs/adr/0001-safetensors-engine.md) chose candle to run

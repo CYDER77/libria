@@ -24,10 +24,15 @@ test:
 # The model's path is read from LIBRIA_TEST_MODEL (crates/libria-llama/README.md
 # suggests one). Extra arguments go to the libria-llama run only:
 # `just test-model --features vulkan`. The desktop run uses the CPU build.
+# llama-server is the one `just fetch-engine` installed, Vulkan unless
+# LIBRIA_TEST_ENGINE names another variant; two at a time, as each takes
+# every core.
 # Run the tests that need a real GGUF chat model.
 test-model *cargo_args:
     @test -n "${LIBRIA_TEST_MODEL:-}" || { echo "Set LIBRIA_TEST_MODEL to the path of a GGUF chat model (see crates/libria-llama/README.md)." >&2; exit 1; }
+    @ls engines/installed/*/"${LIBRIA_TEST_ENGINE:-vulkan}.sha256" >/dev/null 2>&1 || { echo "Install llama-server first: just fetch-engine ${LIBRIA_TEST_ENGINE:-}" >&2; exit 1; }
     cargo test -p libria-llama --test contract {{cargo_args}} -- --ignored
+    cargo test -p libria-llama-server --test real_server -- --ignored --test-threads=2
     cargo test -p libria-desktop --test real_model -- --ignored
 
 # The model folder's path is read from LIBRIA_TEST_SAFETENSORS_MODEL
@@ -59,6 +64,25 @@ test-hub:
 # Count how many of the hub's most downloaded models LibrIA can run.
 census *args:
     cargo run -p libria-census -- {{args}}
+
+# The build of llama.cpp is pinned in engines/llama-server.toml. Without a
+# variant, the default one of this machine: `just fetch-engine cpu` for
+# another. Needs the network once: the archives are kept in engines/downloads.
+# Download, verify and install the llama-server that runs GGUF models.
+fetch-engine *variant:
+    cargo run -p libria-engine -- fetch {{variant}}
+
+# For a machine no official archive fits. Needs git, cmake, a C++ compiler
+# and the variant's own toolkit (CUDA, or the Vulkan SDK); takes minutes.
+# Build the pinned llama-server from source: cpu, vulkan or cuda.
+build-engine variant:
+    cargo run -p libria-engine -- build {{variant}}
+
+# Run it after changing the pin, then sort the new architectures by hand
+# (tools/engine/README.md). Needs the network for llama.cpp's sources.
+# Write engines/llama-server-capabilities.toml from llama.cpp's sources.
+engine-capabilities:
+    cargo run -p libria-engine -- capabilities
 
 # Check advisories, licences, bans and sources of the dependency graph.
 deny:

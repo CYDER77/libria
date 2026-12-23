@@ -234,6 +234,10 @@ The code follows a hexagonal (ports and adapters) architecture:
 - `crates/libria-llama`: inference adapter that runs GGUF models with
   llama.cpp, on the CPU or, with the `cuda` or `vulkan` feature, on the
   GPU. See its [README](crates/libria-llama/README.md).
+- `crates/libria-llama-server`: the adapter meant to replace it, which
+  runs GGUF models with llama.cpp's own server, in a process apart
+  ([ADR 0002](docs/adr/0002-gguf-engine-llama-server.md)). The app does
+  not use it yet. See its [README](crates/libria-llama-server/README.md).
 - `crates/libria-candle`: inference adapter that runs safetensors models
   (Hugging Face's folders) with candle, on the CPU or, with the `cuda` or
   `metal` feature, on the GPU. Qwen2 and Qwen2.5 only so far. See its
@@ -255,6 +259,9 @@ The code follows a hexagonal (ports and adapters) architecture:
 - `tools/census`: a developers' tool, never shipped, that counts how many
   of the hub's most downloaded models LibrIA can run, with the app's
   verdict; its reports are in `docs/compat`. See its [README](tools/census/README.md).
+- `tools/engine`: a developers' tool, never shipped, that installs the
+  build of llama.cpp pinned in `engines/llama-server.toml` and reads in
+  its sources what it can run. See its [README](tools/engine/README.md).
 
 ## Development
 
@@ -269,7 +276,9 @@ just              # list the recipes
 just dev          # start the desktop app, reloading on save
 just build        # build the release app into target/release/libria
 just ci           # format, clippy, tests, frontend checks and cargo-deny
+just fetch-engine # download and verify the pinned llama-server (once)
 just test-model   # tests with a real model, read from LIBRIA_TEST_MODEL
+                  # (needs the engine fetched)
 just test-safetensors  # tests with a real safetensors model folder,
                        # read from LIBRIA_TEST_SAFETENSORS_MODEL
 just test-both-formats  # chats with a GGUF model, then a safetensors

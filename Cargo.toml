@@ -24,6 +24,7 @@ publish = false
 libria-domain = { path = "crates/libria-domain" }
 libria-application = { path = "crates/libria-application" }
 libria-llama = { path = "crates/libria-llama" }
+libria-llama-server = { path = "crates/libria-llama-server" }
 libria-store = { path = "crates/libria-store" }
 libria-hub = { path = "crates/libria-hub" }
 libria-candle = { path = "crates/libria-candle" }

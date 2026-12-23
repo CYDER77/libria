@@ -32,7 +32,7 @@ fn engine_with_memory(memory: impl SystemMemory + Send + 'static) -> CandleEngin
 
 fn deterministic(max_tokens: u32) -> GenerationParams {
     GenerationParams {
-        temperature: Temperature::new(0.0).unwrap(),
+        temperature: Some(Temperature::new(0.0).unwrap()),
         max_tokens: MaxTokens::new(max_tokens).unwrap(),
         seed: Seed::fixed(42).unwrap(),
         ..GenerationParams::default()

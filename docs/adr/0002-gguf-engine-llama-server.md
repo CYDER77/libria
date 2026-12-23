@@ -1,7 +1,8 @@
 # ADR 0002: The engine for GGUF models: llama-server
 
-- **Status:** proposed, 2026-12-17. The maintainer chose llama-server
-  before the spike; the spike found out how to use it, and what it costs.
+- **Status:** accepted by the maintainer, 2026-12-23 (proposed
+  2026-12-17). The maintainer chose llama-server before the spike; the
+  spike found out how to use it, and what it costs.
 - **Evidence:** branch `spike/llama-server`, folder `spikes/` (a throwaway
   program, never merged; its README says how to run it again).
 
@@ -462,3 +463,35 @@ within days, the models' own templates, reasoning apart, the cache across
 conversations, the GPU, crash isolation) would each be a project of its
 own on `llama-cpp-2`. But the first three points are costs LibrIA pays in
 its own code, not risks the server removes.
+
+## What the adapter found (task 4b.3, 2026-12-23)
+
+Written with `crates/libria-llama-server`. The decision stands; these
+points complete or correct the text above.
+
+- **The executable is a launcher of 18 KB**: the engine is in the
+  libraries beside it. A checksum of the executable alone would protect
+  nothing, so one checksum stands for the list of all the engine's files
+  (`SHA256SUMS`), and every file is checked before each start.
+- **A chat template can be judged without a model**, which the
+  Consequences thought impossible: `llama-server --chat-template-file
+  <file> --help` exits with status 0 if it can apply it, 1 if not, in about
+  10 ms. (`--version` does not look at it.) minijinja is not needed for it.
+- **`GGML_TYPE_COUNT` is 144, but there are 37 types**: the numbers jump
+  from 43 to 143. "Below the count" would accept a hundred types that do
+  not exist, so the names and numbers are listed, the count only recorded.
+- **Prompt reading is not silent:** the server sends a comment every
+  `--sse-ping-interval` seconds while it reads a conversation, so silence
+  means that it hangs. The comments come from its HTTP threads: a
+  computation stuck in a GPU driver would not be noticed.
+- **`--no-webui` is deprecated**: `--no-ui`.
+- **More licences than listed above:** xxhash is BSD-2-Clause; the Vulkan
+  backend carries glslang (BSD, MIT, Apache-2.0, and GPL-3 with the Bison
+  exception), SPIRV-Tools and SPIRV-Headers; the Windows and macOS archives
+  carry BoringSSL (Apache-2.0). The pin lists them all.
+- **Building from source works**: 2 min 9 s on 12 cores for the CPU
+  variant, without OpenSSL. Not tried with CUDA.
+- **The pin is `engines/llama-server.toml`**, not `engine/llama-cpp.toml`.
+  The GitHub build attestations are not checked, only the SHA-256.
+- **Windows:** the Job Object is written with the `win32job` crate and
+  compiles, but was never run. **macOS:** the server is not started.

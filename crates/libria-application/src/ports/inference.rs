@@ -97,6 +97,17 @@ pub enum InferenceError {
     /// apply.
     #[error("the model's chat template is not supported by this engine")]
     UnsupportedChatTemplate,
+    /// The engine ended on its own while it loaded a model or wrote a reply,
+    /// or since the last one: it runs in a process apart from the app, which
+    /// goes on. No model is loaded any more. The text says how it ended, for
+    /// logs.
+    #[error("the inference engine crashed: {0}")]
+    EngineCrashed(String),
+    /// The engine did not get ready, or stopped answering, in the time it
+    /// was given, so it was stopped. No model is loaded any more. The text
+    /// says what was waited for, for logs.
+    #[error("the inference engine did not answer in time: {0}")]
+    EngineTimedOut(String),
     /// Any other failure of the engine. The text comes from the underlying
     /// library and is meant for logs, never shown as is.
     #[error("inference engine failure: {0}")]

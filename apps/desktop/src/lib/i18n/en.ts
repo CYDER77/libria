@@ -136,7 +136,6 @@ export const en = {
     reasonIn: (format: string, reason: string) => `${format}: ${reason}`,
     reasons: {
       companion_file: 'A file that goes with a model, not a model',
-      split_model: 'Model split into several files',
       incomplete_model: 'A file LibrIA must read is missing, or has an unusual name',
       missing_model_file: 'A file LibrIA must read is missing, or has an unusual name',
       damaged_file: 'Damaged file',
@@ -317,9 +316,7 @@ export const en = {
     model_not_found: 'The model’s file or folder cannot be found or read.',
     unsupported_format: 'This is neither a GGUF file nor the folder of a safetensors model.',
     incomplete_model:
-      'This file holds only part of a model and cannot chat on its own. Choose the model’s main file.',
-    split_model:
-      'This file is one part of a model split into several files, which LibrIA cannot put together yet. Choose a version of the model in a single file.',
+      'This file holds only part of a model and cannot chat on its own. Choose the model’s main file: for a model split into several files, the first one, “…-00001-of-…”.',
     companion_file:
       'This file goes with a model (a vision projector, for example) and cannot chat on its own. Choose the model’s main file.',
     damaged_file: 'The model’s file is damaged or incomplete. Download it again.',

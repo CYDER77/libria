@@ -27,9 +27,6 @@ pub enum ErrorCode {
     /// The file holds only part of a model, such as a multi-token
     /// prediction head, and cannot chat on its own.
     IncompleteModel,
-    /// The file is one part of a model split into several files, which
-    /// LibrIA cannot put together yet.
-    SplitModel,
     /// The model's file is damaged or was cut short.
     DamagedFile,
     /// The file goes with a model, such as a vision projector, and is none
@@ -268,7 +265,6 @@ impl From<Reason> for ErrorCode {
     fn from(reason: Reason) -> Self {
         match reason {
             Reason::CompanionFile => Self::CompanionFile,
-            Reason::SplitModel => Self::SplitModel,
             Reason::MissingFiles(None) => Self::IncompleteModel,
             Reason::MissingFiles(Some(_)) => Self::MissingModelFile,
             Reason::DamagedFile => Self::DamagedFile,
@@ -602,7 +598,6 @@ mod tests {
         let name = || "some name".to_owned();
         let cases = [
             (Reason::CompanionFile, ErrorCode::CompanionFile),
-            (Reason::SplitModel, ErrorCode::SplitModel),
             (Reason::MissingFiles(None), ErrorCode::IncompleteModel),
             (
                 Reason::MissingFiles(Some(name())),
@@ -701,13 +696,12 @@ mod tests {
     }
 
     /// Every code, in declaration order.
-    const EVERY_CODE: [ErrorCode; 41] = [
+    const EVERY_CODE: [ErrorCode; 40] = [
         ErrorCode::EmptyMessage,
         ErrorCode::InvalidModelPath,
         ErrorCode::ModelNotFound,
         ErrorCode::UnsupportedFormat,
         ErrorCode::IncompleteModel,
-        ErrorCode::SplitModel,
         ErrorCode::DamagedFile,
         ErrorCode::CompanionFile,
         ErrorCode::NotChatModel,
@@ -755,7 +749,6 @@ mod tests {
             | ErrorCode::ModelNotFound
             | ErrorCode::UnsupportedFormat
             | ErrorCode::IncompleteModel
-            | ErrorCode::SplitModel
             | ErrorCode::DamagedFile
             | ErrorCode::CompanionFile
             | ErrorCode::NotChatModel

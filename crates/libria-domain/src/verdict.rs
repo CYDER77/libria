@@ -26,12 +26,9 @@ pub enum Reason {
     /// The file goes with a model and cannot chat alone: a vision
     /// projector, a multi-token prediction head, an importance matrix.
     CompanionFile,
-    /// The file is one part of a model split into several files, which
-    /// LibrIA cannot download together yet.
-    SplitModel,
     /// Part of the model is missing: a file the engine of safetensors
-    /// models reads, named here when it is known, or some layers of a GGUF
-    /// file.
+    /// models reads or a part of a split GGUF model, named here when it is
+    /// known, or some layers of a GGUF file.
     MissingFiles(Option<String>),
     /// The file is damaged: it was cut short, by an interrupted copy for
     /// example, or its header makes no sense.
@@ -68,17 +65,16 @@ impl Reason {
     fn step(&self) -> u8 {
         match self {
             Self::CompanionFile => 1,
-            Self::SplitModel => 2,
-            Self::MissingFiles(_) => 3,
-            Self::DamagedFile => 4,
-            Self::NotChatModel(_) => 5,
-            Self::UnknownArchitecture(_) => 6,
-            Self::UnsupportedQuantization(_) => 7,
-            Self::UnknownTensorType(_) => 8,
-            Self::NoChatTemplate => 9,
-            Self::UnsupportedChatTemplate => 10,
-            Self::Gated => 11,
-            Self::TooLarge(_) => 12,
+            Self::MissingFiles(_) => 2,
+            Self::DamagedFile => 3,
+            Self::NotChatModel(_) => 4,
+            Self::UnknownArchitecture(_) => 5,
+            Self::UnsupportedQuantization(_) => 6,
+            Self::UnknownTensorType(_) => 7,
+            Self::NoChatTemplate => 8,
+            Self::UnsupportedChatTemplate => 9,
+            Self::Gated => 10,
+            Self::TooLarge(_) => 11,
         }
     }
 }
@@ -247,9 +243,9 @@ mod tests {
                 Verdict::Unusable(Reason::TooLarge(None)),
             ),
             judged(
-                "model-00001-of-00002.gguf",
+                "head.gguf",
                 GIB,
-                Verdict::Unusable(Reason::SplitModel),
+                Verdict::Unusable(Reason::MissingFiles(None)),
             ),
         ];
 
@@ -298,7 +294,6 @@ mod tests {
     fn the_reasons_come_in_the_order_of_the_checks() {
         let reasons = [
             Reason::CompanionFile,
-            Reason::SplitModel,
             Reason::MissingFiles(None),
             Reason::DamagedFile,
             Reason::NotChatModel("bert".to_owned()),
@@ -312,6 +307,6 @@ mod tests {
         ];
 
         let steps: Vec<u8> = reasons.iter().map(Reason::step).collect();
-        assert_eq!(steps, (1..=12).collect::<Vec<u8>>());
+        assert_eq!(steps, (1..=11).collect::<Vec<u8>>());
     }
 }

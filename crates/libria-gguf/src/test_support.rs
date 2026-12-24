@@ -67,7 +67,7 @@ impl GgufBytes {
             CandidateForm::Companion => header.text("general.type", "mmproj"),
             // The second part of a split model.
             CandidateForm::Incomplete => header.u32("split.no", 1).u32("split.count", 2),
-            CandidateForm::Model | CandidateForm::Split => header.tensor("token_embd.weight"),
+            CandidateForm::Model => header.tensor("token_embd.weight"),
         }
     }
 

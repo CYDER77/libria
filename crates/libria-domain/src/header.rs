@@ -61,7 +61,7 @@ impl HeaderFacts {
         match self.form {
             CandidateForm::Companion => return Some(Reason::CompanionFile),
             CandidateForm::Incomplete => return Some(Reason::MissingFiles(None)),
-            CandidateForm::Model | CandidateForm::Split => {}
+            CandidateForm::Model => {}
         }
         if file_bytes < self.least_file_bytes {
             return Some(Reason::DamagedFile);

@@ -4,8 +4,8 @@
 use libria_application::ports::{EngineDescription, SystemMemory};
 use libria_application::use_cases::{FileJudge, judge_repository};
 use libria_domain::{
-    Candidate, CandidateForm, ConversationMemory, FileHeader, Judgement, ModelFile, ModelFormat,
-    RemoteFile, RepositoryFacts, RepositoryId,
+    Candidate, ConversationMemory, FileHeader, Judgement, ModelFile, ModelFormat, ModelPackage,
+    RemoteFile, RemotePackage, RepositoryFacts, RepositoryId,
 };
 use libria_hub::RepositoryDetails;
 use serde::Deserialize;
@@ -247,10 +247,11 @@ fn judge_in(
     }
 }
 
-/// `found` once the header of the best model's file is read, as the app
-/// reads it before and during a download: its word replaces the hub's. The
-/// same as `found` when the model has no such header, or when its files
-/// alone already refuse it: a companion, a split model.
+/// `found` once the header of the best model's file, of every part of a
+/// split one, is read, as the app reads it before and during a download: its
+/// word replaces the hub's. The same as `found` when the model has no such
+/// header, or when its files alone already refuse it: a companion, a model
+/// without all its files.
 fn read_deeper(
     answers: &dyn Answers,
     judges: &Judges<'_>,
@@ -258,38 +259,43 @@ fn read_deeper(
     files: &[ModelFile],
     found: Found,
 ) -> Result<Found, CensusError> {
-    let Some(best) = found.best.as_ref().filter(|best| {
-        best.candidate.format() == ModelFormat::Gguf
-            && best.candidate.form() == CandidateForm::Model
-    }) else {
+    let Some(best) = &found.best else {
         return Ok(found);
     };
-    let Some(file) = files
-        .iter()
-        .find(|file| file.name() == best.candidate.name())
-    else {
+    // The models that can be downloaded: neither companions nor models
+    // without all their files are among them.
+    let package = ModelPackage::in_repository(files)
+        .into_iter()
+        .filter(|package| package.format() == ModelFormat::Gguf)
+        .find(|package| package.name() == best.candidate.name());
+    let Some(package) = package else {
         return Ok(found);
-    };
-    let remote = RemoteFile {
-        repository: repository.clone(),
-        file: file.clone(),
-    };
-    let Some(header) = answers.header(&remote)? else {
-        return Ok(Found {
-            header: HeaderRead::TooLong,
-            ..found
-        });
     };
     let judge = FileJudge {
         engine: judges.gguf,
         memory: judges.memory,
     };
-    let verdict = judge.verdict(&best.candidate, &header, file.size_bytes());
+    let package = RemotePackage {
+        repository: repository.clone(),
+        package,
+    };
+    let mut architecture = None;
+    let verdict = judge.package_verdict(&package, |file| {
+        let header = answers.header(file)?;
+        // The main file, read first, names it.
+        if let Some(FileHeader::Read(facts)) = &header {
+            architecture = architecture.take().or_else(|| facts.architecture.clone());
+        }
+        Ok::<_, CensusError>(header)
+    })?;
+    let Some(verdict) = verdict else {
+        return Ok(Found {
+            header: HeaderRead::TooLong,
+            ..found
+        });
+    };
     Ok(Found {
-        architecture: match &header {
-            FileHeader::Read(facts) => facts.architecture.clone(),
-            FileHeader::Damaged => None,
-        },
+        architecture,
         best: Some(Judgement {
             candidate: best.candidate.clone(),
             verdict,
@@ -320,7 +326,9 @@ mod tests {
     use std::collections::HashMap;
 
     use libria_application::fakes::{FakeEngineDescription, FakeSystemMemory, gguf_chat_header};
-    use libria_domain::{EngineAbilities, HeaderFacts, MissingFact, Reason, Sha256, Verdict};
+    use libria_domain::{
+        CandidateForm, EngineAbilities, HeaderFacts, MissingFact, Reason, Sha256, Verdict,
+    };
     use serde_json::{Value, json};
 
     use super::*;
@@ -741,6 +749,49 @@ mod tests {
     }
 
     #[test]
+    fn a_deep_census_reads_every_part_of_a_split_model() {
+        let (_, mut details) = gguf_repository("qwen2");
+        details["gguf"]["totalFileSize"] = json!(2 * GIB);
+        let part = |tensor_type: u32| {
+            Some(FileHeader::Read(HeaderFacts {
+                form: CandidateForm::Incomplete,
+                architecture: None,
+                tensor_types: vec![tensor_type],
+                chat_template: None,
+                ..gguf_chat_header()
+            }))
+        };
+        let names = [
+            "model-00001-of-00003.gguf",
+            "model-00002-of-00003.gguf",
+            "model-00003-of-00003.gguf",
+        ];
+        let headers = [
+            Some(FileHeader::Read(gguf_chat_header())),
+            part(12),
+            part(142),
+        ];
+        let files = names.map(|name| file(name, GIB)).to_vec();
+        let hub = names.iter().zip(headers).fold(
+            FakeHub::default()
+                .with("Someone/Split-GGUF", files, details)
+                .listing(ModelFormat::Gguf, &["Someone/Split-GGUF"])
+                .listing(ModelFormat::Safetensors, &[]),
+            |hub, (name, header)| hub.with_header("Someone/Split-GGUF", name, header),
+        );
+
+        let (rows, _) = run_deep(&hub);
+
+        assert_eq!(
+            rows[0].verdict(),
+            Verdict::Unusable(Reason::UnknownTensorType("142".to_owned()))
+        );
+        // Its first part names it.
+        assert_eq!(rows[0].architecture.as_deref(), Some("qwen2"));
+        assert_eq!(hub.headers_asked.borrow().len(), 3);
+    }
+
+    #[test]
     fn a_header_judges_what_the_hub_does_not_describe() {
         let (files, mut details) = gguf_repository("qwen2");
         details["gguf"] = Value::Null;
@@ -781,16 +832,16 @@ mod tests {
     }
 
     #[test]
-    fn a_deep_census_reads_one_header_and_only_where_it_may_tell_something() {
+    fn a_deep_census_reads_a_header_only_where_it_may_tell_something() {
         let (_, details) = gguf_repository("qwen2");
         let mut gated = details.clone();
         gated["gated"] = json!("auto");
         let hub = hub_with_header(Some(FileHeader::Read(gguf_chat_header())))
             .with(
-                "Someone/Split-GGUF",
+                "Someone/Cut-GGUF",
                 vec![
-                    file("model-00001-of-00002.gguf", GIB),
-                    file("model-00002-of-00002.gguf", GIB),
+                    file("model-00001-of-00003.gguf", GIB),
+                    file("model-00002-of-00003.gguf", GIB),
                 ],
                 details.clone(),
             )
@@ -813,7 +864,7 @@ mod tests {
                 ModelFormat::Gguf,
                 &[
                     "Qwen/Qwen-GGUF",
-                    "Someone/Split-GGUF",
+                    "Someone/Cut-GGUF",
                     "Someone/Projector-GGUF",
                     "Someone/Gated-GGUF",
                 ],

@@ -1,7 +1,8 @@
 //! Tests against the real Hugging Face hub, on one tiny public repository
 //! of llama.cpp's maintainers: `ggml-org/tiny-llamas`, whose
 //! `stories260K.gguf` weighs about 1 MB; and on the small files of a
-//! public safetensors model, `Qwen/Qwen2.5-0.5B-Instruct`. They need the
+//! public safetensors model, `Qwen/Qwen2.5-0.5B-Instruct`, and the headers
+//! of a small split one, `ngxson/tinyllama_split_test`. They need the
 //! network, so they are ignored by default: run them with `just test-hub`.
 //!
 //! They check what the fake hub of the other tests cannot: that the real
@@ -16,8 +17,8 @@ use libria_application::ports::{
     DownloadError, DownloadOutcome, ModelCatalog, ModelDownloader, PageRequest,
 };
 use libria_domain::{
-    CatalogTemplate, Checksum, ConversationMemory, DownloadProgress, FileHeader, ModelFile,
-    ModelFormat, ModelPackage, RemoteFile, RemotePackage, RepositoryId, Sha256,
+    CandidateForm, CatalogTemplate, Checksum, ConversationMemory, DownloadProgress, FileHeader,
+    ModelFile, ModelFormat, ModelPackage, RemoteFile, RemotePackage, RepositoryId, Sha256,
 };
 use libria_hub::{HubCatalog, HubClient, HubDownloader, HubOptions};
 use tempfile::TempDir;
@@ -168,6 +169,42 @@ fn the_header_of_a_file_is_read_through_the_hub_s_download_servers() {
     };
     assert_eq!(facts.architecture.as_deref(), Some("llama"));
     assert!(facts.holds_layers);
+}
+
+/// A model llama.cpp's maintainers split into three parts, 30 MB in all.
+const SPLIT_REPOSITORY: &str = "ngxson/tinyllama_split_test";
+
+#[test]
+#[ignore = "needs the network: run with `just test-hub`"]
+fn the_parts_of_a_split_model_make_one_model_and_each_has_its_header() {
+    let catalog = HubCatalog::new(client());
+    let repository = RepositoryId::new(SPLIT_REPOSITORY).unwrap();
+
+    let files = catalog.list_files(&repository).unwrap();
+    let packages = ModelPackage::in_repository(&files);
+
+    assert_eq!(packages.len(), 1, "{packages:?}");
+    let package = RemotePackage {
+        repository,
+        package: packages[0].clone(),
+    };
+    assert_eq!(package.package.files().len(), 3);
+    assert!(package.package.is_split());
+    let forms: Vec<CandidateForm> = package
+        .files()
+        .map(|part| match catalog.read_header(&part).unwrap() {
+            Some(FileHeader::Read(facts)) => facts.form,
+            header => panic!("{header:?}"),
+        })
+        .collect();
+    assert_eq!(
+        forms,
+        [
+            CandidateForm::Model,
+            CandidateForm::Incomplete,
+            CandidateForm::Incomplete
+        ]
+    );
 }
 
 #[test]

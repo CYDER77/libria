@@ -22,23 +22,6 @@ prompt for each item, in the suggested order.
   Approach: a rough quality level per quantization, read from its label
   (bits per weight), a mark on the coarse ones, and one file suggested:
   the finest that fits in memory.
-- **Download models split into several files.** Large models are
-  published as parts named `…-00001-of-00003.gguf`, which llama.cpp
-  loads from the first part once all are side by side. The file list shows
-  such a model greyed, "split into several files"
-  (`CandidateForm::Split`), since one part alone cannot be loaded. The
-  check made while downloading already reads each part's header
-  (`FileJudge::part_refusal`), but no real download has several GGUF files
-  yet. Approach: list a split model as one
-  choice, its size the sum of its parts, download every part, and add
-  the first one to the library once all are complete. In the four
-  Qwen3.8-Flash-Next repositories every quantization is split, so the
-  vision projector was the only choice left, and it looked like the
-  model (diagnosis, point 1). The sum of the parts must decide the fit
-  in memory: Qwen3.8-Flash-Next takes 67 GB at its smallest (point 6).
-  The mechanism exists since safetensors models: a `ModelPackage` is a
-  main file and the others downloaded with it, all or nothing, its size
-  and its fit counted over all of them.
 
 ## The GGUF engine: llama-server
 
@@ -206,6 +189,9 @@ Qwen3.8 on this machine, in place of 4,096. The conversation kept in
 libria-dev.db goes on, tried on a copy of it. The 1-bit file of point 5 still
 stops without a word on it now and then (3 tries out of 28), whatever the
 window.
+Since task 4b.9 (2026-12-24) a split model is one choice: the thirteen
+quantizations of Qwen3.8-Flash-Next (points 1 and 6) are listed, each too
+large for this machine with all its parts.
 
 1. **Vision projectors offered as models.** Six `mmproj-….gguf` files
    (5.8 GB: five of Qwen3.8-Flash-Next, one of Inkling 2) are the image
@@ -292,24 +278,4 @@ finest that fits in memory; the models screen shows both (i18n).
 Ask me before coding: the levels and their names; whether Unsloth's
 "UD-" dynamic quantizations count one level up; what to suggest when
 nothing fits.
-```
-
-### 2. Download models split into several files
-
-```text
-Task: download a model split into several files (ROADMAP.md, item
-"Download models split into several files": read it first).
-
-Note from the diagnosis (points 1 and 6): in the four
-Qwen3.8-Flash-Next repositories every quantization is split, so the
-file list showed only the vision projector, which looked like the
-model. A split model can also be far larger than the machine:
-Qwen3.8-Flash-Next takes 67 GB at its smallest, more than this
-machine's 62 GB, so the size shown and the fit in memory must use the
-sum of the parts. The first part of an Unsloth split model is only a
-few megabytes (its header), the weights being in the later parts.
-
-Ask me before coding: how a split model appears in the file list, the
-downloads and the library (one entry, or one per part); what happens
-when one part fails or is paused; how removing it deletes every part.
 ```

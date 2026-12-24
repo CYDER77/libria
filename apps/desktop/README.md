@@ -253,7 +253,7 @@ repository's models are `{ availableMemory,
 files: [{ name, format, sizeBytes, quantization, unquantized,
 memoryFit, memoryNeeded, partialBytes, verdict, files }], setAside: [{
 name, sizeBytes, reason }] }`, `setAside` being the files that make no
-model LibrIA can download (companions, split models), `memoryFit`
+model LibrIA can download (companions, models without all their files), `memoryFit`
 `fits`, `tight`, `too_large` or null when the memory is unknown, and
 `files` the model's files, `{ name, sizeBytes, checksum: { kind:
 "sha256" | "git_blob_sha1", hex } }`, which `start_download` sends
@@ -282,8 +282,7 @@ full reply may no longer fit. `onGenerationStateChange`, `onDownloadsChange`,
 A failed command rejects with a stable code, never a text: `empty_message`,
 `invalid_model_path`, `model_not_found`, `unsupported_format`,
 `no_model_loaded`, `context_too_long`, `missing_chat_template`,
-`unsupported_chat_template`, `incomplete_model`, `split_model`,
-`damaged_file`, `companion_file`, `not_chat_model`, `missing_model_file`,
+`unsupported_chat_template`, `incomplete_model`, `damaged_file`, `companion_file`, `not_chat_model`, `missing_model_file`,
 `unsupported_architecture`, `unsupported_quantization`,
 `not_enough_memory`, `empty_reply`, `busy`, `model_in_use`,
 `conversation_not_found`, `storage_failure`, `model_not_in_library`,
@@ -446,10 +445,11 @@ src/
   Only models that write text are listed: speech, image, video and
   embedding repositories are left out. Each shows its formats and
   architecture. One LibrIA can use in no format is greyed, with the
-  reason (its architecture, a split model, restricted access…), and still
+  reason (its architecture, missing files, restricted access…), and still
   opens; one the hub does not say enough of has a "Not checked" badge. A
   repository lists the models LibrIA can use, or may, smallest
-  first: each GGUF file, and its safetensors model as one choice named
+  first: each GGUF file, a model split into several as one choice under the
+  name of its first part, and its safetensors model as one choice named
   after the repository, with their format, quantization (or
   "Unquantized"), size, number of files, a hint against the free memory
   ("Fits in memory", "Tight", "Too large"), and what each can do now.
@@ -458,7 +458,8 @@ src/
   free memory gets one with the memory it needs; a note
   says a safetensors model runs about four times slower than a
   quantized GGUF file. The files LibrIA cannot use come after, greyed,
-  each with its reason: folded away when there are more than five.
+  each with its reason: folded away when there are more than five, unless
+  LibrIA can use nothing else in the repository.
 - **Checked, then the licence.** Every download, resumed ones included,
   opens a dialog. When the hub did not say enough to judge the file, the
   dialog first checks it ("Checking the file…", a second or two): one that

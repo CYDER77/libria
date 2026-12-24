@@ -126,6 +126,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whether each comes from the model or is a usual value.
 - Safetensors models use the temperature, top-k and top-p of their
   `generation_config.json`, in place of 0.8 and 0.95 for all.
+- A model split into several GGUF files (`…-00001-of-00003.gguf`), as large
+  ones are published, is one choice of its repository: the size and the
+  memory are those of all its parts, which are downloaded, checked and removed
+  together, and it loads from the first. The start of every part is read
+  before the rest is fetched, so that weights LibrIA cannot read in the last
+  one do not cost the whole download. Importing its first part takes the
+  others, beside it. A repository of which LibrIA can use nothing shows all
+  its files with their reasons, unfolded.
 - LibrIA has its logo: as the app's icon, beside its name in the top bar,
   and on the first screen. On Linux, `just install-launcher` adds the app
   to the desktop's applications, which Wayland needs to show the icon of
@@ -138,6 +146,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   needs the margin is said to be tight. What a conversation takes is read in
   the first 64 KiB of the repository's smallest GGUF file, or in its
   `config.json`, when the repository is opened.
+- The reason `split_model` is gone: a split model without all its parts is
+  an `incomplete_model`. In `libria-domain`, `SplitPart` replaces
+  `ModelFile::is_split_part` and `split_model_name`, and
+  `CandidateForm::Split` and `Reason::SplitModel` are gone.
+- A resumed download counts at once what it has of every file of the model.
 - The memory of a graphics chip that shares the computer's is no longer
   counted twice when a GGUF model is checked.
 - When a GGUF model crashes or lacks memory with the window chosen for it, it

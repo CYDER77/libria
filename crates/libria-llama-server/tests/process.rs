@@ -254,6 +254,38 @@ fn a_model_larger_than_all_the_memory_there_is_is_refused_with_both_sizes() {
 }
 
 #[test]
+fn the_memory_a_split_model_needs_is_that_of_all_its_parts() {
+    let install = FakeInstall::new();
+    let part = |number: u32| install.model_path(&format!("split-0000{number}-of-00002.gguf"));
+    let first = GgufBytes::default()
+        .text("general.architecture", "qwen2")
+        .text("tokenizer.chat_template", "{{ messages }}")
+        .u32("split.count", 2);
+    let second = GgufBytes::default()
+        .u32("split.no", 1)
+        .tensor("blk.0.attn_q.weight");
+    let mut second = second.build_file();
+    second.resize(20_000, 0);
+    fs::write(part(1), first.build_file()).unwrap();
+    fs::write(part(2), second).unwrap();
+    let model = ModelDescriptor::new("Split", part(1), ModelFormat::Gguf).unwrap();
+    let check = |available: u64| {
+        let memory = FakeSystemMemory::with_available(available);
+        let engine = install.engine_with_memory(LlamaServerSettings::default(), memory);
+        engine.check_model(&model, 0)
+    };
+
+    assert!(matches!(
+        check(10_000),
+        Err(InferenceError::Unusable {
+            reason: Reason::TooLarge(Some(shortage)),
+            ..
+        }) if shortage.needed_bytes > 20_000
+    ));
+    assert_eq!(check(30_000), Ok(()));
+}
+
+#[test]
 fn the_memory_of_the_graphics_cards_counts() {
     let card = "ggml_vulkan: 0 = Some card (some driver) | uma: 0 | fp16: 1\n  \
                 Vulkan0: Some card (some driver) (8192 MiB, 1 MiB free)\n";

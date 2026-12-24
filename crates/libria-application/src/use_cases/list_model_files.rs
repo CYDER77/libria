@@ -20,8 +20,8 @@ pub struct RepositoryFiles {
     /// The models, smallest first.
     pub files: Vec<FileChoice>,
     /// What looks like a model and cannot be downloaded as one, smallest
-    /// first: the files that go with a model, the split models, a
-    /// safetensors model without all its files. Each unusable, with why.
+    /// first: the files that go with a model, a split model or a safetensors
+    /// one without all its files. Each unusable, with why.
     pub set_aside: Vec<Judgement>,
 }
 
@@ -48,8 +48,9 @@ pub struct FileChoice {
 
 /// Use case: the user opens a repository of the catalogue to choose a
 /// model, often among several quantizations of one. Gives the models that
-/// can be loaded from it, smallest first: each GGUF file, and the
-/// safetensors model with the files it needs, the others left out (see
+/// can be loaded from it, smallest first: each GGUF file, each split model
+/// with all its parts, and the safetensors model with the files it needs,
+/// the others left out (see
 /// [`ModelPackage::in_repository`]). Each comes with whether it is likely
 /// to fit in the memory the computer has to spare now, with a useful context
 /// window (see [`estimate_memory_fit`]), and the bytes earlier downloads
@@ -539,11 +540,43 @@ mod tests {
     }
 
     #[test]
-    fn a_split_model_is_set_aside_once_and_says_so() {
+    fn a_split_model_is_one_choice_that_must_fit_with_all_its_parts() {
         let catalog = catalog_with(vec![
             file("Qwen2.5-7B-Instruct-Q4_K_M.gguf", 4 * GIB),
-            file("Qwen2.5-7B-Instruct-F16-00001-of-00002.gguf", 8 * GIB),
             file("Qwen2.5-7B-Instruct-F16-00002-of-00002.gguf", 7 * GIB),
+            file("Qwen2.5-7B-Instruct-F16-00001-of-00002.gguf", 8 * GIB),
+        ])
+        .with_facts(repository(), qwen2());
+
+        let listed = list(
+            &catalog,
+            FakeSystemMemory::with_available(12 * GIB),
+            &FakeModelDownloader::default(),
+        );
+
+        assert_eq!(
+            names(&listed),
+            [
+                "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+                "Qwen2.5-7B-Instruct-F16-00001-of-00002.gguf"
+            ]
+        );
+        let split = &listed.files[1];
+        assert_eq!(split.package.size_bytes(), 15 * GIB);
+        assert_eq!(split.memory_fit, Some(MemoryFit::TooLarge));
+        assert!(matches!(
+            split.verdict,
+            Verdict::Unusable(Reason::TooLarge(Some(_)))
+        ));
+        assert_eq!(set_aside(&listed), []);
+    }
+
+    #[test]
+    fn a_split_model_without_all_its_parts_is_set_aside_once_and_says_so() {
+        let catalog = catalog_with(vec![
+            file("Qwen2.5-7B-Instruct-Q4_K_M.gguf", 4 * GIB),
+            file("Qwen2.5-7B-Instruct-F16-00001-of-00003.gguf", 8 * GIB),
+            file("Qwen2.5-7B-Instruct-F16-00002-of-00003.gguf", 7 * GIB),
         ]);
 
         let listed = list(
@@ -556,9 +589,9 @@ mod tests {
         assert_eq!(
             set_aside(&listed),
             [(
-                "Qwen2.5-7B-Instruct-F16-00001-of-00002.gguf",
+                "Qwen2.5-7B-Instruct-F16-00001-of-00003.gguf",
                 15 * GIB,
-                &Verdict::Unusable(Reason::SplitModel)
+                &Verdict::Unusable(Reason::MissingFiles(None))
             )]
         );
     }
@@ -716,7 +749,7 @@ mod tests {
     }
 
     #[test]
-    fn a_repository_whose_only_whole_file_is_a_projector_offers_nothing() {
+    fn a_repository_whose_only_whole_file_is_a_projector_offers_its_split_model() {
         // The four Qwen3.8-Flash-Next repositories: every quantization is
         // split, and the projector looked like the model.
         let catalog = catalog_with(vec![
@@ -731,7 +764,10 @@ mod tests {
             &FakeModelDownloader::default(),
         );
 
-        assert!(listed.files.is_empty(), "{listed:?}");
+        assert_eq!(
+            names(&listed),
+            ["Q2_0/Qwen3.8-Flash-Next-Q2_0-00001-of-00002.gguf"]
+        );
     }
 
     #[test]

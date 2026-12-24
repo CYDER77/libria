@@ -141,8 +141,11 @@ pub fn judge(facts: &ModelFacts, engine: &EngineAbilities) -> Verdict {
 /// another. The rest of `facts` stands, the chat template included: it is
 /// the header's, as the engine judged it.
 ///
-/// A model whose files alone tell it cannot be run (a companion, a split
-/// model) is refused for that, without looking at the header.
+/// A model whose files alone tell it cannot be run (a companion, a model
+/// without all its files) is refused for that, without looking at the
+/// header. Of a split model, `header` is the first part's, of `file_bytes`
+/// bytes: the others' only tell of their weights
+/// ([`HeaderFacts::part_refusal`]).
 pub fn judge_header(
     facts: &ModelFacts,
     header: &HeaderFacts,
@@ -180,7 +183,6 @@ fn files(facts: &ModelFacts, _: &EngineAbilities) -> Outcome {
     match facts.candidate.form() {
         CandidateForm::Model => Outcome::Passes,
         CandidateForm::Companion => Outcome::Fails(Reason::CompanionFile),
-        CandidateForm::Split => Outcome::Fails(Reason::SplitModel),
         CandidateForm::Incomplete => Outcome::Fails(Reason::MissingFiles(None)),
     }
 }
@@ -385,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn a_companion_file_or_a_part_of_a_split_model_is_unusable() {
+    fn a_companion_file_or_a_split_model_without_all_its_parts_is_unusable() {
         let projector = ModelFacts {
             candidate: candidate("mmproj-F16.gguf", GIB),
             ..qwen()
@@ -401,7 +403,30 @@ mod tests {
         );
         assert_eq!(
             judge(&part, &llama()),
-            Verdict::Unusable(Reason::SplitModel)
+            Verdict::Unusable(Reason::MissingFiles(None))
+        );
+    }
+
+    #[test]
+    fn a_split_model_is_judged_by_the_size_of_all_its_parts() {
+        let split = |second_part: u64| {
+            let files = [
+                file("qwen-Q4_K_M-00001-of-00002.gguf", GIB),
+                file("qwen-Q4_K_M-00002-of-00002.gguf", second_part),
+            ];
+            ModelFacts {
+                candidate: Candidate::in_repository(&files).remove(0),
+                ..qwen()
+            }
+        };
+
+        assert_eq!(judge(&split(4 * GIB), &llama()), Verdict::Usable);
+        assert_eq!(
+            judge(&split(16 * GIB), &llama()),
+            Verdict::Unusable(Reason::TooLarge(Some(MemoryShortage {
+                needed_bytes: 17 * GIB,
+                available_bytes: 16 * GIB,
+            })))
         );
     }
 
@@ -739,7 +764,7 @@ mod tests {
     }
 
     #[test]
-    fn a_split_model_is_one_whatever_its_first_part_s_header_says() {
+    fn a_split_model_lacks_its_other_parts_whatever_its_first_one_s_header_says() {
         let split = ModelFacts {
             candidate: candidate("qwen-Q4_K_M-00001-of-00002.gguf", GIB),
             ..qwen()
@@ -747,7 +772,7 @@ mod tests {
 
         assert_eq!(
             once_read(&split, qwen_header()),
-            Verdict::Unusable(Reason::SplitModel)
+            Verdict::Unusable(Reason::MissingFiles(None))
         );
     }
 

@@ -19,7 +19,6 @@ const plain = (text: string) => text.replace(/\s/g, ' ')
 
 const EVERY_REASON: ReasonCode[] = [
   'companion_file',
-  'split_model',
   'incomplete_model',
   'missing_model_file',
   'damaged_file',
@@ -82,7 +81,7 @@ describe('warningTexts', () => {
   })
 
   it('says nothing of a model without a warning, unusable or not judged', () => {
-    for (const verdict of [USABLE, unusable('split_model'), NOT_JUDGED]) {
+    for (const verdict of [USABLE, unusable('companion_file'), NOT_JUDGED]) {
       expect(warningTexts(verdict)).toEqual([])
     }
   })
@@ -115,14 +114,14 @@ describe('a repository found by a search', () => {
   })
 
   it('is unusable when every format is, each reason said once', () => {
-    const one = offering(ggufOffer('qwen2', unusable('split_model')))
+    const one = offering(ggufOffer('qwen2', unusable('companion_file')))
     const same = offering(
       ggufOffer('qwen2', unusable('access_denied')),
       safetensorsOffer('qwen2', unusable('access_denied')),
     )
 
     expect(repositoryStanding(one)).toBe('unusable')
-    expect(offerProblems(one)).toEqual([en.models.reasons.split_model])
+    expect(offerProblems(one)).toEqual([en.models.reasons.companion_file])
     expect(repositoryStanding(same)).toBe('unusable')
     expect(offerProblems(same)).toEqual([en.models.reasons.access_denied])
   })

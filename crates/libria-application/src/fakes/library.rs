@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use libria_domain::{EngineAbilities, HeaderFacts, LocalModel, ModelFormat, Reason, Timestamp};
+use libria_domain::{
+    EngineAbilities, HeaderFacts, LocalModel, ModelFormat, Reason, Timestamp, other_parts,
+};
 
 use crate::contract::model_library::LibraryDisk;
 use crate::fakes::gguf_chat_header;
@@ -124,7 +126,11 @@ impl FakeModelLibrary {
                 if let Some(reason) = header.refusal(gguf_engine, content.len() as u64) {
                     return Err(LibraryError::Unusable(reason));
                 }
-                (ModelFormat::Gguf, content.len() as u64)
+                let mut size_bytes = content.len() as u64;
+                for part in other_parts(path) {
+                    size_bytes += self.part_size(&part, gguf_engine)?;
+                }
+                (ModelFormat::Gguf, size_bytes)
             }
             None if self.folder_exists(path) => {
                 let files = self.folder_files(path);
@@ -137,6 +143,23 @@ impl FakeModelLibrary {
         };
         LocalModel::imported(path, size_bytes, format, added_at)
             .map_err(|_| LibraryError::FileNotFound)
+    }
+
+    /// The size of the file at `path`, a later part of a split model,
+    /// checked as a real library checks it.
+    fn part_size(&self, path: &Path, gguf_engine: &EngineAbilities) -> Result<u64, LibraryError> {
+        let name = path.file_name().map(|name| name.to_string_lossy().into());
+        let content = self
+            .content(path)
+            .ok_or(LibraryError::Unusable(Reason::MissingFiles(name)))?;
+        let header = self
+            .header(path)
+            .ok_or(LibraryError::Unusable(Reason::DamagedFile))?;
+        let size_bytes = content.len() as u64;
+        match header.part_refusal(gguf_engine, size_bytes) {
+            Some(reason) => Err(LibraryError::Unusable(reason)),
+            None => Ok(size_bytes),
+        }
     }
 
     fn store(&mut self, model: &LocalModel) {

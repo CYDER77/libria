@@ -1,7 +1,7 @@
 use libria_domain::{
     Candidate, CatalogTemplate, ConversationMemory, FileHeader, Judgement, MissingFact, ModelFacts,
-    ModelFile, ModelFormat, Reason, RemoteModel, RepositoryFacts, TemplateFact, Verdict, judge,
-    judge_header,
+    ModelFile, ModelFormat, Reason, RemoteFile, RemoteModel, RemotePackage, RepositoryFacts,
+    TemplateFact, Verdict, judge, judge_header,
 };
 
 use crate::ports::{EngineDescription, SystemMemory};
@@ -172,6 +172,40 @@ impl FileJudge<'_> {
             available_memory: self.memory.available_bytes(),
         };
         judge_header(&facts, header, file_bytes, &self.engine.abilities())
+    }
+
+    /// The verdict on the GGUF model `package`, whose files start with the
+    /// headers `read_header` gives; `None` when that of its main file is
+    /// `None`, too long to read.
+    ///
+    /// The first part of a split model speaks for it, and each of the others
+    /// may refuse it, for the weights of its own it holds; one whose header
+    /// is too long to read refuses nothing. Nothing more is read once the
+    /// model is refused.
+    pub fn package_verdict<E>(
+        &self,
+        package: &RemotePackage,
+        mut read_header: impl FnMut(&RemoteFile) -> Result<Option<FileHeader>, E>,
+    ) -> Result<Option<Verdict>, E> {
+        let candidate = Candidate::of_package(&package.package);
+        let mut verdict = None;
+        for file in package.files() {
+            let header = read_header(&file)?;
+            let file_bytes = file.file.size_bytes();
+            verdict = match (verdict, header) {
+                (None, None) => return Ok(None),
+                (None, Some(header)) => Some(self.verdict(&candidate, &header, file_bytes)),
+                (Some(verdict), None) => Some(verdict),
+                (Some(verdict), Some(header)) => Some(
+                    self.part_refusal(&header, file_bytes)
+                        .map_or(verdict, Verdict::Unusable),
+                ),
+            };
+            if matches!(verdict, Some(Verdict::Unusable(_))) {
+                break;
+            }
+        }
+        Ok(verdict)
     }
 
     /// Why a later part of a split model, a file of `file_bytes` bytes that
@@ -484,7 +518,7 @@ mod tests {
         );
 
         assert_eq!(verdict_found(&mixed), Verdict::Usable);
-        assert_eq!(verdict_found(&split), Verdict::Unusable(Reason::SplitModel));
+        assert_eq!(verdict_found(&split), Verdict::Usable);
         assert_eq!(
             verdict_found(&unknown),
             Verdict::Unusable(Reason::UnknownArchitecture("lfm9".to_owned()))

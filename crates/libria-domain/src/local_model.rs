@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::{DomainError, ModelDescriptor, ModelFormat, RemotePackage, Timestamp};
+use crate::{DomainError, ModelDescriptor, ModelFile, ModelFormat, RemotePackage, Timestamp};
 
 /// Where a model of the library came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,16 +150,22 @@ impl LocalModel {
     }
 
     /// The files the library wrote for the model, which leave with it: the
-    /// GGUF file, or each file of the package in the safetensors folder.
-    /// None for an imported model. Only these are deleted, so a file the
-    /// folder holds besides, such as a GGUF file of the same repository,
-    /// is kept.
+    /// GGUF file, every part of a split one, side by side, or each file of
+    /// the package in the safetensors folder. None for an imported model.
+    /// Only these are deleted, so a file the folder holds besides, such as a
+    /// GGUF file of the same repository, is kept.
     pub fn files_written(&self) -> Vec<PathBuf> {
         let ModelOrigin::Downloaded { package, .. } = &self.origin else {
             return Vec::new();
         };
         match self.format {
-            ModelFormat::Gguf => vec![self.path.clone()],
+            ModelFormat::Gguf => {
+                let beside = |file: &ModelFile| self.path.with_file_name(file.base_name());
+                let later_parts = package.package.files().iter().skip(1);
+                std::iter::once(self.path.clone())
+                    .chain(later_parts.map(beside))
+                    .collect()
+            }
             ModelFormat::Safetensors => package
                 .package
                 .files()
@@ -202,6 +208,39 @@ mod tests {
             repository: RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct-GGUF").unwrap(),
             package: ModelPackage::new(ModelFormat::Gguf, vec![file]).unwrap(),
         }
+    }
+
+    fn split_package() -> RemotePackage {
+        let files = [
+            "Q8_0/qwen-Q8_0-00001-of-00002.gguf",
+            "Q8_0/qwen-Q8_0-00002-of-00002.gguf",
+        ]
+        .map(|name| ModelFile::new(name, 1_000, Sha256::from_hex(&"ab".repeat(32)).unwrap()));
+        RemotePackage {
+            repository: RepositoryId::new("Qwen/Qwen2.5-7B-Instruct-GGUF").unwrap(),
+            package: ModelPackage::new(ModelFormat::Gguf, files.map(Result::unwrap).into())
+                .unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_split_model_wrote_every_part_beside_the_one_it_is_loaded_from() {
+        let model = LocalModel::downloaded(
+            "/models/Qwen/Q8_0/qwen-Q8_0-00001-of-00002.gguf",
+            split_package(),
+            None,
+            at(1_000),
+        )
+        .unwrap();
+
+        assert_eq!(
+            model.files_written(),
+            [
+                Path::new("/models/Qwen/Q8_0/qwen-Q8_0-00001-of-00002.gguf"),
+                Path::new("/models/Qwen/Q8_0/qwen-Q8_0-00002-of-00002.gguf"),
+            ]
+        );
+        assert_eq!(model.size_bytes(), 2_000);
     }
 
     fn safetensors_package() -> RemotePackage {

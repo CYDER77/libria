@@ -1,5 +1,5 @@
 use crate::package::is_gguf;
-use crate::{Checksum, DomainError, Quantization, RepositoryId};
+use crate::{Checksum, DomainError, Quantization, RepositoryId, SplitPart};
 
 /// One file of a catalogue repository: its name, its size, its
 /// quantization when the name says it, and the checksum its content must
@@ -40,6 +40,11 @@ impl ModelFile {
         &self.name
     }
 
+    /// Its name without the folders it is in.
+    pub fn base_name(&self) -> &str {
+        self.name.rsplit('/').next().unwrap_or(&self.name)
+    }
+
     /// The file's size, in bytes.
     pub fn size_bytes(&self) -> u64 {
         self.size_bytes
@@ -55,34 +60,11 @@ impl ModelFile {
         &self.checksum
     }
 
-    /// The name of the split model the file is a part of: its path
-    /// without "-00001-of-00003.gguf", the same for every part. `None`
-    /// for a file that is no part (see [`Self::is_split_part`]).
-    pub fn split_model_name(&self) -> Option<&str> {
-        if !self.is_split_part() {
-            return None;
-        }
-        // "-00001-of-00003.gguf": the part number, "of", the count and the
-        // extension, the last three separated by dashes.
-        self.name.rsplitn(4, '-').nth(3)
-    }
-
-    /// Whether the file is one part of a model split into several files,
-    /// as llama.cpp's `gguf-split` names them: "…-00001-of-00003.gguf".
-    /// Such a part cannot be loaded without the others.
-    pub fn is_split_part(&self) -> bool {
-        let file_name = self.name.rsplit('/').next().unwrap_or_default();
-        let lower = file_name.to_ascii_lowercase();
-        let Some(stem) = lower.strip_suffix(".gguf") else {
-            return false;
-        };
-        // From the end: the part count, "of", the part number.
-        let mut pieces = stem.rsplit('-');
-        let count = pieces.next();
-        let of = pieces.next();
-        let number = pieces.next();
-        matches!((number, of, count), (Some(number), Some("of"), Some(count))
-            if is_part_number(number) && is_part_number(count))
+    /// Which part of a model split into several files it is, by its name;
+    /// `None` for a file that is no part. Such a part cannot be loaded
+    /// without the others.
+    pub fn split_part(&self) -> Option<SplitPart<'_>> {
+        SplitPart::of(&self.name)
     }
 
     /// Whether the file is, by its name, a multi-token prediction (MTP)
@@ -159,7 +141,7 @@ impl ModelFile {
 
     fn is_small_prediction_head(&self, repository: &[Self]) -> bool {
         // The first part of a split model may be small: it says nothing.
-        if !self.names_its_prediction_layers() || self.is_split_part() {
+        if !self.names_its_prediction_layers() || self.split_part().is_some() {
             return false;
         }
         let models: Vec<&Self> = repository
@@ -206,11 +188,6 @@ const PUBLISHED_APART: [&str; 7] = [
 /// other characters.
 fn words_of(stem: &str) -> impl Iterator<Item = &str> {
     stem.split(|character: char| !character.is_ascii_alphanumeric())
-}
-
-/// Whether `text` is a part number as `gguf-split` writes it: five digits.
-fn is_part_number(text: &str) -> bool {
-    text.len() == 5 && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// A file of the catalogue and the repository it belongs to: what to
@@ -274,28 +251,11 @@ mod tests {
 
     #[test]
     fn a_part_of_a_split_model_is_told_apart_by_its_name() {
-        let parts = [
-            "Llama-3.3-70B-Instruct-Q4_K_M-00001-of-00002.gguf",
-            "Q5_K_M/Qwen3-235B-A22B-00003-of-00004.gguf",
-            "model-00002-OF-00002.GGUF",
-        ];
-        let whole = [
-            "qwen2.5-0.5b-instruct-q4_k_m.gguf",
-            // A folder named like a part says nothing of the file in it.
-            "model-00001-of-00002/model-q4_0.gguf",
-            "model-of-00002.gguf",
-            "model-00001-of-.gguf",
-            "model-1-of-2-q4_0.gguf",
-        ];
+        let part = sized("Q5_K_M/Qwen3-235B-A22B-00003-of-00004.gguf", 1);
+        let whole = sized("qwen2.5-0.5b-instruct-q4_k_m.gguf", 1);
 
-        for name in parts {
-            let file = ModelFile::new(name, 1, some_sha256()).unwrap();
-            assert!(file.is_split_part(), "{name}");
-        }
-        for name in whole {
-            let file = ModelFile::new(name, 1, some_sha256()).unwrap();
-            assert!(!file.is_split_part(), "{name}");
-        }
+        assert_eq!(part.split_part().map(|part| part.number()), Some(3));
+        assert_eq!(whole.split_part(), None);
     }
 
     #[test]
@@ -402,22 +362,6 @@ mod tests {
             let file = ModelFile::new(name, 1, some_sha256()).unwrap();
             assert!(!file.is_companion(), "{name}");
         }
-    }
-
-    #[test]
-    fn the_parts_of_a_split_model_share_its_name() {
-        let first =
-            ModelFile::new("Q8_0/Model-Q8_0-00001-of-00002.gguf", 1, some_sha256()).unwrap();
-        let second =
-            ModelFile::new("Q8_0/Model-Q8_0-00002-of-00002.gguf", 1, some_sha256()).unwrap();
-        let other =
-            ModelFile::new("BF16/Model-BF16-00001-of-00002.gguf", 1, some_sha256()).unwrap();
-        let whole = ModelFile::new("Model-Q8_0.gguf", 1, some_sha256()).unwrap();
-
-        assert_eq!(first.split_model_name(), Some("Q8_0/Model-Q8_0"));
-        assert_eq!(second.split_model_name(), first.split_model_name());
-        assert_eq!(other.split_model_name(), Some("BF16/Model-BF16"));
-        assert_eq!(whole.split_model_name(), None);
     }
 
     #[test]

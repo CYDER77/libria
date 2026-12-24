@@ -44,7 +44,9 @@ needed). No rusqlite type appears in its public API: callers only see
   short, or whose header proves that the engine cannot chat with it (a
   vision projector, part of a model, an embedding model, an architecture or
   a tensor type the engine does not know, no chat template) is `Unusable`,
-  with the reason. The caller says what the engine can run. A folder must
+  with the reason. The caller says what the engine can run. A split model is
+  imported by its first part: the others are looked for beside it, by their
+  names, checked and counted in its size, and a missing one is named. A folder must
   hold `config.json` and at least one `*.safetensors` file directly in
   it (links followed, as in a Hugging Face cache), or it is
   `UnsupportedFormat` too; its size is that of the files directly in

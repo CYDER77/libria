@@ -87,8 +87,10 @@ Search for `qwen2.5-0.5b-instruct`, open
 `Qwen/Qwen2.5-0.5B-Instruct-GGUF`, and click **Download** beside the
 `Q4_K_M` file. Discover lists only models that write text, and greys
 those LibrIA cannot run, with the reason: an architecture this version
-does not know, a model split into several files, one too large for this
-computer… Each file says whether it fits in your free memory.
+does not know, a file that goes with a model, one too large for this
+computer… Each file says whether it fits in your free memory. A large
+model split into several files (`…-00001-of-00003.gguf`) is one choice,
+downloaded and removed as one.
 When Hugging Face does not say enough of a file, LibrIA reads its first
 megabytes once you choose it; and it checks every GGUF file again as its
 first bytes arrive, stopping the download, and deleting it, if the file
@@ -110,7 +112,8 @@ safetensors model takes about two bytes of memory per weight and writes
 more slowly than a `Q4_K_M` GGUF file of the same model.
 
 A model you already have works too: **My models**, **Import a GGUF
-file…** or **Import a safetensors folder…**, then **Use**. To
+file…** (the first one, for a model split into several, the others
+beside it) or **Import a safetensors folder…**, then **Use**. To
 fetch the GGUF file from the command line:
 
 ```sh
@@ -260,8 +263,8 @@ The code follows a hexagonal (ports and adapters) architecture:
   conversations (turn-taking rules, title, creation and update times,
   last model used), messages (a reply's reasoning apart from its answer,
   and why it was cut), generation settings, model descriptors,
-  the model catalogue's repositories and files (quantization read from
-  the file name, SHA-256), the models on disk, an estimate of
+  the model catalogue's repositories and files (quantization and parts of
+  a split model read from the file names, SHA-256), the models on disk, an estimate of
   whether a model fits in memory, and the compatibility verdict: whether
   a model can be run, with which warnings, or why not, from its facts
   and what the engines can run.

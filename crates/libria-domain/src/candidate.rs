@@ -1,21 +1,19 @@
-use crate::package::is_gguf;
+use crate::package::{gguf_models, is_whole_gguf};
 use crate::{ModelFile, ModelFormat, ModelPackage, Quantization, Sha256};
 
 /// What a candidate's files are, as their names tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CandidateForm {
-    /// A whole model: one GGUF file, or a safetensors model with every
-    /// file its engine reads.
+    /// A whole model: one GGUF file, every part of a split one, or a
+    /// safetensors model with every file its engine reads.
     Model,
     /// A file that goes with a model and cannot chat alone (see
     /// [`ModelFile::is_companion_among`]).
     Companion,
-    /// A model split into several files (see [`ModelFile::is_split_part`]),
-    /// all its parts together.
-    Split,
-    /// Safetensors weights without some file the engine reads: the
-    /// tokenizer, the configuration, or a part of the weights. Or, as its
-    /// header tells, a GGUF file that lacks some layers of its model.
+    /// A split GGUF model without all its parts, or safetensors weights
+    /// without some file the engine reads: the tokenizer, the
+    /// configuration, or a part of the weights. Or, as its header tells, a
+    /// GGUF file that lacks some layers of its model.
     Incomplete,
 }
 
@@ -46,27 +44,17 @@ impl Candidate {
 
     /// Every candidate of a repository holding `files`, GGUF ones first
     /// in the order listed: each GGUF file, companions included, but each
-    /// split model once, where its first part is listed, named after the
-    /// part numbered lowest and weighing all its parts; then its safetensors model, whole (see
-    /// [`ModelPackage::in_repository`]) or, when some file the engine
-    /// reads is missing, incomplete, named after its first weights file
-    /// and weighing all of them.
+    /// split model once, where one of its parts is first listed, named after
+    /// the part numbered lowest and weighing all its parts; then its
+    /// safetensors model, whole (see [`ModelPackage::in_repository`]) or,
+    /// when some file the engine reads is missing, incomplete, named after
+    /// its first weights file and weighing all of them.
     pub fn in_repository(files: &[ModelFile]) -> Vec<Self> {
-        let mut candidates = Vec::new();
-        let mut split_models = Vec::new();
-        for file in files.iter().filter(|file| is_gguf(file.name())) {
-            match file.split_model_name() {
-                Some(_) if file.is_companion() => candidates.push(Self::of_gguf_file(file, files)),
-                Some(split_model) if !split_models.contains(&split_model) => {
-                    split_models.push(split_model);
-                    candidates.push(Self::of_split_model(split_model, files));
-                }
-                Some(_) => {}
-                None => candidates.push(Self::of_gguf_file(file, files)),
-            }
-        }
-        candidates.extend(safetensors_candidate(files));
-        candidates
+        gguf_models(files)
+            .iter()
+            .filter_map(|parts| Self::of_gguf_model(parts, files))
+            .chain(safetensors_candidate(files))
+            .collect()
     }
 
     /// The same, when only the `names` of the repository's files are known,
@@ -84,39 +72,25 @@ impl Candidate {
         Self::in_repository(&files)
     }
 
-    /// The candidate a GGUF file of `repository`, which is no part of a
-    /// split model, is.
-    fn of_gguf_file(file: &ModelFile, repository: &[ModelFile]) -> Self {
-        let form = if file.is_companion_among(repository) {
+    /// The candidate made of the GGUF files `parts` of `repository`, one
+    /// file or the parts found of a split model, in order; `None` without
+    /// any.
+    fn of_gguf_model(parts: &[&ModelFile], repository: &[ModelFile]) -> Option<Self> {
+        let first = parts.first()?;
+        let form = if first.is_companion_among(repository) {
             CandidateForm::Companion
-        } else {
+        } else if is_whole_gguf(parts.iter().copied()) {
             CandidateForm::Model
+        } else {
+            CandidateForm::Incomplete
         };
-        Self {
+        Some(Self {
             format: ModelFormat::Gguf,
-            name: file.name().to_owned(),
+            name: first.name().to_owned(),
             form,
-            weights_bytes: file.size_bytes(),
-            quantization: file.quantization().cloned(),
-        }
-    }
-
-    /// The split model named `split_model` among `files`: all its parts,
-    /// named after the part numbered lowest.
-    fn of_split_model(split_model: &str, files: &[ModelFile]) -> Self {
-        let parts: Vec<&ModelFile> = files
-            .iter()
-            .filter(|file| file.split_model_name() == Some(split_model))
-            .collect();
-        // Part numbers have as many digits each: the lowest sorts first.
-        let first = parts.iter().min_by_key(|part| part.name());
-        Self {
-            format: ModelFormat::Gguf,
-            name: first.map_or(split_model, |part| part.name()).to_owned(),
-            form: CandidateForm::Split,
             weights_bytes: parts.iter().map(|part| part.size_bytes()).sum(),
-            quantization: first.and_then(|part| part.quantization()).cloned(),
-        }
+            quantization: first.quantization().cloned(),
+        })
     }
 
     /// The format it is in, which decides the engine that would run it.
@@ -255,12 +229,13 @@ mod tests {
                 ("MTP/mtp-Qwen3.8-27B-Q4_0.gguf", CandidateForm::Companion),
                 (
                     "BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf",
-                    CandidateForm::Split
+                    CandidateForm::Model
                 ),
                 ("imatrix_unsloth.gguf", CandidateForm::Companion),
+                // Its second part is missing.
                 (
                     "Q8_0/Qwen3.8-27B-Q8_0-00001-of-00002.gguf",
-                    CandidateForm::Split
+                    CandidateForm::Incomplete
                 ),
                 (
                     "Qwen4-35B-A3B-Uncensored-LoRA.gguf",
@@ -330,6 +305,20 @@ mod tests {
     }
 
     #[test]
+    fn a_split_model_is_the_candidate_its_package_makes() {
+        let files = [
+            lfs("m-Q8_0-00002-of-00002.gguf", 20),
+            lfs("m-Q8_0-00001-of-00002.gguf", 10),
+        ];
+
+        let candidates = Candidate::in_repository(&files);
+
+        let package = ModelPackage::in_repository(&files).remove(0);
+        assert_eq!(candidates, [Candidate::of_package(&package)]);
+        assert_eq!(candidates[0].weights_bytes(), 30);
+    }
+
+    #[test]
     fn a_package_makes_a_whole_candidate() {
         let package =
             ModelPackage::new(ModelFormat::Gguf, vec![lfs("model-Q8_0.gguf", 8 * GIB)]).unwrap();
@@ -366,7 +355,7 @@ mod tests {
                 ("mmproj-F16.gguf", CandidateForm::Companion),
                 (
                     "BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf",
-                    CandidateForm::Split
+                    CandidateForm::Model
                 ),
                 ("model.safetensors", CandidateForm::Incomplete),
             ]

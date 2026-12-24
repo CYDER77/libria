@@ -3,7 +3,7 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use libria_application::ports::InferenceError;
-use libria_domain::{HeaderFacts, Reason};
+use libria_domain::{EngineAbilities, HeaderFacts, Reason, other_parts};
 use libria_gguf::{GgufError, HeaderReading, read_header};
 
 use crate::capabilities::abilities;
@@ -15,28 +15,47 @@ use crate::capabilities::abilities;
 /// reasons only in its log, crashes on some files instead of refusing them,
 /// and needs the memory of the model loaded before. What the header does not
 /// tell is left to the server.
+///
+/// `path` may be the first part of a split model: the server finds the
+/// others beside it, by their names, and so does this check.
 pub(crate) fn check_gguf_file(path: &Path) -> Result<CheckedFile, InferenceError> {
-    let mut file = File::open(path).map_err(|_| InferenceError::ModelNotFound)?;
-    // A folder opens on Linux, but cannot be read.
-    let facts = match header(&mut file).map_err(|_| InferenceError::ModelNotFound)? {
+    let abilities = abilities();
+    let (header, mut bytes) = open(path).map_err(|_| InferenceError::ModelNotFound)?;
+    let facts = match header {
         Header::Read(facts) => facts,
         Header::NotGguf => return Err(InferenceError::UnsupportedFormat),
         Header::Damaged => return Err(Reason::DamagedFile.into()),
     };
-    let metadata = file.metadata().map_err(|_| InferenceError::ModelNotFound)?;
-    let bytes = metadata.len();
-    match facts.refusal(&abilities(), bytes) {
-        Some(reason) => Err(reason.into()),
-        None => Ok(CheckedFile { facts, bytes }),
+    if let Some(reason) = facts.refusal(&abilities, bytes) {
+        return Err(reason.into());
+    }
+    for part in other_parts(path) {
+        bytes += check_part(&part, &abilities)?;
+    }
+    Ok(CheckedFile { facts, bytes })
+}
+
+/// Checks the file at `path`, a later part of a split model, and gives its
+/// size.
+fn check_part(path: &Path, abilities: &EngineAbilities) -> Result<u64, Reason> {
+    let name = path.file_name().map(|name| name.to_string_lossy().into());
+    let (header, bytes) = open(path).map_err(|_| Reason::MissingFiles(name))?;
+    let Header::Read(facts) = header else {
+        return Err(Reason::DamagedFile);
+    };
+    match facts.part_refusal(abilities, bytes) {
+        Some(reason) => Err(reason),
+        None => Ok(bytes),
     }
 }
 
-/// A model's file that nothing in its header speaks against.
+/// A model's file, or all the parts of a split one, that nothing in their
+/// headers speaks against.
 #[derive(Debug)]
 pub(crate) struct CheckedFile {
-    /// What its header says.
+    /// What its header says, the first part's for a split model.
     pub(crate) facts: HeaderFacts,
-    /// Its size.
+    /// Its size, all the parts together.
     pub(crate) bytes: u64,
 }
 
@@ -53,6 +72,14 @@ const SIGNATURE_LENGTH: usize = 4;
 /// How much of a file is read first to find its header, in bytes: all of a
 /// small model's.
 const FIRST_PIECE: u64 = 1024 * 1024;
+
+/// What is at the start of the file at `path`, and the file's size.
+fn open(path: &Path) -> io::Result<(Header, u64)> {
+    let mut file = File::open(path)?;
+    // A folder opens on Linux, but cannot be read.
+    let header = header(&mut file)?;
+    Ok((header, file.metadata()?.len()))
+}
 
 /// Reads the header of `file` from its start a piece at a time: how long a
 /// header is, only reading it tells.
@@ -187,17 +214,89 @@ mod tests {
         assert_eq!(check(&head), Err(Reason::MissingFiles(None).into()));
     }
 
-    #[test]
-    fn the_first_part_of_a_split_model_passes_and_a_later_one_does_not() {
-        // llama.cpp finds the other parts beside the first.
-        let first = chat_model("qwen2").u32("split.count", 3);
-        let later = GgufBytes::default()
-            .u32("split.no", 1)
+    /// The first part of a split model, which holds no weights, as
+    /// Unsloth's.
+    fn first_part() -> GgufBytes {
+        GgufBytes::default()
+            .text("general.architecture", "qwen2")
+            .text("tokenizer.chat_template", "{{ messages }}")
+            .u32("split.no", 0)
             .u32("split.count", 3)
-            .tensor("blk.2.attn_q.weight");
+    }
 
-        assert_eq!(check(&first), Ok(()));
-        assert_eq!(check(&later), Err(Reason::MissingFiles(None).into()));
+    /// A later part of a split model, whose weights hold numbers of the type
+    /// `tensor_type`.
+    fn later_part(number: u32, tensor_type: u32) -> GgufBytes {
+        GgufBytes::default()
+            .u32("split.no", number - 1)
+            .u32("split.count", 3)
+            .tensor_of_type("blk.2.attn_q.weight", tensor_type)
+    }
+
+    /// Checks the split model whose parts have these contents, in order,
+    /// from its first part; `None` for a part that is not there.
+    fn check_split(parts: [Option<Vec<u8>>; 3]) -> Result<CheckedFile, InferenceError> {
+        let folder = tempfile::tempdir().unwrap();
+        let path = |number: usize| folder.path().join(format!("m-0000{number}-of-00003.gguf"));
+        for (part, number) in parts.iter().zip(1..) {
+            if let Some(content) = part {
+                std::fs::write(path(number), content).unwrap();
+            }
+        }
+        check_gguf_file(&path(1))
+    }
+
+    #[test]
+    fn a_split_model_is_checked_and_weighed_with_all_its_parts() {
+        // llama.cpp finds the other parts beside the first.
+        let parts = [first_part(), later_part(2, 12), later_part(3, 1)];
+        let parts = parts.map(|part| part.build_file());
+        let bytes: usize = parts.iter().map(Vec::len).sum();
+
+        let checked = check_split(parts.map(Some)).unwrap();
+
+        assert_eq!(checked.bytes, bytes as u64);
+        assert_eq!(checked.facts.architecture.as_deref(), Some("qwen2"));
+    }
+
+    #[test]
+    fn a_split_model_without_one_of_its_parts_is_refused_with_its_name() {
+        let [first, second] = [first_part(), later_part(2, 12)].map(|part| part.build_file());
+
+        assert_eq!(
+            check_split([Some(first), Some(second), None]).map(drop),
+            Err(Reason::MissingFiles(Some("m-00003-of-00003.gguf".to_owned())).into())
+        );
+    }
+
+    #[test]
+    fn a_split_model_is_refused_for_what_any_part_holds() {
+        let with_last = |last: Vec<u8>| {
+            let [first, second] = [first_part(), later_part(2, 12)].map(|part| part.build_file());
+            check_split([Some(first), Some(second), Some(last)]).map(drop)
+        };
+        let last = later_part(3, 12).build_file();
+
+        assert_eq!(
+            with_last(later_part(3, 145).build_file()),
+            Err(Reason::UnknownTensorType("145".to_owned()).into())
+        );
+        assert_eq!(
+            with_last(last[..last.len() - 64].to_vec()),
+            Err(Reason::DamagedFile.into())
+        );
+        assert_eq!(
+            with_last(b"<html>".to_vec()),
+            Err(Reason::DamagedFile.into())
+        );
+    }
+
+    #[test]
+    fn a_split_model_is_not_loaded_from_a_later_part() {
+        assert_eq!(
+            check(&later_part(2, 12)),
+            Err(Reason::MissingFiles(None).into())
+        );
     }
 
     #[test]

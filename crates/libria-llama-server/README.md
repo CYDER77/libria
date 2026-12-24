@@ -141,8 +141,11 @@ let go (`check_model`, which `load_model` runs too):
    applies to a file to import: a companion of a model, an incomplete or a
    damaged one, one that does not chat, an architecture or a tensor type
    llama.cpp does not know, no chat template. A file cut in its last tensor
-   passes: only the engine knows how long that one is.
-2. The memory: the file and the shortest window worth having (16,384 tokens,
+   passes: only the engine knows how long that one is. A split model is
+   loaded from its first part, and llama.cpp finds the others beside it by
+   their names (`…-00002-of-00003.gguf`): each is checked too, and a missing
+   one is named (`MissingFiles`).
+2. The memory: the file, all the parts of a split one, and the shortest window worth having (16,384 tokens,
    or the model's own maximum when shorter), against the memory
    free in the computer and in its graphics cards together (`llama-server
    --list-devices`), counting what the model in use will give back. Only a

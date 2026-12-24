@@ -331,7 +331,12 @@ mod tests {
     #[test]
     fn a_search_says_of_each_gguf_repository_whether_libria_can_run_it() {
         let mut split = gguf("Qwen/Qwen4-235B-GGUF", "qwen2");
-        split.file_names = vec!["model-Q4_K_M-00001-of-00003.gguf".to_owned()];
+        split.file_names = vec![
+            "model-Q4_K_M-00001-of-00002.gguf".to_owned(),
+            "model-Q4_K_M-00002-of-00002.gguf".to_owned(),
+        ];
+        let mut cut = split.clone();
+        cut.file_names.truncate(1);
         let mut gated = gguf("meta-llama/Llama-GGUF", "qwen2");
         gated.facts.gated = true;
         let mut unread = gguf("someone/Unread-GGUF", "");
@@ -342,6 +347,7 @@ mod tests {
                 gguf("unsloth/Inkling-2-Mini-GGUF", "inkling2_loop"),
                 gguf("nomic-ai/nomic-embed-text-v1.5-GGUF", "bert"),
                 split,
+                cut,
                 gated,
                 unread,
             ]),
@@ -355,7 +361,8 @@ mod tests {
             USABLE,
             unusable(ErrorCode::UnsupportedArchitecture, Some("inkling2_loop")),
             unusable(ErrorCode::NotChatModel, Some("bert")),
-            unusable(ErrorCode::SplitModel, None),
+            USABLE,
+            unusable(ErrorCode::IncompleteModel, None),
             unusable(ErrorCode::AccessDenied, None),
             VerdictView::NotJudged,
         ];

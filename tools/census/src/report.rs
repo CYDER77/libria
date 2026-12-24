@@ -9,9 +9,8 @@ use crate::census::{Census, HeaderRead, List, Row};
 
 /// The reasons, in the order of the checks: their code in the table and
 /// their name in the report.
-const REASONS: [(&str, &str); 12] = [
+const REASONS: [(&str, &str); 11] = [
     ("companion_file", "Companion file"),
-    ("split_model", "Split model"),
     ("missing_files", "Missing files"),
     ("damaged_file", "Damaged file"),
     ("not_chat_model", "Not a chat model"),
@@ -506,7 +505,6 @@ fn describe(verdict: &Verdict) -> String {
 fn reason_code(reason: &Reason) -> (&'static str, Option<&str>) {
     match reason {
         Reason::CompanionFile => ("companion_file", None),
-        Reason::SplitModel => ("split_model", None),
         Reason::MissingFiles(file) => ("missing_files", file.as_deref()),
         Reason::DamagedFile => ("damaged_file", None),
         Reason::NotChatModel(name) => ("not_chat_model", Some(name)),
@@ -850,7 +848,6 @@ mod tests {
         let name = || "some name".to_owned();
         for reason in [
             Reason::CompanionFile,
-            Reason::SplitModel,
             Reason::MissingFiles(None),
             Reason::DamagedFile,
             Reason::NotChatModel(name()),

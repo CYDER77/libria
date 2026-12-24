@@ -3,13 +3,15 @@ use std::path::{Component, Path};
 use crate::{DomainError, ModelFile, ModelFormat, Quantization, RemoteFile, RepositoryId};
 
 /// The files that make up one model of a catalogue repository: one GGUF
-/// file, or the files of a safetensors model (its configuration, its
-/// tokenizer and its weights). They are downloaded together, and the
-/// model enters the library only once every one of them is there.
+/// file, every part of a GGUF model split into several, or the files of a
+/// safetensors model (its configuration, its tokenizer and its weights).
+/// They are downloaded together, and the model enters the library only once
+/// every one of them is there.
 ///
 /// The first file is the package's main file, which names it: the GGUF
-/// file itself, or the safetensors weights (`model.safetensors`, or the
-/// index of their parts).
+/// file itself, the first part of a split model, by which the engine loads
+/// it, or the safetensors weights (`model.safetensors`, or the index of
+/// their parts).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelPackage {
     format: ModelFormat,
@@ -30,12 +32,13 @@ const OPTIONAL: [&str; 2] = ["generation_config.json", "chat_template.jinja"];
 impl ModelPackage {
     /// A package of `format` made of `files`, the main one first, as it was
     /// listed before. Returns [`DomainError::InvalidPackage`] when there is
-    /// no file, when a GGUF package has more than one, or when a file of a
-    /// safetensors package is not a plain name: its files sit side by side
-    /// in one folder, and a name with a folder in it could lead out of it.
+    /// no file, when a GGUF package is neither one file nor every part of one
+    /// split model in order, or when a file of a safetensors package is not
+    /// a plain name: its files sit side by side in one folder, and a name
+    /// with a folder in it could lead out of it.
     pub fn new(format: ModelFormat, files: Vec<ModelFile>) -> Result<Self, DomainError> {
         let valid = match format {
-            ModelFormat::Gguf => files.len() == 1,
+            ModelFormat::Gguf => is_whole_gguf(files.iter()),
             ModelFormat::Safetensors => {
                 !files.is_empty() && files.iter().all(|file| is_plain_name(file.name()))
             }
@@ -49,10 +52,9 @@ impl ModelPackage {
     /// The models a repository holding `files` offers, GGUF ones first in
     /// the order listed, then its safetensors model if it has one:
     ///
-    /// - each GGUF file, but not the parts of a model split into several
-    ///   files, which cannot be loaded alone and are not supported yet, nor
-    ///   the files that go with a model and cannot chat alone (see
-    ///   [`ModelFile::is_companion_among`]);
+    /// - each GGUF file, the parts of a split model making one, when none
+    ///   is missing; but not the files that go with a model and cannot chat
+    ///   alone (see [`ModelFile::is_companion_among`]);
     /// - the safetensors model at the repository's root, when it has every
     ///   file the engine reads: `config.json`, `tokenizer.json`,
     ///   `tokenizer_config.json`, and its weights, `model.safetensors` (taken
@@ -62,13 +64,13 @@ impl ModelPackage {
     ///   Other files are left out: other formats of the weights (`.bin`,
     ///   ONNX, `consolidated.safetensors`), the folders, the README.
     pub fn in_repository(files: &[ModelFile]) -> Vec<Self> {
-        let gguf = files
-            .iter()
-            .filter(|file| is_gguf(file.name()) && !file.is_split_part())
-            .filter(|file| !file.is_companion_among(files))
-            .map(|file| Self {
+        let gguf = gguf_models(files)
+            .into_iter()
+            .filter(|parts| is_whole_gguf(parts.iter().copied()))
+            .filter(|parts| !parts.iter().any(|part| part.is_companion_among(files)))
+            .map(|parts| Self {
                 format: ModelFormat::Gguf,
-                files: vec![file.clone()],
+                files: parts.into_iter().cloned().collect(),
             });
         gguf.chain(safetensors_model(files)).collect()
     }
@@ -78,7 +80,8 @@ impl ModelPackage {
         self.format
     }
 
-    /// The file that names it: the GGUF file, or the safetensors weights.
+    /// The file that names it: the GGUF file, the first part of a split
+    /// model, or the safetensors weights.
     pub fn main_file(&self) -> &ModelFile {
         // `new` and `in_repository` never make a package without files.
         &self.files[0]
@@ -94,13 +97,20 @@ impl ModelPackage {
         &self.files
     }
 
+    /// Whether it is a GGUF model split into several files, each of which
+    /// starts with a header of its own.
+    pub fn is_split(&self) -> bool {
+        self.format == ModelFormat::Gguf && self.files.len() > 1
+    }
+
     /// The size of all its files together, in bytes.
     pub fn size_bytes(&self) -> u64 {
         self.files.iter().map(ModelFile::size_bytes).sum()
     }
 
-    /// The size of its weights, in bytes, as stored: the GGUF file, or the
-    /// `*.safetensors` files. What the model takes in memory depends on it.
+    /// The size of its weights, in bytes, as stored: the GGUF file, all the
+    /// parts of a split one, or the `*.safetensors` files. What the model
+    /// takes in memory depends on it.
     pub fn weights_bytes(&self) -> u64 {
         match self.format {
             ModelFormat::Gguf => self.size_bytes(),
@@ -154,6 +164,48 @@ impl RemotePackage {
             file: file.clone(),
         })
     }
+}
+
+/// The GGUF files among `files`, as the models they make, in the order
+/// listed: each file alone, but the parts of a split model together, by
+/// their numbers, where the first of them is listed. Some may be missing
+/// (see [`is_whole_gguf`]).
+pub(crate) fn gguf_models(files: &[ModelFile]) -> Vec<Vec<&ModelFile>> {
+    let mut models: Vec<Vec<&ModelFile>> = Vec::new();
+    for file in files.iter().filter(|file| is_gguf(file.name())) {
+        let begun = file.split_part().and_then(|part| {
+            models.iter_mut().find(|parts| {
+                let first = parts.first().and_then(|first| first.split_part());
+                first.is_some_and(|first| first.goes_with(&part))
+            })
+        });
+        match begun {
+            Some(parts) => parts.push(file),
+            None => models.push(vec![file]),
+        }
+    }
+    for parts in &mut models {
+        parts.sort_by_key(|file| file.split_part().map(|part| part.number()));
+    }
+    models
+}
+
+/// Whether `files` are all it takes to load one GGUF model: a file that is
+/// no part of another, or every part of a split model, in order.
+pub(crate) fn is_whole_gguf<'a>(files: impl ExactSizeIterator<Item = &'a ModelFile>) -> bool {
+    let found = files.len();
+    let mut files = files.peekable();
+    let Some(first) = files.peek() else {
+        return false;
+    };
+    let Some(first) = first.split_part() else {
+        return found == 1;
+    };
+    usize::try_from(first.count()) == Ok(found)
+        && files.zip(1..).all(|(file, number)| {
+            file.split_part()
+                .is_some_and(|part| part.goes_with(&first) && part.number() == number)
+        })
 }
 
 /// The safetensors model at the root of a repository holding `files`, if
@@ -320,18 +372,88 @@ mod tests {
     }
 
     #[test]
-    fn the_parts_of_a_split_gguf_model_and_its_prediction_heads_are_no_model() {
+    fn the_prediction_heads_of_a_model_are_no_model() {
         let files = [
             lfs("Qwen3.8-Flash-Next-Q4_K_M.gguf", 40 * GIB),
             lfs("MTP/mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf", 3 * GIB),
-            lfs("F16/Qwen3.8-Flash-Next-F16-00001-of-00002.gguf", 50 * GIB),
-            lfs("F16/Qwen3.8-Flash-Next-F16-00002-of-00002.gguf", 40 * GIB),
         ];
 
         let packages = ModelPackage::in_repository(&files);
 
         let found: Vec<&str> = packages.iter().map(ModelPackage::name).collect();
         assert_eq!(found, ["Qwen3.8-Flash-Next-Q4_K_M.gguf"]);
+    }
+
+    /// The parts of one quantization of Qwen3.8-Flash-Next, whose first
+    /// holds the header only, listed out of order.
+    fn split_gguf() -> Vec<ModelFile> {
+        vec![
+            lfs(
+                "UD-IQ1_S/Qwen3.8-Flash-Next-UD-IQ1_S-00002-of-00003.gguf",
+                35 * GIB,
+            ),
+            lfs(
+                "UD-IQ1_S/Qwen3.8-Flash-Next-UD-IQ1_S-00001-of-00003.gguf",
+                10_946_618,
+            ),
+            lfs(
+                "UD-IQ1_S/Qwen3.8-Flash-Next-UD-IQ1_S-00003-of-00003.gguf",
+                27 * GIB,
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_split_gguf_model_is_one_model_named_after_its_first_part() {
+        let mut files = split_gguf();
+        files.insert(0, lfs("Qwen3.8-Flash-Next-Q4_0.gguf", 90 * GIB));
+        files.push(lfs("mmproj-F16.gguf", GIB));
+
+        let packages = ModelPackage::in_repository(&files);
+
+        assert_eq!(packages.len(), 2);
+        assert_eq!(packages[0].name(), "Qwen3.8-Flash-Next-Q4_0.gguf");
+        let split = &packages[1];
+        assert_eq!(split.format(), ModelFormat::Gguf);
+        assert_eq!(
+            names(split),
+            [
+                "UD-IQ1_S/Qwen3.8-Flash-Next-UD-IQ1_S-00001-of-00003.gguf",
+                "UD-IQ1_S/Qwen3.8-Flash-Next-UD-IQ1_S-00002-of-00003.gguf",
+                "UD-IQ1_S/Qwen3.8-Flash-Next-UD-IQ1_S-00003-of-00003.gguf",
+            ]
+        );
+        assert_eq!(split.name(), split.files()[0].name());
+        assert!(split.is_split());
+        assert!(!packages[0].is_split());
+        assert_eq!(split.weights_bytes(), 62 * GIB + 10_946_618);
+        assert_eq!(split.size_bytes(), split.weights_bytes());
+        assert_eq!(split.quantization().map(Quantization::label), Some("IQ1_S"));
+    }
+
+    #[test]
+    fn a_split_gguf_model_missing_a_part_is_not_offered() {
+        for missing in split_gguf() {
+            let files = without(split_gguf(), missing.name());
+
+            assert_eq!(ModelPackage::in_repository(&files), [], "{missing:?}");
+        }
+    }
+
+    #[test]
+    fn a_model_split_again_into_more_parts_is_not_mixed_with_the_parts_before() {
+        // The publisher left the first way beside the second.
+        let files = [
+            lfs("m-Q8_0-00001-of-00002.gguf", 20),
+            lfs("m-Q8_0-00001-of-00003.gguf", 10),
+            lfs("m-Q8_0-00002-of-00002.gguf", 20),
+            lfs("m-Q8_0-00002-of-00003.gguf", 10),
+        ];
+
+        let packages = ModelPackage::in_repository(&files);
+
+        assert_eq!(packages.len(), 1, "{packages:?}");
+        assert_eq!(packages[0].size_bytes(), 40);
     }
 
     #[test]
@@ -498,7 +620,32 @@ mod tests {
     }
 
     #[test]
-    fn a_package_without_files_or_with_several_gguf_files_is_rejected() {
+    fn a_split_gguf_package_is_rebuilt_from_all_its_parts_in_order() {
+        let whole = ModelPackage::in_repository(&split_gguf()).remove(0);
+        let rebuilt = |files: Vec<ModelFile>| ModelPackage::new(ModelFormat::Gguf, files);
+
+        assert_eq!(rebuilt(whole.files().to_vec()), Ok(whole.clone()));
+        let out_of_order = split_gguf();
+        let first_only = whole.files()[..1].to_vec();
+        let other_model = vec![
+            whole.files()[0].clone(),
+            whole.files()[1].clone(),
+            lfs(
+                "../elsewhere/Qwen3.8-Flash-Next-UD-IQ1_S-00003-of-00003.gguf",
+                1,
+            ),
+        ];
+        for files in [out_of_order, first_only, other_model] {
+            assert_eq!(
+                rebuilt(files.clone()),
+                Err(DomainError::InvalidPackage),
+                "{files:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_package_without_files_or_of_several_gguf_models_is_rejected() {
         let two = vec![lfs("a-Q4_0.gguf", 1), lfs("b-Q4_0.gguf", 1)];
 
         assert_eq!(

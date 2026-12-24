@@ -5,7 +5,7 @@ use std::path::Path;
 use libria_application::ports::{LibraryError, ModelLibrary};
 use libria_domain::{
     EngineAbilities, HeaderFacts, LocalModel, ModelFormat, ModelOrigin, ModelPackage, Reason,
-    RemotePackage, RepositoryId, Timestamp,
+    RemotePackage, RepositoryId, Timestamp, other_parts,
 };
 use libria_gguf::{GgufError, HeaderReading, read_header};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -217,17 +217,45 @@ fn find(connection: &Connection, path: &Path) -> Result<Option<LocalModel>, Stor
 /// Checks that `path` is a file that can be read and holds a GGUF model
 /// `gguf_engine` can chat with, as far as its header tells, and gives its
 /// size. The format is told by the file's content, never by its name.
+///
+/// The parts of a split model are, as the engine loads it from the first
+/// and finds the others by their names: all are checked, and count in the
+/// size.
 fn check_model_file(path: &Path, gguf_engine: &EngineAbilities) -> Result<u64, LibraryError> {
+    let (header, mut size_bytes) = read_gguf_file(path)?;
+    if let Some(reason) = header.refusal(gguf_engine, size_bytes) {
+        return Err(LibraryError::Unusable(reason));
+    }
+    for part in other_parts(path) {
+        size_bytes += check_part(&part, gguf_engine).map_err(LibraryError::Unusable)?;
+    }
+    Ok(size_bytes)
+}
+
+/// Checks that `path` is a later part of a split model that `gguf_engine`
+/// can read, and gives its size.
+fn check_part(path: &Path, gguf_engine: &EngineAbilities) -> Result<u64, Reason> {
+    let (header, size_bytes) = read_gguf_file(path).map_err(|error| match error {
+        LibraryError::FileNotFound => {
+            Reason::MissingFiles(path.file_name().map(|name| name.to_string_lossy().into()))
+        }
+        _ => Reason::DamagedFile,
+    })?;
+    match header.part_refusal(gguf_engine, size_bytes) {
+        Some(reason) => Err(reason),
+        None => Ok(size_bytes),
+    }
+}
+
+/// What the header of the GGUF file at `path` says, and the file's size.
+fn read_gguf_file(path: &Path) -> Result<(HeaderFacts, u64), LibraryError> {
     let mut file = File::open(path).map_err(|_| LibraryError::FileNotFound)?;
     let metadata = file.metadata().map_err(|_| LibraryError::FileNotFound)?;
     // A folder opens on some systems, but is no model file.
     if !metadata.is_file() {
         return Err(LibraryError::FileNotFound);
     }
-    match gguf_header(&mut file)?.refusal(gguf_engine, metadata.len()) {
-        Some(reason) => Err(LibraryError::Unusable(reason)),
-        None => Ok(metadata.len()),
-    }
+    Ok((gguf_header(&mut file)?, metadata.len()))
 }
 
 /// How much of a file is read first to find its header, in bytes: all of a

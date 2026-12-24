@@ -76,9 +76,12 @@ macro_rules! model_library_contract {
             importing_a_file_that_is_not_gguf_is_unsupported_and_adds_nothing,
             importing_a_gguf_file_with_a_damaged_header_is_refused_as_damaged_and_adds_nothing,
             importing_a_gguf_file_that_cannot_chat_is_refused_with_the_reason,
+            importing_the_first_part_of_a_split_model_takes_all_its_parts,
+            importing_a_split_model_without_a_part_or_with_a_bad_one_is_refused,
             an_imported_safetensors_folder_enters_the_library_with_the_size_of_its_files,
             importing_a_folder_that_holds_no_safetensors_model_is_unsupported,
             removing_a_downloaded_model_deletes_its_file,
+            removing_a_downloaded_split_model_deletes_every_part,
             removing_a_downloaded_safetensors_model_deletes_its_files_and_its_folder,
             removing_a_downloaded_safetensors_model_keeps_the_other_files_of_its_folder,
             removing_an_imported_model_keeps_the_user_s_file,
@@ -458,6 +461,87 @@ pub fn importing_a_gguf_file_that_cannot_chat_is_refused_with_the_reason(
     assert_eq!(library.list(), Ok(vec![]));
 }
 
+/// The names of the parts of a small split model.
+const SPLIT_PARTS: [&str; 3] = [
+    "qwen-Q8_0-00001-of-00003.gguf",
+    "qwen-Q8_0-00002-of-00003.gguf",
+    "qwen-Q8_0-00003-of-00003.gguf",
+];
+
+/// The header of a later part of a split model, which only tells of the
+/// weights it holds, numbers of the types `tensor_types`.
+fn part_header(tensor_types: Vec<u32>) -> HeaderFacts {
+    HeaderFacts {
+        form: CandidateForm::Incomplete,
+        architecture: None,
+        chat_template: None,
+        tensor_types,
+        ..gguf_chat_header()
+    }
+}
+
+/// Importing a split model by its first part adds that file, which the
+/// engine loads the model from, with the size of all its parts. They are
+/// told by their names, beside the first, and stay the user's.
+pub fn importing_the_first_part_of_a_split_model_takes_all_its_parts(
+    mut library: impl ModelLibrary + LibraryDisk,
+) {
+    let known = gguf_chat_header().tensor_types;
+    let first = library.write_gguf_file(
+        &format!("Downloads/{}", SPLIT_PARTS[0]),
+        &gguf_chat_header(),
+        500,
+    );
+    let later = [(SPLIT_PARTS[1], 2_000), (SPLIT_PARTS[2], 1_500)].map(|(name, size)| {
+        library.write_gguf_file(
+            &format!("Downloads/{name}"),
+            &part_header(known.clone()),
+            size,
+        )
+    });
+
+    let model = library
+        .import(&first, at(5_000), &gguf_abilities())
+        .unwrap();
+
+    assert_eq!(
+        model,
+        LocalModel::imported(first, 4_000, ModelFormat::Gguf, at(5_000)).unwrap()
+    );
+    library.remove(model.path()).unwrap();
+    for path in later {
+        assert!(library.file_exists(&path));
+    }
+}
+
+/// Importing a split model fails with [`LibraryError::Unusable`], and adds
+/// nothing, when a part is not beside the first, which the reason names,
+/// or when one holds weights the engine cannot read.
+pub fn importing_a_split_model_without_a_part_or_with_a_bad_one_is_refused(
+    mut library: impl ModelLibrary + LibraryDisk,
+) {
+    let [first, second, third] = SPLIT_PARTS;
+    let path = library.write_gguf_file(first, &gguf_chat_header(), 500);
+    library.write_gguf_file(second, &part_header(gguf_chat_header().tensor_types), 2_000);
+
+    assert_eq!(
+        library.import(&path, at(5_000), &gguf_abilities()),
+        Err(LibraryError::Unusable(Reason::MissingFiles(Some(
+            third.to_owned()
+        ))))
+    );
+
+    library.write_gguf_file(third, &part_header(vec![145]), 1_500);
+
+    assert_eq!(
+        library.import(&path, at(5_000), &gguf_abilities()),
+        Err(LibraryError::Unusable(Reason::UnknownTensorType(
+            "145".to_owned()
+        )))
+    );
+    assert_eq!(library.list(), Ok(vec![]));
+}
+
 /// Importing a folder that holds a safetensors model adds it where it is,
 /// as a safetensors model whose size is that of the files in it, and
 /// leaves its files in place.
@@ -513,6 +597,37 @@ pub fn removing_a_downloaded_model_deletes_its_file(mut library: impl ModelLibra
 
     assert_eq!(library.list(), Ok(vec![]));
     assert!(!library.file_exists(model.path()));
+}
+
+/// Removing a downloaded split model deletes every part of it, not only
+/// the one it is loaded from.
+pub fn removing_a_downloaded_split_model_deletes_every_part(
+    mut library: impl ModelLibrary + LibraryDisk,
+) {
+    let paths = SPLIT_PARTS
+        .map(|name| library.write_file(&format!("models/Q8_0/{name}"), &gguf_content(64)));
+    let other = library.write_file("models/Q8_0/other.gguf", &gguf_content(64));
+    let files = SPLIT_PARTS
+        .iter()
+        .map(|name| {
+            let sha256 = Sha256::from_hex(&"ab".repeat(32)).unwrap();
+            ModelFile::new(&format!("Q8_0/{name}"), 64, sha256).unwrap()
+        })
+        .collect();
+    let package = RemotePackage {
+        repository: RepositoryId::new("Qwen/Qwen2.5-7B-Instruct-GGUF").unwrap(),
+        package: ModelPackage::new(ModelFormat::Gguf, files).unwrap(),
+    };
+    let model = LocalModel::downloaded(&paths[0], package, None, at(1_000)).unwrap();
+    library.add(&model).unwrap();
+
+    library.remove(model.path()).unwrap();
+
+    assert_eq!(library.list(), Ok(vec![]));
+    for path in paths {
+        assert!(!library.file_exists(&path), "{}", path.display());
+    }
+    assert!(library.file_exists(&other));
 }
 
 /// Removing a downloaded safetensors model deletes each of its files, then

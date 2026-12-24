@@ -44,7 +44,10 @@
   const locale = $derived(i18n.locale)
   const model = $derived(opened.model)
 
-  /** The most files LibrIA cannot use shown at once; more are folded. */
+  /**
+   * The most files LibrIA cannot use shown at once; more are folded, unless
+   * there is nothing else to show.
+   */
   const MOST_UNFOLDED = 5
 
   /** The models to choose among, usable as far as is known. */
@@ -249,7 +252,7 @@
   {/if}
 
   {#if unusable.length > 0}
-    <details open={unusable.length <= MOST_UNFOLDED}>
+    <details open={choices.length === 0 || unusable.length <= MOST_UNFOLDED}>
       <summary>{m.unusableFiles(unusable.length)}</summary>
       <ul class="files">
         {#each unusable as file (file.name)}

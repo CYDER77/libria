@@ -5,7 +5,8 @@
 //! [`finish_download`] records it. [`cancel_download`] withdraws one.
 //!
 //! A model is downloaded as one unit, all its files or none: one GGUF
-//! file, or the files of a safetensors model, fetched one after the other.
+//! file, the parts of a split one, or the files of a safetensors model,
+//! fetched one after the other.
 
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -19,7 +20,8 @@ use super::judge_repository::FileJudge;
 use crate::ApplicationError;
 use crate::downloads::{DownloadJob, DownloadKey, DownloadQueue, Ended, FinishedDownload, Stop};
 use crate::ports::{
-    Clock, DownloadError, DownloadListener, DownloadOutcome, ModelDownloader, ModelLibrary,
+    Clock, DownloadError, DownloadListener, DownloadOutcome, DownloadedFile, ModelDownloader,
+    ModelLibrary,
 };
 
 /// Use case: the user asks to download the model `package`, from a
@@ -60,7 +62,9 @@ pub(crate) fn bytes_on_disk(downloader: &dyn ModelDownloader, package: &RemotePa
 ///   does not start when asked before.
 /// - A GGUF file is judged by `judge` as soon as its header has arrived:
 ///   when it cannot be run, the download stops there and every file of the
-///   model is deleted ([`ApplicationError::Unusable`]).
+///   model is deleted ([`ApplicationError::Unusable`]). Of a split model,
+///   the start of every part comes first, up to its header: each holds
+///   weights of its own, and the last may come after a hundred gigabytes.
 /// - Cut by a failure, it keeps what arrived, which the next attempt
 ///   continues.
 /// - Each file, once complete, has its checksum compared with the
@@ -116,66 +120,120 @@ fn fetch(
     on_progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<Option<PathBuf>, ApplicationError> {
     check_disk_space(downloader, &job.package)?;
-    let mut files_before = 0;
-    let mut main_path = None;
-    for file in job.package.files() {
-        let mut watch = FileWatch {
-            job,
-            judge,
-            on_progress: &mut *on_progress,
-            files_before,
-            file_bytes: file.file.size_bytes(),
-            is_main: main_path.is_none(),
-            refusal: None,
-        };
-        let outcome = downloader.download(&file, &mut watch);
-        if let Some(reason) = watch.refusal {
-            discard_all(downloader, &job.package)?;
-            return Err(ApplicationError::Unusable(reason));
-        }
-        let path = match outcome? {
-            DownloadOutcome::Cancelled => return Ok(None),
-            DownloadOutcome::Complete(downloaded) => {
-                if downloaded.checksum != *file.file.checksum() {
-                    downloader.discard(&file)?;
-                    return Err(ApplicationError::ChecksumMismatch);
-                }
-                downloaded.path
+    let files: Vec<RemoteFile> = job.package.files().collect();
+    let on_disk: Result<Vec<u64>, DownloadError> = files
+        .iter()
+        .map(|file| downloader.bytes_on_disk(file))
+        .collect();
+    let mut watch = FileWatch {
+        job,
+        judge,
+        on_progress,
+        on_disk: on_disk?,
+        file: 0,
+        file_bytes: 0,
+        until: Until::Header,
+        refusal: None,
+    };
+    if job.package.package.is_split() {
+        for (index, file) in files.iter().enumerate() {
+            watch.follow(index, file, Until::Header);
+            fetch_file(downloader, file, &mut watch)?;
+            watch.arrived(downloader.bytes_on_disk(file)?);
+            if job.signal.stop().is_some() {
+                return Ok(None);
             }
+        }
+    }
+    let mut main_path = None;
+    for (index, file) in files.iter().enumerate() {
+        watch.follow(index, file, Until::End);
+        let Some(downloaded) = fetch_file(downloader, file, &mut watch)? else {
+            return Ok(None);
         };
-        main_path.get_or_insert(path);
-        files_before += file.file.size_bytes();
+        if downloaded.checksum != *file.file.checksum() {
+            downloader.discard(file)?;
+            return Err(ApplicationError::ChecksumMismatch);
+        }
+        main_path.get_or_insert(downloaded.path);
     }
     // A package always holds a file, so the main one was downloaded.
     let main_path = main_path.ok_or(ApplicationError::TransferStopped)?;
     Ok(Some(model_path(job.package.package.format(), &main_path)))
 }
 
-/// Follows one file of a model as it arrives: reports the progress of the
-/// whole model, and stops the file when the user asks or when its header
-/// shows it cannot be run.
+/// Downloads `file`, one of the job's model, as `watch` follows it; gives
+/// `None` when `watch` stopped it. Deletes every file of the model when the
+/// header of this one shows that it cannot be run.
+fn fetch_file(
+    downloader: &mut dyn ModelDownloader,
+    file: &RemoteFile,
+    watch: &mut FileWatch<'_>,
+) -> Result<Option<DownloadedFile>, ApplicationError> {
+    let outcome = downloader.download(file, watch);
+    if let Some(reason) = watch.refusal.take() {
+        discard_all(downloader, &watch.job.package)?;
+        return Err(ApplicationError::Unusable(reason));
+    }
+    match outcome? {
+        DownloadOutcome::Cancelled => Ok(None),
+        DownloadOutcome::Complete(downloaded) => Ok(Some(downloaded)),
+    }
+}
+
+/// Follows the files of a model as they arrive, one after the other:
+/// reports the progress of the whole model, and stops a file when the user
+/// asks, when its header shows it cannot be run, or when nothing more is
+/// wanted of it.
 struct FileWatch<'a> {
     job: &'a DownloadJob,
     judge: &'a FileJudge<'a>,
     on_progress: &'a mut dyn FnMut(DownloadProgress),
-    /// The bytes of the model's files before this one.
-    files_before: u64,
+    /// The bytes on disk of each file of the model.
+    on_disk: Vec<u64>,
+    /// Which of them is arriving: 0 for the main file, whose header speaks
+    /// for the whole model.
+    file: usize,
+    /// Its size.
     file_bytes: u64,
-    /// Whether it is the model's main file, whose header speaks for the
-    /// whole model.
-    is_main: bool,
+    /// How much of it is wanted.
+    until: Until,
     /// Why it cannot be run, once its header has shown it.
     refusal: Option<Reason>,
 }
 
+/// How much of a file is wanted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Until {
+    /// Its first bytes, up to the end of its header.
+    Header,
+    /// All of it.
+    End,
+}
+
+impl FileWatch<'_> {
+    /// Follows from now on `file`, the one numbered `index` of the model.
+    fn follow(&mut self, index: usize, file: &RemoteFile, until: Until) {
+        self.file = index;
+        self.file_bytes = file.file.size_bytes();
+        self.until = until;
+    }
+
+    /// Notes that the file it follows has `bytes` on disk.
+    fn arrived(&mut self, bytes: u64) {
+        if let Some(on_disk) = self.on_disk.get_mut(self.file) {
+            *on_disk = bytes;
+        }
+    }
+}
+
 impl DownloadListener for FileWatch<'_> {
     fn on_progress(&mut self, progress: DownloadProgress) -> ControlFlow<()> {
+        self.arrived(progress.downloaded_bytes());
         let total = self.job.package.package.size_bytes();
         // A file's progress never exceeds its size, so the sum never exceeds
         // the model's.
-        if let Ok(whole) =
-            DownloadProgress::new(self.files_before + progress.downloaded_bytes(), total)
-        {
+        if let Ok(whole) = DownloadProgress::new(self.on_disk.iter().sum(), total) {
             (self.on_progress)(whole);
         }
         match self.job.signal.stop() {
@@ -185,7 +243,7 @@ impl DownloadListener for FileWatch<'_> {
     }
 
     fn on_header(&mut self, header: &FileHeader) -> ControlFlow<()> {
-        self.refusal = if self.is_main {
+        self.refusal = if self.file == 0 {
             let candidate = Candidate::of_package(&self.job.package.package);
             match self.judge.verdict(&candidate, header, self.file_bytes) {
                 Verdict::Unusable(reason) => Some(reason),
@@ -194,9 +252,10 @@ impl DownloadListener for FileWatch<'_> {
         } else {
             self.judge.part_refusal(header, self.file_bytes)
         };
-        match self.refusal {
-            Some(_) => ControlFlow::Break(()),
-            None => ControlFlow::Continue(()),
+        if self.refusal.is_some() || self.until == Until::Header {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
         }
     }
 }
@@ -315,8 +374,8 @@ pub fn cancel_download(
 #[cfg(test)]
 mod tests {
     use libria_domain::{
-        ConversationMemory, FileHeader, GitBlobSha1, HeaderFacts, ModelFile, ModelFormat,
-        ModelPackage, RepositoryId, Sha256, Timestamp,
+        CandidateForm, ConversationMemory, FileHeader, GitBlobSha1, HeaderFacts, ModelFile,
+        ModelFormat, ModelPackage, RepositoryId, Sha256, Timestamp,
     };
 
     use super::*;
@@ -371,6 +430,55 @@ mod tests {
             repository: RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct").unwrap(),
             package: ModelPackage::new(ModelFormat::Safetensors, files).unwrap(),
         }
+    }
+
+    /// A GGUF model split into three parts, of 500, 2,000 and 1,500 bytes,
+    /// the first without weights.
+    fn split() -> RemotePackage {
+        let files = [500, 2_000, 1_500]
+            .into_iter()
+            .zip(1..)
+            .map(|(size, part)| {
+                ModelFile::new(
+                    &format!("Q8_0/qwen-Q8_0-0000{part}-of-00003.gguf"),
+                    size,
+                    Sha256::from_hex(&format!("{part:02x}").repeat(32)).unwrap(),
+                )
+                .unwrap()
+            })
+            .collect();
+        RemotePackage {
+            repository: RepositoryId::new("Qwen/Qwen2.5-7B-Instruct-GGUF").unwrap(),
+            package: ModelPackage::new(ModelFormat::Gguf, files).unwrap(),
+        }
+    }
+
+    /// The header of a later part of a split model, whose weights hold
+    /// numbers of the types `tensor_types`.
+    fn part_header(tensor_types: Vec<u32>) -> FileHeader {
+        FileHeader::Read(HeaderFacts {
+            form: CandidateForm::Incomplete,
+            architecture: None,
+            chat_template: None,
+            tensor_types,
+            ..gguf_chat_header()
+        })
+    }
+
+    /// A downloader serving [`split`], whose last part has numbers of the
+    /// types `last_types`.
+    fn serving_split(last_types: Vec<u32>) -> FakeModelDownloader {
+        let headers = [
+            FileHeader::Read(gguf_chat_header()),
+            part_header(gguf_chat_header().tensor_types),
+            part_header(last_types),
+        ];
+        split()
+            .files()
+            .zip(headers)
+            .fold(downloader(), |downloader, (file, header)| {
+                downloader.serving_header(&file, header)
+            })
     }
 
     /// The file of `package` named `name`.
@@ -530,6 +638,65 @@ mod tests {
         assert_eq!(added.size_bytes(), 5_000);
         assert_eq!(on_disk(&downloader, &safetensors()), [3_000, 500, 1_500]);
         assert_eq!(library_models(&library), [added]);
+    }
+
+    #[test]
+    fn a_split_model_enters_the_library_as_its_first_part_once_every_part_is_complete() {
+        let mut downloader = serving_split(gguf_chat_header().tensor_types);
+        let mut library = FakeModelLibrary::default();
+        let mut queue = requested_package(&downloader, split());
+
+        let added = download_next(&mut queue, &mut downloader, &mut library).unwrap();
+
+        let first = file_of(&split(), "Q8_0/qwen-Q8_0-00001-of-00003.gguf");
+        assert_eq!(added.path(), FakeModelDownloader::path_of(&first));
+        assert_eq!(added.size_bytes(), 4_000);
+        assert_eq!(on_disk(&downloader, &split()), [500, 2_000, 1_500]);
+        assert_eq!(library_models(&library), [added]);
+    }
+
+    #[test]
+    fn every_part_of_a_split_model_is_judged_before_its_weights_are_fetched() {
+        let mut downloader = serving_split(vec![145]);
+        let mut queue = requested_package(&downloader, split());
+
+        let (finished, reported) = run_next(&mut queue, &mut downloader);
+
+        assert_eq!(
+            finished.error(),
+            Some(&ApplicationError::Unusable(Reason::UnknownTensorType(
+                "145".to_owned()
+            )))
+        );
+        // Each part was asked for once, and stopped at its header.
+        assert_eq!(downloader.download_calls().len(), 3);
+        assert_eq!(reported, [] as [u64; 0]);
+        assert_eq!(on_disk(&downloader, &split()), [0, 0, 0]);
+    }
+
+    #[test]
+    fn the_progress_of_a_split_model_counts_the_start_of_every_part() {
+        let mut downloader = serving_split(gguf_chat_header().tensor_types);
+        let mut queue = requested_package(&downloader, split());
+
+        let (_, reported) = run_next(&mut queue, &mut downloader);
+
+        // The headers brought 500, 1,000 and 1,000 bytes.
+        assert_eq!(reported, [2_500, 3_500, 4_000]);
+    }
+
+    #[test]
+    fn a_split_model_paused_while_its_headers_arrive_goes_no_further() {
+        let mut downloader = downloader();
+        let mut queue = requested_package(&downloader, split());
+        let job = queue.start_next().unwrap();
+
+        let finished = run(&mut downloader, job, &mut |_| {
+            queue.pause(&DownloadKey::of(&split()));
+        });
+
+        assert_eq!(finished.ended, Ok(Ended::Paused));
+        assert_eq!(on_disk(&downloader, &split()), [500, 0, 0]);
     }
 
     #[test]
@@ -760,7 +927,8 @@ mod tests {
             .map(|call| call.from_byte)
             .collect();
         assert_eq!(resumed_from, [3_000, 500, 1_000]);
-        assert_eq!(reported, [3_000, 3_500, 5_000]);
+        // Counting what each file had on disk: it never goes back.
+        assert_eq!(reported, [4_500, 4_500, 5_000]);
         assert!(added.is_some());
     }
 

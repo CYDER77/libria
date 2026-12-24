@@ -117,7 +117,6 @@ export const fr: Messages = {
     reasonIn: (format, reason) => `${format} : ${reason}`,
     reasons: {
       companion_file: 'Fichier qui accompagne un modèle, pas un modèle',
-      split_model: 'Modèle découpé en plusieurs fichiers',
       incomplete_model: 'Un fichier que LibrIA doit lire manque, ou porte un nom inhabituel',
       missing_model_file: 'Un fichier que LibrIA doit lire manque, ou porte un nom inhabituel',
       damaged_file: 'Fichier abîmé',
@@ -292,11 +291,9 @@ export const fr: Messages = {
     model_not_found: 'Le fichier ou le dossier du modèle est introuvable ou illisible.',
     unsupported_format: 'Ce n’est ni un fichier GGUF ni le dossier d’un modèle safetensors.',
     incomplete_model:
-      'Ce fichier ne contient qu’une partie d’un modèle et ne peut pas discuter seul. Choisissez le fichier principal du modèle.',
+      'Ce fichier ne contient qu’une partie d’un modèle et ne peut pas discuter seul. Choisissez le fichier principal du modèle : pour un modèle découpé en plusieurs fichiers, le premier, « …-00001-of-… ».',
     companion_file:
       'Ce fichier accompagne un modèle (un projecteur de vision, par exemple) et ne peut pas discuter seul. Choisissez le fichier principal du modèle.',
-    split_model:
-      'Ce fichier est une partie d’un modèle découpé en plusieurs fichiers, que LibrIA ne sait pas encore réunir. Choisissez une version du modèle en un seul fichier.',
     damaged_file: 'Le fichier du modèle est abîmé ou incomplet. Téléchargez-le à nouveau.',
     not_chat_model:
       'Ce modèle ne discute pas : il est d’un autre genre, comme un modèle d’embeddings ou de synthèse vocale. Choisissez un modèle « chat » (instruct).',

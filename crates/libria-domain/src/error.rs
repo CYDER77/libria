@@ -72,9 +72,9 @@ pub enum DomainError {
     /// for a SHA-256, 40 for a Git blob id.
     #[error("checksum is not written as hexadecimal digits of its length")]
     InvalidChecksum,
-    /// A model package had no file, a GGUF one more than one, or a
-    /// safetensors one a file outside its folder.
-    #[error("a model package holds no file, several GGUF files, or a file outside its folder")]
+    /// A model package had no file, a GGUF one files that are not the parts
+    /// of one model, or a safetensors one a file outside its folder.
+    #[error("a model package holds no file, several GGUF models, or a file outside its folder")]
     InvalidPackage,
     /// A download's progress counted more bytes than the file has.
     #[error("downloaded bytes exceed the file's size")]

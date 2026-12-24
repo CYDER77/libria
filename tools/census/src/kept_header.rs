@@ -45,7 +45,6 @@ struct KeptConversation {
 enum KeptForm {
     Model,
     Companion,
-    Split,
     Incomplete,
 }
 
@@ -65,7 +64,6 @@ pub(crate) fn encode(header: &FileHeader) -> Result<String, CensusError> {
             form: match facts.form {
                 CandidateForm::Model => KeptForm::Model,
                 CandidateForm::Companion => KeptForm::Companion,
-                CandidateForm::Split => KeptForm::Split,
                 CandidateForm::Incomplete => KeptForm::Incomplete,
             },
             architecture: facts.architecture.clone(),
@@ -98,7 +96,6 @@ pub(crate) fn decode(text: &str) -> Result<FileHeader, CensusError> {
         form: match facts.form {
             KeptForm::Model => CandidateForm::Model,
             KeptForm::Companion => CandidateForm::Companion,
-            KeptForm::Split => CandidateForm::Split,
             KeptForm::Incomplete => CandidateForm::Incomplete,
         },
         architecture: facts.architecture,
@@ -127,7 +124,6 @@ mod tests {
         for form in [
             CandidateForm::Model,
             CandidateForm::Companion,
-            CandidateForm::Split,
             CandidateForm::Incomplete,
         ] {
             let header = FileHeader::Read(HeaderFacts {

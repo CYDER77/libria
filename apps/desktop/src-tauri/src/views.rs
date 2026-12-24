@@ -390,7 +390,6 @@ fn name_in(reason: &Reason) -> Option<&str> {
         | Reason::UnsupportedQuantization(name)
         | Reason::UnknownTensorType(name) => Some(name),
         Reason::CompanionFile
-        | Reason::SplitModel
         | Reason::DamagedFile
         | Reason::NoChatTemplate
         | Reason::UnsupportedChatTemplate

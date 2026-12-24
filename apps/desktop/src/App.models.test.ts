@@ -279,10 +279,10 @@ describe('Discover', () => {
   })
 
   it('greys the repositories LibrIA cannot use, with the reason, and still opens them', async () => {
-    const split = remoteModel('Qwen/Qwen4-235B-GGUF', {
-      offers: [ggufOffer('qwen4', unusable('split_model'))],
+    const cut = remoteModel('Qwen/Qwen4-235B-GGUF', {
+      offers: [ggufOffer('qwen4', unusable('incomplete_model'))],
     })
-    backend.catalogue = [QWEN, INKLING, GATED, MAMBA, split]
+    backend.catalogue = [QWEN, INKLING, GATED, MAMBA, cut]
     renderApp()
     await openModels()
 
@@ -292,7 +292,7 @@ describe('Discover', () => {
       [INKLING, en.models.unsupportedArchitectureShort('inkling2_loop')],
       [GATED, en.models.reasons.access_denied],
       [MAMBA, en.models.unsupportedArchitectureShort('mamba')],
-      [split, en.models.reasons.split_model],
+      [cut, en.models.reasons.incomplete_model],
     ] as const
     for (const [model, text] of reasons) {
       const row = await result(model.repository)
@@ -467,6 +467,31 @@ describe('a repository', () => {
     expect(screen.getByText(en.models.safetensorsSlower)).toBeDefined()
   })
 
+  it('lists a split model as one choice, with the size and the number of its parts', async () => {
+    const part = (number: number) => `Q8_0/qwen-Q8_0-0000${number}-of-00003.gguf`
+    const split = fileChoice(part(1), 3_000_000_000, {
+      quantization: 'Q8_0',
+      files: [
+        ...fileChoice(part(1), 10_000_000).files,
+        ...fileChoice(part(2), 1_600_000_000).files,
+        ...fileChoice(part(3), 1_390_000_000).files,
+      ],
+    })
+    listing({ files: [SMALL, split] })
+    renderApp()
+    await openRepository()
+
+    const row = fileRow(split.name)
+    expect(plain(row.textContent)).toContain('3 GB')
+    expect(row.textContent).toContain(en.models.fileCount(3))
+    expect(screen.queryByText(part(2))).toBeNull()
+
+    await download(split.name)
+
+    expect(backend.library.map(({ name }) => name)).toEqual([])
+    expect(button(en.models.pauseNamed(split.name))).toBeDefined()
+  })
+
   it('warns clearly when an unquantized model is too large for this machine', async () => {
     backend.catalogue = [QWEN_SAFETENSORS]
     backend.repositoryFiles.set(QWEN_SAFETENSORS.repository, {
@@ -525,8 +550,8 @@ describe('a repository', () => {
 
   it('groups the files LibrIA cannot use, each with its reason and no download', async () => {
     const projector = setAsideFile('mmproj-f16.gguf', 900_000_000, 'companion_file')
-    const split = setAsideFile('qwen-bf16-00001-of-00002.gguf', 60_000_000_000, 'split_model')
-    listing({ files: [SMALL, HUGE], setAside: [projector, split] })
+    const cut = setAsideFile('qwen-bf16-00001-of-00002.gguf', 60_000_000_000, 'incomplete_model')
+    listing({ files: [SMALL, HUGE], setAside: [projector, cut] })
     renderApp()
     await openRepository()
 
@@ -536,9 +561,9 @@ describe('a repository', () => {
     const names = within(group)
       .getAllByRole('listitem')
       .map((row) => row.querySelector('.name')?.textContent)
-    expect(names).toEqual([projector.name, HUGE.name, split.name])
+    expect(names).toEqual([projector.name, HUGE.name, cut.name])
     expect(fileRow(projector.name).textContent).toContain(en.models.reasons.companion_file)
-    expect(fileRow(split.name).textContent).toContain(en.models.reasons.split_model)
+    expect(fileRow(cut.name).textContent).toContain(en.models.reasons.incomplete_model)
     expect(plain(fileRow(HUGE.name).textContent)).toContain(
       en.models.tooLargeForComputer('40 GB', '16 GB'),
     )
@@ -562,6 +587,23 @@ describe('a repository', () => {
     await screen.findByText(SMALL.name)
 
     expect(unusableGroup().hasAttribute('open')).toBe(false)
+  })
+
+  it('shows every file, with its reason, when LibrIA can use none of them', async () => {
+    const quantizations = Array.from({ length: 13 }, (_, index) =>
+      fileChoice(`Q${index}/qwen-Q${index}-00001-of-00003.gguf`, 70_000_000_000 + index, {
+        memoryFit: 'too_large',
+        verdict: HUGE.verdict,
+      }),
+    )
+    listing({ files: quantizations })
+    renderApp()
+    await openModels()
+    await userEvent.click(await result(QWEN.repository))
+
+    expect(await screen.findByText(en.models.noUsableFiles)).toBeDefined()
+    expect(unusableGroup().hasAttribute('open')).toBe(true)
+    expect(within(unusableGroup()).getAllByRole('listitem')).toHaveLength(13)
   })
 
   it('says when LibrIA can use none of its files', async () => {

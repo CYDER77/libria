@@ -16,7 +16,6 @@ export const ERROR_CODES = [
   'model_not_found',
   'unsupported_format',
   'incomplete_model',
-  'split_model',
   'damaged_file',
   'companion_file',
   'not_chat_model',
@@ -176,7 +175,6 @@ export type ModelWarning = 'coarse_quantization' | 'reasoning_model' | 'tight_me
 export type ReasonCode = Extract<
   ErrorCode,
   | 'companion_file'
-  | 'split_model'
   | 'incomplete_model'
   | 'missing_model_file'
   | 'damaged_file'

@@ -26,9 +26,10 @@ pub use views::{
     FailureView, FileChoiceView, FormatView, GENERATION_STATE_EVENT, GenerationStateView,
     InterruptionView, LIBRARY_EVENT, LoadFailureView, LoadedModelView, LocalModelView,
     MemoryFitView, MessageView, ModelFailureView, ModelOriginView, ModelSettingsView, OfferView,
-    PackageFileView, ReasonView, RemoteModelView, ReplyPartView, RepositoryFilesView, RoleView,
-    SamplingSettingView, SamplingValueView, SearchPageView, SetAsideView, SettingSourceView,
-    StartupProblemView, StateChangeView, ThinkingControlsView, VerdictView, WarningView,
+    PackageFileView, ReasonView, ReasoningEffortView, ReasoningLimitChoiceView, ReasoningLimitView,
+    RemoteModelView, ReplyPartView, RepositoryFilesView, RoleView, SamplingSettingView,
+    SamplingValueView, SearchPageView, SetAsideView, SettingSourceView, StartupProblemView,
+    StateChangeView, ThinkingChoiceView, ThinkingControlsView, VerdictView, WarningView,
 };
 pub use worker::{ChatWorker, Shutdown, WorkerEvents, WorkerPorts};
 

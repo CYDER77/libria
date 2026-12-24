@@ -274,7 +274,7 @@
               <div class="above">
                 <ErrorBanner
                   failure={session.failure}
-                  thinkingOff={session.thinking === false}
+                  advice={session.thinkingAdvice}
                   onDismiss={() => session.dismissError()}
                   onCopy={(text) => backend.copyText(text)}
                 />
@@ -285,6 +285,7 @@
               enabled={session.model.status === 'ready'}
               generating={session.replying}
               thinking={session.thinking}
+              controls={session.thinkingControls}
               onSend={(text) => session.send(text)}
               onStop={() => session.stop()}
               onThinking={(thinking) => session.setThinking(thinking)}

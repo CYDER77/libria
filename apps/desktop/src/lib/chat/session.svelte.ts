@@ -12,6 +12,7 @@
 import {
   failureOf,
   loadFailureOf,
+  USUAL_THINKING,
   type ContextUse,
   type ConversationSummary,
   type ErrorCode,
@@ -23,10 +24,12 @@ import {
   type ModelSettings,
   type ReplyChunk,
   type StartupProblem,
+  type ThinkingChoice,
   type ThinkingControls,
 } from '../api'
 import type { Backend } from '../backend'
 import { readStored, store } from '../storage'
+import { adviceFor, type ThinkingAdvice } from './thinking'
 
 /** Where the conversation open when the app last closed is remembered. */
 export const LAST_CONVERSATION_KEY = 'libria.lastConversation'
@@ -75,8 +78,8 @@ class Thread {
   messages = $state<ChatMessage[]>([])
   /** Whether a reply asked from this page has not ended yet. */
   replying = $state(false)
-  /** Whether the model may think before its next replies here. */
-  thinking = $state(true)
+  /** How the model thinks before its next replies here; replaced whole. */
+  thinking = $state.raw(USUAL_THINKING)
   /** How much of the window of the model loaded it takes, once told. */
   contextUse = $state<ContextUse | null>(null)
   /** Whether it is being read from the worker, to be shown. */
@@ -156,18 +159,21 @@ export class ChatSession {
     return this.#stateOf(this.#shown.id) === 'queued'
   }
 
-  /**
-   * Whether the model may think before its next replies in the
-   * conversation on screen; null when the model loaded cannot be told.
-   */
-  get thinking(): boolean | null {
-    return this.#controls?.canBeTurnedOff === true ? this.#shown.thinking : null
+  /** How the model thinks before its next replies in the conversation on screen. */
+  get thinking(): ThinkingChoice {
+    return this.#shown.thinking
+  }
+
+  /** What to change in how the model thinks when it answers nothing; null when there is nothing. */
+  get thinkingAdvice(): ThinkingAdvice | null {
+    const controls = this.thinkingControls
+    return controls === null ? null : adviceFor(this.thinking, controls)
   }
 
   /** Whether the model thinks now, in the conversation on screen, and can be asked to answer. */
   get canEndReasoning(): boolean {
     const reply = this.#shown.messages.at(-1)
-    return this.#controls?.canBeEnded === true && (reply?.thinkingSince ?? null) !== null
+    return this.thinkingControls?.canBeEnded === true && (reply?.thinkingSince ?? null) !== null
   }
 
   /** Whether the model can go on now with the last reply, which its length had cut. */
@@ -207,7 +213,7 @@ export class ChatSession {
   }
 
   /** What can be asked of the thinking of the model loaded; null without one. */
-  get #controls(): ThinkingControls | null {
+  get thinkingControls(): ThinkingControls | null {
     return this.#model.status === 'ready' ? this.#model.thinking : null
   }
 
@@ -481,7 +487,8 @@ export class ChatSession {
   /** The id of `thread`'s conversation, started now when it is a new one. */
   async #started(thread: Thread): Promise<string> {
     if (thread.id === null) {
-      const { id, thinking } = await this.#backend.createConversation(thread.thinking)
+      const thinking = thread.thinking
+      const { id } = await this.#backend.createConversation(thinking)
       thread.id = id
       this.#threads.set(id, thread)
       if (thread === this.#shown) {
@@ -548,10 +555,10 @@ export class ChatSession {
   }
 
   /**
-   * Lets the model think before its next replies in the conversation on
-   * screen, or tells it not to; a reply being written goes on as it began.
+   * Changes how the model thinks before its next replies in the conversation
+   * on screen; a reply being written goes on as it began.
    */
-  async setThinking(thinking: boolean): Promise<void> {
+  async setThinking(thinking: ThinkingChoice): Promise<void> {
     const thread = this.#shown
     const before = thread.thinking
     this.#error = null

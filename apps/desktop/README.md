@@ -87,7 +87,8 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
   an interrupted reply. Neither touches the other conversations.
 - **Thinking.** A model's reasoning reaches the page apart from its answer.
   `end_reasoning` asks the reply being written for its answer, and
-  `set_thinking` changes a conversation's choice for its next replies; the
+  `set_thinking` changes a conversation's choice (whether the model thinks,
+  how hard, how long at most) for its next replies; the
   page offers each only when `load_model` said the model obeys. A reply cut
   by its length goes on, in the same message, with `continue_reply`, which
   waits its turn like a message.
@@ -210,7 +211,7 @@ of the model's main file in it.
 | `pause_download`      | `repository`, `file`                                  | nothing, at once                |
 | `resume_download`     | `repository`, `file`                                  | nothing, at once                |
 | `cancel_download`     | `repository`, `file`                                  | nothing, at once                |
-| `create_conversation` | `thinking`: boolean                                   | a conversation                  |
+| `create_conversation` | `thinking`: `{ enabled, effort, limit }`              | a conversation                  |
 | `list_conversations`  | none                                                  | summaries, most recent first    |
 | `open_conversation`   | `conversationId`                                      | a conversation                  |
 | `rename_conversation` | `conversationId`, `title`: string                     | nothing                         |
@@ -219,16 +220,18 @@ of the model's main file in it.
 | `continue_reply`      | `conversationId`, `onChunk`: Channel                  | nothing, once the reply ends    |
 | `retry_reply`         | `conversationId`, `onChunk`: Channel                  | nothing, once the reply ends    |
 | `end_reasoning`       | `conversationId`                                      | nothing, at once                |
-| `set_thinking`        | `conversationId`, `thinking`: boolean                 | nothing                         |
+| `set_thinking`        | `conversationId`, `thinking`: the same                | nothing                         |
 | `stop_generation`     | `conversationId`                                      | nothing, at once                |
 
 A conversation is `{ id, title, state, thinking, messages: [{ role, text,
 reasoning, interruption }] }`, where `reasoning` is null when the model did
 not think, and `interruption` is null, `{ kind: "stopped" }`, or `{ kind,
 tokens }` with `kind` `max_tokens` or `full_context` for the limit that cut
-the reply. `onChunk` receives `{ part, text }`, `part` being `reasoning` or
+the reply. Its `thinking` is `{ enabled, effort, limit }`, `effort` being
+`low`, `medium` or `high`, and `limit` `short`, `medium` or `long`. `onChunk` receives `{ part, text }`, `part` being `reasoning` or
 `answer`. What can be asked of a model's thinking is `{ canBeTurnedOff,
-canBeEnded }`; `load_model` gives it as `thinking`, beside `settings`: `{
+canBeEnded, efforts, limits: [{ limit, tokens }] }`, the last two empty when
+there is nothing to choose; `load_model` gives it as `thinking`, beside `settings`: `{
 contextTokens, trainedTokens, replyTokens, sampling: [{ setting, value,
 source }] }`, `setting` being `temperature`, `top_k`, `top_p` or `min_p`, and
 `source` `user`, `model` or `default`. A summary is `{ id, title, updatedAt, state }`, where

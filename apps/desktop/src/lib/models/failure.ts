@@ -4,6 +4,7 @@
 // asked to wait, what a model is made of.
 
 import type { DownloadFailure, Failure } from '../api'
+import type { ThinkingAdvice } from '../chat/thinking'
 import { i18n } from '../i18n'
 import { formatBytes, formatDuration } from './format'
 
@@ -29,16 +30,16 @@ export function failureMessage({
 
 /**
  * The message telling the user why what they asked failed, and what to do.
- * With `thinkingOff`, the model was told not to think: some then stop before
- * their first word.
+ * Some models stop before their first word when they do not think, or think
+ * little: `advice` is what to change against it.
  */
 export function errorMessage(
   { code, name, neededBytes, availableBytes, details }: Failure,
-  { thinkingOff = false }: { thinkingOff?: boolean } = {},
+  { advice = null }: { advice?: ThinkingAdvice | null } = {},
 ): string {
   const { m, locale } = i18n
-  if (code === 'empty_reply' && thinkingOff) {
-    return m.chat.emptyWithoutThinking
+  if (code === 'empty_reply' && advice !== null) {
+    return advice === 'think' ? m.chat.emptyWithoutThinking : m.chat.emptyWithLittleEffort
   }
   if (code === 'not_enough_memory' && neededBytes !== null && availableBytes !== null) {
     return m.models.notEnoughMemory(

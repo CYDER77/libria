@@ -1,11 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { MessageView } from '../api'
+import { USUAL_THINKING, type MessageView } from '../api'
 import { readStored } from '../storage'
 import {
   CONVERSATION_ID,
   FakeBackend,
   importedModel,
+  NO_THINKING,
   storedMessage,
 } from '../testing/fake-backend'
 import { ChatSession, LAST_CONVERSATION_KEY } from './session.svelte'
@@ -37,7 +38,7 @@ const READY = {
   status: 'ready',
   file: MODEL.name,
   path: MODEL.path,
-  thinking: { canBeTurnedOff: false, canBeEnded: false },
+  thinking: NO_THINKING,
   settings: null,
 }
 
@@ -340,7 +341,7 @@ describe('a model that thinks', () => {
   beforeEach(async () => {
     time = 5_000
     session = new ChatSession(backend, () => time)
-    backend.thinkingControls = { canBeTurnedOff: true, canBeEnded: true }
+    backend.thinkingControls = { ...NO_THINKING, canBeTurnedOff: true, canBeEnded: true }
     await loadAModel()
   })
 
@@ -392,7 +393,7 @@ describe('a model that thinks', () => {
   })
 
   it('cannot be asked for its answer when it would not obey', async () => {
-    backend.thinkingControls = { canBeTurnedOff: true, canBeEnded: false }
+    backend.thinkingControls = { ...NO_THINKING, canBeTurnedOff: true, canBeEnded: false }
     await loadAModel()
     await startSending('17 × 23 ?')
 
@@ -411,58 +412,73 @@ describe('a model that thinks', () => {
   })
 })
 
-describe('choosing whether the model thinks', () => {
+describe('choosing how the model thinks', () => {
+  const AT_ONCE = { ...USUAL_THINKING, enabled: false }
+
   beforeEach(async () => {
-    backend.thinkingControls = { canBeTurnedOff: true, canBeEnded: true }
+    backend.thinkingControls = { ...NO_THINKING, canBeTurnedOff: true, canBeEnded: true }
     await loadAModel()
   })
 
-  it('is offered only for a model that obeys', async () => {
-    expect(session.thinking).toBe(true)
+  it('is offered as the model loaded allows', async () => {
+    expect(session.thinkingControls?.canBeTurnedOff).toBe(true)
 
-    backend.thinkingControls = { canBeTurnedOff: false, canBeEnded: true }
+    session = new ChatSession(backend)
+
+    expect(session.thinkingControls).toBeNull()
+  })
+
+  it('advises to think, or harder, when the model could, against an empty reply', async () => {
+    expect(session.thinkingAdvice).toBeNull()
+    await session.setThinking(AT_ONCE)
+    expect(session.thinkingAdvice).toBe('think')
+
+    backend.thinkingControls = { ...NO_THINKING, efforts: ['low', 'medium'] }
     await loadAModel()
+    expect(session.thinkingAdvice).toBe('harder')
 
-    expect(session.thinking).toBeNull()
+    // A harder one than the model knows is its hardest.
+    await session.setThinking({ ...USUAL_THINKING, effort: 'high' })
+    expect(session.thinkingAdvice).toBeNull()
   })
 
   it('is remembered for a conversation not started yet, and starts it that way', async () => {
-    await session.setThinking(false)
-    expect(session.thinking).toBe(false)
+    await session.setThinking(AT_ONCE)
+    expect(session.thinking).toEqual(AT_ONCE)
     expect(backend.created).toBe(0)
 
     const { sending } = await startSending('Bonjour')
     backend.finishReply()
     await sending
 
-    expect(backend.conversation().thinking).toBe(false)
-    expect(session.thinking).toBe(false)
+    expect(backend.conversation().thinking).toEqual(AT_ONCE)
+    expect(session.thinking).toEqual(AT_ONCE)
   })
 
   it('belongs to each conversation', async () => {
-    const quick = backend.addConversation({ thinking: false })
+    const quick = backend.addConversation({ thinking: AT_ONCE })
     const slow = backend.addConversation()
 
     await session.openConversation(quick)
-    expect(session.thinking).toBe(false)
+    expect(session.thinking).toEqual(AT_ONCE)
     await session.openConversation(slow)
-    expect(session.thinking).toBe(true)
+    expect(session.thinking).toEqual(USUAL_THINKING)
 
-    await session.setThinking(false)
-    expect(backend.conversation(slow).thinking).toBe(false)
+    await session.setThinking(AT_ONCE)
+    expect(backend.conversation(slow).thinking).toEqual(AT_ONCE)
     session.newConversation()
-    expect(session.thinking).toBe(true)
+    expect(session.thinking).toEqual(USUAL_THINKING)
   })
 
   it('is kept when it changes while the conversation is being started', async () => {
     const sending = session.send('Bonjour')
-    await session.setThinking(false)
+    await session.setThinking(AT_ONCE)
     await flush()
     backend.finishReply()
     await sending
 
-    expect(backend.conversation().thinking).toBe(false)
-    expect(session.thinking).toBe(false)
+    expect(backend.conversation().thinking).toEqual(AT_ONCE)
+    expect(session.thinking).toEqual(AT_ONCE)
   })
 
   it('goes back to what the worker holds when the change is refused', async () => {
@@ -470,9 +486,9 @@ describe('choosing whether the model thinks', () => {
     await session.openConversation(id)
     backend.thinkingFailure = 'storage_failure'
 
-    await session.setThinking(false)
+    await session.setThinking(AT_ONCE)
 
-    expect(session.thinking).toBe(true)
+    expect(session.thinking).toEqual(USUAL_THINKING)
     expect(session.error).toBe('storage_failure')
   })
 })

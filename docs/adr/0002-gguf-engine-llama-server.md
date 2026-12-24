@@ -598,9 +598,45 @@ maximum, when shorter).
   counts with a window of 8,192 tokens as with 262,144.
 - **The reasoning's budget goes with each request**
   (`reasoning_budget_tokens`), half of the longest reply, now that this one
-  depends on the window. It replaces the start option of task 4b.7.
+  depends on the window. It replaces the start option of task 4b.7. (Too much:
+  see the next section.)
 - **Sampling:** `/props` gives the values the server uses but not where they
   come from; the file's own `general.sampling.*` tells which are the
   model's. Only the temperature, top-k, top-p and min-p are shown.
 - **Counting:** `/v1/chat/completions/input_tokens` takes the same body as a
   reply and gives the exact count before the model reads anything.
+
+## How hard and how long a model thinks (2026-12-24, after task 4b.8)
+
+The maintainer tried Muse Glimmer 1.5 (30B, 3.1 bits, 7.2 tokens/s on the
+development machine): a simple question took minutes, and "Skip to the
+answer" did nothing. Three causes, and one consequence:
+
+- **Nobody told it how hard to think.** Its template then asks for its
+  hardest level, `xhigh`. "What is the capital of France?", in French, tried
+  once per level on Muse Glimmer: the answer begins after 9 s at `low`, 26 s at `medium` and
+  75 s at `xhigh`. LibrIA now asks for a level, low unless the user chooses
+  another in the conversation. The levels come from `/props`
+  (`chat_template_caps.reasoning_effort_levels`); the server refuses one the
+  template does not know, so the nearest known is sent, under the model's name
+  for it (Qwen3.8 calls its hardest level `xhigh`, and has no `high`).
+- **A low effort has a cost for a model compressed to 1 bit.** Qwen3.8
+  `UD-IQ1_S`, whose own default is `xhigh` too, stops at once more often: 11
+  empty replies out of 36 at `low`, 6 of 35 at `medium`, none of 35 at
+  `xhigh` (five short questions, the file's sampling). The error of an empty
+  reply then advises a higher effort. No less compressed file of that model
+  was at hand to tell whether it does the same.
+- **Task 4b.8 let it think too long:** half of the longest reply, 8,192
+  tokens, is 19 minutes at that speed. The budget is now the user's choice:
+  1,024, 2,048 (the default) or 4,096 tokens, never more than half the reply.
+- **Neither the button nor the budget worked.** The server's sampler ends a
+  reasoning by its marks, which the parser of each format declares. In
+  `b13368`, of the formats whose models think, only Muse Glimmer's and Muse
+  Spark's declare none: `/v1/chat/completions/control` still answers
+  `{"success": true}`. LibrIA recognises these templates by the marks
+  llama.cpp itself looks for and gives the missing ones with each request
+  (`reasoning_budget_start_tag`, `reasoning_budget_end_tags`), fields the
+  server passes on to its sampler without documenting it. **A workaround tied
+  to this build**, to try again at each update. The rules of a model that
+  thinks (`just test-thinking`) pass on the real Muse Glimmer, which had never
+  been tried on them; Muse Spark was tried with the fake server only.

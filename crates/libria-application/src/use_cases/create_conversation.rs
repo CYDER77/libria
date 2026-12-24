@@ -1,16 +1,16 @@
-use libria_domain::Conversation;
+use libria_domain::{Conversation, ThinkingChoice};
 
 use crate::ApplicationError;
 use crate::ports::{Clock, ConversationRepository, IdGenerator};
 
 /// Use case: the user starts a new, empty conversation, where the model
-/// thinks before it answers if `thinking`. It gets a fresh id, is created
+/// thinks before it answers as `thinking` says. It gets a fresh id, is created
 /// now, and is stored before being returned.
 pub fn create_conversation(
     repository: &mut dyn ConversationRepository,
     clock: &dyn Clock,
     ids: &mut dyn IdGenerator,
-    thinking: bool,
+    thinking: ThinkingChoice,
 ) -> Result<Conversation, ApplicationError> {
     let mut conversation = Conversation::new(ids.new_conversation_id(), clock.now());
     conversation.set_thinking(thinking);
@@ -37,12 +37,17 @@ mod tests {
         let clock = FakeClock::at(Timestamp::from_unix_millis(1_000));
         let mut ids = FakeIdGenerator::default();
 
-        let created = create_conversation(&mut repository, &clock, &mut ids, false).unwrap();
+        let chosen = ThinkingChoice {
+            enabled: false,
+            ..ThinkingChoice::default()
+        };
+
+        let created = create_conversation(&mut repository, &clock, &mut ids, chosen).unwrap();
 
         assert_eq!(created.id(), id(1));
         assert_eq!(created.created_at(), Timestamp::from_unix_millis(1_000));
         assert!(created.messages().is_empty());
-        assert!(!created.thinking());
+        assert_eq!(created.thinking(), chosen);
         assert_eq!(repository.load(id(1)), Ok(created));
     }
 
@@ -51,10 +56,20 @@ mod tests {
         let mut repository = FakeConversationRepository::default();
         let mut ids = FakeIdGenerator::default();
 
-        let first =
-            create_conversation(&mut repository, &FakeClock::default(), &mut ids, true).unwrap();
-        let second =
-            create_conversation(&mut repository, &FakeClock::default(), &mut ids, true).unwrap();
+        let first = create_conversation(
+            &mut repository,
+            &FakeClock::default(),
+            &mut ids,
+            ThinkingChoice::default(),
+        )
+        .unwrap();
+        let second = create_conversation(
+            &mut repository,
+            &FakeClock::default(),
+            &mut ids,
+            ThinkingChoice::default(),
+        )
+        .unwrap();
 
         assert_ne!(first.id(), second.id());
         assert_eq!(repository.list_summaries().unwrap().len(), 2);
@@ -70,7 +85,7 @@ mod tests {
             &mut repository,
             &FakeClock::default(),
             &mut FakeIdGenerator::default(),
-            true,
+            ThinkingChoice::default(),
         );
 
         assert_eq!(result, Err(ApplicationError::Repository(failure)));

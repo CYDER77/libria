@@ -1,4 +1,4 @@
-use crate::DomainError;
+use crate::{DomainError, ThinkingChoice};
 
 /// The settings that steer how the model writes a reply.
 ///
@@ -6,7 +6,7 @@ use crate::DomainError;
 /// no rule links them, so any combination is valid. Change one setting and
 /// keep the others with:
 /// `GenerationParams { temperature: Some(Temperature::new(0.2)?), ..Default::default() }`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct GenerationParams {
     /// How random the choice of the next token is. `None`, the default,
     /// when the user asked for nothing: the engine then uses what the model
@@ -19,21 +19,10 @@ pub struct GenerationParams {
     pub max_tokens: MaxTokens,
     /// Whether replies are reproducible.
     pub seed: Seed,
-    /// Whether the model may think before it answers, for the models that
-    /// can be told not to; the others do as they always do.
-    pub thinking: bool,
-}
-
-impl Default for GenerationParams {
-    fn default() -> Self {
-        Self {
-            temperature: None,
-            top_p: None,
-            max_tokens: MaxTokens::default(),
-            seed: Seed::default(),
-            thinking: true,
-        }
-    }
+    /// Whether, how hard and how long the model thinks before it answers;
+    /// each part for the models that can be told, the others doing as they
+    /// always do.
+    pub thinking: ThinkingChoice,
 }
 
 /// What the user chose for the replies: each setting left out is LibrIA's to
@@ -323,6 +312,6 @@ mod tests {
         assert_eq!(params.top_p, None);
         assert_eq!(params.max_tokens, MaxTokens::default());
         assert_eq!(params.seed, Seed::random());
-        assert!(params.thinking);
+        assert_eq!(params.thinking, ThinkingChoice::default());
     }
 }

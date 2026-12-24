@@ -202,9 +202,15 @@ Version 0.4.0 is deliberately small. In particular:
   to work, which LibrIA then finds in the first megabytes of its
   download.
 - **A model's reasoning counts in the length of the reply.** It is folded
-  above the answer and, with most GGUF models, stops at half the longest
-  reply so that the answer keeps room; with gpt-oss and with safetensors models nothing
+  above the answer and, with most GGUF models, stops at the length chosen
+  under the message field (1,024, 2,048 or 4,096 tokens, never more than half
+  the longest reply); with gpt-oss and with safetensors models nothing
   stops it early.
+- **A long reasoning is slow without a good graphics card.** A model of 30
+  billion weights that writes 7 tokens a second takes almost 5 minutes to
+  think for 2,048 tokens. LibrIA asks for a low effort unless you choose
+  another, with the models that know levels of effort. A model compressed to
+  1 bit may then stop without an answer: choose a higher effort.
 - **Some safetensors models need twice the memory announced.** The numbers
   of a few, such as DeepSeek-R1-Distill-Qwen-1.5B, outgrow the 16-bit format
   LibrIA converts weights to, which only shows once they are loaded: they are
@@ -213,7 +219,7 @@ Version 0.4.0 is deliberately small. In particular:
 - **Safetensors models run on the CPU only.** `libria-candle` can use a
   GPU (its `cuda` and `metal` features), but the desktop app does not
   enable them yet.
-- **Settings cannot be changed yet.** The temperature, top-k, top-p and
+- **Most settings cannot be changed yet.** The temperature, top-k, top-p and
   min-p are those the model's files recommend, or usual values; the longest
   reply is a quarter of the context window (8,192 tokens at most), half for
   a model that thinks (16,384 at most). **My models** shows them for the

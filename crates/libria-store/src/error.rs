@@ -36,6 +36,10 @@ pub(crate) enum StoreError {
     /// limit without its size.
     #[error("a stored reply has an unknown interruption: {0:?}")]
     UnknownInterruption(String),
+    /// A stored conversation asks for a way of thinking this app does not
+    /// know.
+    #[error("a stored conversation has an unknown way of thinking: {0:?}")]
+    UnknownThinking(String),
     /// A stored model or download has a format this app does not know.
     #[error("a stored model has an unknown format: {0:?}")]
     UnknownFormat(String),

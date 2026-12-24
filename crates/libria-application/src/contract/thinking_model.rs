@@ -10,7 +10,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use libria_domain::{
-    GenerationParams, Interruption, MaxTokens, Message, Reply, ReplyPart, Role, Seed, Temperature,
+    GenerationParams, Interruption, MaxTokens, Message, ReasoningEffort, Reply, ReplyPart, Role,
+    Seed, Temperature, ThinkingChoice,
 };
 
 use crate::ports::{InferenceEngine, NextStep, StopReason};
@@ -19,6 +20,7 @@ use crate::ports::{InferenceEngine, NextStep, StopReason};
 /// asked, it says it cannot, are not run.
 pub fn every_rule(engine: &mut dyn InferenceEngine) {
     let controls = engine.thinking_controls();
+    every_effort_offered_is_accepted(engine, &controls.efforts);
     the_reasoning_comes_first_then_the_answer_without_any_mark(engine);
     a_reply_cut_in_its_reasoning_goes_on_from_there(engine);
     a_reply_cut_in_its_answer_goes_on_without_thinking_again(engine);
@@ -27,6 +29,7 @@ pub fn every_rule(engine: &mut dyn InferenceEngine) {
     }
     if controls.can_be_ended {
         asked_to_end_its_reasoning_the_model_answers(engine);
+        a_reasoning_that_takes_half_the_reply_ends_there(engine);
     }
 }
 
@@ -34,8 +37,14 @@ fn question() -> Message {
     Message::new(Role::User, "How much is 17 + 25? Answer briefly.").unwrap()
 }
 
+/// The least random reply, after the hardest reasoning: a model compressed to
+/// 1 bit, asked for a low effort, may stop without a word.
 fn params(max_tokens: u32) -> GenerationParams {
     GenerationParams {
+        thinking: ThinkingChoice {
+            effort: ReasoningEffort::High,
+            ..ThinkingChoice::default()
+        },
         temperature: Some(Temperature::new(0.0).unwrap()),
         max_tokens: MaxTokens::new(max_tokens).unwrap(),
         seed: Seed::fixed(42).unwrap(),
@@ -68,6 +77,25 @@ fn reply_to(
         assert!(!text.contains("<|"), "a mark was left in {text:?}");
     }
     (reply, reason)
+}
+
+/// The engine offers only the levels of effort its model takes.
+pub fn every_effort_offered_is_accepted(
+    engine: &mut dyn InferenceEngine,
+    offered: &[ReasoningEffort],
+) {
+    for &effort in offered {
+        let thinking = ThinkingChoice {
+            effort,
+            ..ThinkingChoice::default()
+        };
+        let short = GenerationParams {
+            thinking,
+            ..params(4)
+        };
+        let replied = engine.generate(&[question()], short, &mut |_, _| NextStep::GoOn);
+        assert!(replied.is_ok(), "{effort:?}: {replied:?}");
+    }
 }
 
 /// Every piece of the reasoning comes before the answer, each told apart,
@@ -115,7 +143,10 @@ pub fn a_reply_cut_in_its_answer_goes_on_without_thinking_again(engine: &mut dyn
 /// A model that can be told not to think answers at once.
 pub fn told_not_to_think_the_model_only_answers(engine: &mut dyn InferenceEngine) {
     let at_once = GenerationParams {
-        thinking: false,
+        thinking: ThinkingChoice {
+            enabled: false,
+            ..ThinkingChoice::default()
+        },
         ..params(256)
     };
 
@@ -132,5 +163,19 @@ pub fn asked_to_end_its_reasoning_the_model_answers(engine: &mut dyn InferenceEn
 
     let words = reply.reasoning.split_whitespace().count();
     assert!(words < 40, "it thought on: {reply:?}");
+    assert!(!reply.answer.trim().is_empty(), "{reply:?}");
+}
+
+/// A model whose reasoning can be ended is not left to think for the whole of
+/// a short reply: half of it goes to the answer.
+pub fn a_reasoning_that_takes_half_the_reply_ends_there(engine: &mut dyn InferenceEngine) {
+    let puzzle = Message::new(
+        Role::User,
+        "Prove in detail that the square root of 2 is irrational.",
+    )
+    .unwrap();
+
+    let (reply, _) = reply_to(engine, &[puzzle], params(160), NextStep::GoOn);
+
     assert!(!reply.answer.trim().is_empty(), "{reply:?}");
 }

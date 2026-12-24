@@ -16,6 +16,7 @@ import type {
   RepositoryFiles,
   SearchPage,
   StartupProblem,
+  ThinkingChoice,
   Verdict,
 } from './api'
 
@@ -74,8 +75,8 @@ export interface Backend {
    * Resolves with the function that stops listening.
    */
   onLibraryChange(handler: () => void): Promise<() => void>
-  /** Starts a new, empty conversation, where the model thinks before it answers if `thinking`. */
-  createConversation(thinking: boolean): Promise<ConversationView>
+  /** Starts a new, empty conversation, where the model thinks before it answers as `thinking` says. */
+  createConversation(thinking: ThinkingChoice): Promise<ConversationView>
   /** Every conversation, the most recently updated first. */
   listConversations(): Promise<ConversationSummary[]>
   /** Gives the conversation the title the user chose. */
@@ -97,8 +98,8 @@ export interface Backend {
   retryReply(conversationId: string, onChunk: (chunk: ReplyChunk) => void): Promise<void>
   /** Asks the reply being written to end its reasoning and answer. */
   endReasoning(conversationId: string): Promise<void>
-  /** Lets the model think before its next replies in the conversation, or tells it not to. */
-  setThinking(conversationId: string, thinking: boolean): Promise<void>
+  /** Changes how the model thinks before its next replies in the conversation. */
+  setThinking(conversationId: string, thinking: ThinkingChoice): Promise<void>
   /** Asks the conversation's reply to stop. */
   stopGeneration(conversationId: string): Promise<void>
   /** The conversation as the worker holds it: the reference. */

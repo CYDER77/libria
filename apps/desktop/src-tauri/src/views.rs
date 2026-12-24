@@ -14,8 +14,9 @@ use libria_application::use_cases::{FileChoice, FoundModels, RepositoryFiles};
 use libria_domain::{
     Checksum, ContextUse, Conversation, ConversationId, GitBlobSha1, Interruption, Judgement,
     LocalModel, MemoryFit, MemoryShortage, Message, ModelFile, ModelFormat, ModelOrigin,
-    ModelPackage, ModelSettings, Reason, RemoteModel, RemotePackage, ReplyChoices, ReplyPart,
-    RepositoryId, Role, SamplingSetting, SamplingValue, SettingSource, Sha256, Verdict, Warning,
+    ModelPackage, ModelSettings, Reason, ReasoningEffort, ReasoningLimit, RemoteModel,
+    RemotePackage, ReplyChoices, ReplyPart, RepositoryId, Role, SamplingSetting, SamplingValue,
+    SettingSource, Sha256, ThinkingChoice, Verdict, Warning,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -53,7 +54,7 @@ pub struct ConversationView {
     /// Whether a reply is queued or being written for it.
     pub state: GenerationStateView,
     /// Whether the model may think before its next replies here.
-    pub thinking: bool,
+    pub thinking: ThinkingChoiceView,
     /// The user and assistant messages, oldest first.
     pub messages: Vec<MessageView>,
 }
@@ -518,13 +519,64 @@ pub enum ReplyPartView {
 }
 
 /// What the page can offer to do with the thinking of the model loaded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThinkingControlsView {
     /// Whether the model can be told not to think.
     pub can_be_turned_off: bool,
     /// Whether it can be asked to stop thinking and answer.
     pub can_be_ended: bool,
+    /// The levels of effort it knows, the easiest first.
+    pub efforts: Vec<ReasoningEffortView>,
+    /// How long it can be let to think, the shortest first; none for a model
+    /// that does not think, or that cannot be ended.
+    pub limits: Vec<ReasoningLimitChoiceView>,
+}
+
+/// How the model thinks in a conversation: the user's choice, sent both ways.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThinkingChoiceView {
+    /// Whether it thinks before it answers.
+    pub enabled: bool,
+    /// How hard.
+    pub effort: ReasoningEffortView,
+    /// How long at most.
+    pub limit: ReasoningLimitView,
+}
+
+/// How hard a model thinks, sent as `"low"`, `"medium"` or `"high"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffortView {
+    /// As little as it can.
+    Low,
+    /// Between the two.
+    Medium,
+    /// For a hard question.
+    High,
+}
+
+/// How long a model may think, sent as `"short"`, `"medium"` or `"long"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningLimitView {
+    /// For a quick answer.
+    Short,
+    /// Room for an ordinary reasoning.
+    Medium,
+    /// For a hard question.
+    Long,
+}
+
+/// One length of reasoning the user can choose for the model loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReasoningLimitChoiceView {
+    /// The length.
+    pub limit: ReasoningLimitView,
+    /// The most tokens it is with this model.
+    pub tokens: u32,
 }
 
 /// Who wrote a message, sent as `"system"`, `"user"` or `"assistant"`.
@@ -665,7 +717,7 @@ impl ConversationView {
             id: id_text(conversation.id()),
             title: conversation.title().map(|title| title.as_str().to_owned()),
             state: state.into(),
-            thinking: conversation.thinking(),
+            thinking: conversation.thinking().into(),
             messages: conversation
                 .messages()
                 .iter()
@@ -1105,11 +1157,81 @@ impl ChunkView {
     }
 }
 
-impl From<ThinkingControls> for ThinkingControlsView {
-    fn from(controls: ThinkingControls) -> Self {
+impl ThinkingControlsView {
+    /// The view of `controls`, for a model that runs with `settings` and the
+    /// user's `choices`.
+    pub fn new(
+        controls: ThinkingControls,
+        settings: Option<&ModelSettings>,
+        choices: &ReplyChoices,
+    ) -> Self {
+        let longest_reply = settings
+            .filter(|settings| controls.can_be_ended && settings.reasons)
+            .map(|settings| settings.reply_tokens(choices));
+        let limits = longest_reply.map(|reply| {
+            [
+                ReasoningLimit::Short,
+                ReasoningLimit::Medium,
+                ReasoningLimit::Long,
+            ]
+            .map(|limit| ReasoningLimitChoiceView {
+                limit: limit.into(),
+                tokens: limit.tokens(reply),
+            })
+        });
         Self {
             can_be_turned_off: controls.can_be_turned_off,
             can_be_ended: controls.can_be_ended,
+            efforts: controls.efforts.into_iter().map(Into::into).collect(),
+            limits: limits.into_iter().flatten().collect(),
+        }
+    }
+}
+
+impl From<ThinkingChoice> for ThinkingChoiceView {
+    fn from(choice: ThinkingChoice) -> Self {
+        Self {
+            enabled: choice.enabled,
+            effort: choice.effort.into(),
+            limit: choice.limit.into(),
+        }
+    }
+}
+
+impl From<ThinkingChoiceView> for ThinkingChoice {
+    fn from(choice: ThinkingChoiceView) -> Self {
+        Self {
+            enabled: choice.enabled,
+            effort: match choice.effort {
+                ReasoningEffortView::Low => ReasoningEffort::Low,
+                ReasoningEffortView::Medium => ReasoningEffort::Medium,
+                ReasoningEffortView::High => ReasoningEffort::High,
+            },
+            limit: match choice.limit {
+                ReasoningLimitView::Short => ReasoningLimit::Short,
+                ReasoningLimitView::Medium => ReasoningLimit::Medium,
+                ReasoningLimitView::Long => ReasoningLimit::Long,
+            },
+        }
+    }
+}
+
+impl From<ReasoningEffort> for ReasoningEffortView {
+    fn from(effort: ReasoningEffort) -> Self {
+        match effort {
+            ReasoningEffort::Low => Self::Low,
+            ReasoningEffort::Medium => Self::Medium,
+            ReasoningEffort::High => Self::High,
+        }
+    }
+}
+
+impl From<ReasoningLimit> for ReasoningLimitView {
+    fn from(limit: ReasoningLimit) -> Self {
+        match limit {
+            ReasoningLimit::Short => Self::Short,
+            ReasoningLimit::Medium => Self::Medium,
+            ReasoningLimit::Long => Self::Long,
         }
     }
 }
@@ -2034,7 +2156,11 @@ mod tests {
             id: "67e55044-10b1-426f-9247-bb680e5fe0c8".to_owned(),
             title: None,
             state: GenerationStateView::Generating,
-            thinking: false,
+            thinking: ThinkingChoiceView {
+                enabled: false,
+                effort: ReasoningEffortView::High,
+                limit: ReasoningLimitView::Long,
+            },
             messages: vec![
                 MessageView {
                     reasoning: Some("A story.".to_owned()),
@@ -2068,7 +2194,7 @@ mod tests {
                 "id": "67e55044-10b1-426f-9247-bb680e5fe0c8",
                 "title": null,
                 "state": "generating",
-                "thinking": false,
+                "thinking": { "enabled": false, "effort": "high", "limit": "long" },
                 "messages": [
                     {
                         "role": "assistant",
@@ -2088,7 +2214,12 @@ mod tests {
     fn a_view_carries_the_reasoning_the_limit_met_and_the_choice_to_think() {
         let now = Timestamp::from_unix_millis(1_000);
         let mut conversation = Conversation::new(some_id(), now);
-        conversation.set_thinking(false);
+        let chosen = ThinkingChoice {
+            enabled: false,
+            effort: ReasoningEffort::Medium,
+            limit: ReasoningLimit::Short,
+        };
+        conversation.set_thinking(chosen);
         conversation.add_user_message("Hi", now).unwrap();
         conversation.start_reply().unwrap();
         let cut = Reply {
@@ -2101,7 +2232,7 @@ mod tests {
 
         let view = ConversationView::new(&conversation, GenerationState::Idle);
 
-        assert!(!view.thinking);
+        assert_eq!(ThinkingChoice::from(view.thinking), chosen);
         assert_eq!(
             view.messages[1],
             MessageView {
@@ -2125,12 +2256,49 @@ mod tests {
         );
         let controls = ThinkingControls {
             can_be_turned_off: true,
-            can_be_ended: false,
+            can_be_ended: true,
+            efforts: vec![ReasoningEffort::Low, ReasoningEffort::High],
+        };
+        let settings = ModelSettings {
+            context_tokens: 65_536,
+            trained_tokens: None,
+            reasons: true,
+            sampling: Vec::new(),
+        };
+        let view = |controls: &ThinkingControls, settings: &ModelSettings| {
+            let choices = ReplyChoices::default();
+            let view = ThinkingControlsView::new(controls.clone(), Some(settings), &choices);
+            serde_json::to_value(view).unwrap()
         };
         assert_eq!(
-            serde_json::to_value(ThinkingControlsView::from(controls)).unwrap(),
-            serde_json::json!({ "canBeTurnedOff": true, "canBeEnded": false })
+            view(&controls, &settings),
+            serde_json::json!({
+                "canBeTurnedOff": true,
+                "canBeEnded": true,
+                "efforts": ["low", "high"],
+                "limits": [
+                    { "limit": "short", "tokens": 1024 },
+                    { "limit": "medium", "tokens": 2048 },
+                    { "limit": "long", "tokens": 4096 },
+                ],
+            })
         );
+
+        // No length to choose for a model that does not think, or that cannot
+        // be ended.
+        let never_ended = ThinkingControls {
+            can_be_ended: false,
+            ..controls.clone()
+        };
+        let plain = ModelSettings {
+            reasons: false,
+            ..settings.clone()
+        };
+        assert_eq!(
+            view(&never_ended, &settings)["limits"],
+            serde_json::json!([])
+        );
+        assert_eq!(view(&controls, &plain)["limits"], serde_json::json!([]));
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! What the server says of itself once its model is loaded (`/props`): the
-//! window it opened and the sampling it uses when a request chooses none.
+//! window it opened, the sampling it uses when a request chooses none, and
+//! the levels of effort its model knows.
 
-use libria_domain::{SamplingSetting, SamplingValue, SettingSource};
+use libria_domain::{ReasoningEffort, SamplingSetting, SamplingValue, SettingSource};
 use serde_json::Value;
 
 /// The sampling settings LibrIA shows, as the server names them, in the
@@ -46,6 +47,40 @@ pub(crate) fn sampling_in(
     values.collect()
 }
 
+/// A level of reasoning effort a model knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KnownEffort {
+    pub(crate) effort: ReasoningEffort,
+    /// What the server and the model's chat template call it.
+    pub(crate) name: &'static str,
+}
+
+/// The names each level goes by, the first one known being used: Qwen3.8 has
+/// no "high", and calls its hardest level "xhigh".
+const EFFORT_NAMES: [(ReasoningEffort, &[&str]); 3] = [
+    (ReasoningEffort::Low, &["low"]),
+    (ReasoningEffort::Medium, &["medium"]),
+    (ReasoningEffort::High, &["high", "xhigh"]),
+];
+
+/// The levels of reasoning effort the server found in the model's chat
+/// template, the easiest first. Only those LibrIA offers: a template may know
+/// others, such as "none" or "max".
+pub(crate) fn efforts_in(properties: &Value) -> Vec<KnownEffort> {
+    let found = properties
+        .get("chat_template_caps")
+        .and_then(|caps| caps.get("reasoning_effort_levels"))
+        .and_then(Value::as_array);
+    let is_known = |name: &&str| found.is_some_and(|levels| levels.iter().any(|it| it == name));
+    EFFORT_NAMES
+        .into_iter()
+        .filter_map(|(effort, names)| {
+            let name = names.iter().copied().find(is_known)?;
+            Some(KnownEffort { effort, name })
+        })
+        .collect()
+}
+
 fn generation_settings(properties: &Value) -> Option<&Value> {
     properties.get("default_generation_settings")
 }
@@ -61,6 +96,7 @@ mod tests {
         for properties in [json!({}), json!({ "default_generation_settings": {} })] {
             assert_eq!(context_size_in(&properties), None);
             assert_eq!(sampling_in(&properties, &[]), []);
+            assert_eq!(efforts_in(&properties), []);
         }
     }
 

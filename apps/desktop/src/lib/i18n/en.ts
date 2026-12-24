@@ -4,6 +4,8 @@ import type {
   ModelFormat,
   ModelWarning,
   ReasonCode,
+  ReasoningEffort,
+  ReasoningLimit,
   SamplingSetting,
   SettingSource,
   StartupProblemKind,
@@ -218,6 +220,22 @@ export const en = {
     thinkingFor: (seconds: number) => `Thinking… ${seconds} s`,
     /** What the model thought before it answered; also the switch that turns it off. */
     reasoning: 'Reasoning',
+    /** Names the menu of the levels of effort, for screen readers. */
+    effort: 'Reasoning effort',
+    effortHint: 'A higher effort can answer hard questions better, but takes longer.',
+    efforts: {
+      low: 'Low effort',
+      medium: 'Medium effort',
+      high: 'High effort',
+    } satisfies Record<ReasoningEffort, string>,
+    /** Names the menu of how long the model may think, for screen readers. */
+    limit: 'Longest reasoning',
+    limitHint: (tokens: string) => `The model must answer after ${tokens} tokens of reasoning.`,
+    limits: {
+      short: 'Short time',
+      medium: 'Medium time',
+      long: 'Long time',
+    } satisfies Record<ReasoningLimit, string>,
     skipToAnswer: 'Skip to the answer',
     interrupted: 'Stopped before the end',
     cutByLength: (tokens: string) => `Cut: maximum length reached (${tokens} tokens).`,
@@ -232,6 +250,8 @@ export const en = {
     noReply: 'No reply.',
     /** Asks for the reply again, without sending the message again. */
     retry: 'Try again',
+    emptyWithLittleEffort:
+      'The model stopped without answering. Choose a higher reasoning effort, then try again; if it keeps happening, choose a larger or less compressed model.',
     emptyWithoutThinking:
       'The model stopped without answering. Turn reasoning on, then try again; if it keeps happening, choose a larger or less compressed model.',
     message: 'Message',

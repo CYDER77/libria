@@ -274,7 +274,7 @@ impl InferenceEngine for FakeEngine {
     }
 
     fn thinking_controls(&self) -> ThinkingControls {
-        self.thinking_controls
+        self.thinking_controls.clone()
     }
 
     /// Those of its context window; none without one.
@@ -332,7 +332,7 @@ impl InferenceEngine for FakeEngine {
         let answering = messages
             .last()
             .is_some_and(|last| last.role() == Role::Assistant && !last.text().is_empty());
-        let told_not_to = !params.thinking && self.thinking_controls.can_be_turned_off;
+        let told_not_to = !params.thinking.enabled && self.thinking_controls.can_be_turned_off;
         let thinks = !answering && !told_not_to;
         let reasoning = self.reasoning.iter().filter(|_| thinks).cloned();
         let reasoning = reasoning.map(|chunk| (ReplyPart::Reasoning, chunk));
@@ -445,6 +445,7 @@ mod tests {
         let controls = ThinkingControls {
             can_be_turned_off: true,
             can_be_ended: true,
+            efforts: Vec::new(),
         };
         let mut engine = FakeEngine::replying(&["42", "."]).thinking(&["Hmm. "; 50], controls);
 

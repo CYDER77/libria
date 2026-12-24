@@ -1,15 +1,14 @@
-use libria_domain::ConversationId;
+use libria_domain::{ConversationId, ThinkingChoice};
 
 use crate::ApplicationError;
 use crate::ports::ConversationRepository;
 
-/// Use case: the user lets the model think before its next replies in a
-/// conversation, or tells it not to. A reply being written goes on as it
-/// began.
+/// Use case: the user chooses how the model thinks before its next replies in
+/// a conversation. A reply being written goes on as it began.
 pub fn set_thinking(
     repository: &mut dyn ConversationRepository,
     id: ConversationId,
-    thinking: bool,
+    thinking: ThinkingChoice,
 ) -> Result<(), ApplicationError> {
     let mut conversation = repository.load(id)?;
     conversation.set_thinking(thinking);
@@ -19,7 +18,7 @@ pub fn set_thinking(
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::{Conversation, Timestamp};
+    use libria_domain::{Conversation, ReasoningEffort, Timestamp};
     use uuid::Uuid;
 
     use super::*;
@@ -36,18 +35,23 @@ mod tests {
         let now = Timestamp::from_unix_millis(1_000);
         repository.save(&Conversation::new(some_id(), now)).unwrap();
 
-        set_thinking(&mut repository, some_id(), false).unwrap();
-        let turned_off = repository.load(some_id()).unwrap();
-        set_thinking(&mut repository, some_id(), true).unwrap();
+        let chosen = ThinkingChoice {
+            effort: ReasoningEffort::High,
+            ..ThinkingChoice::default()
+        };
+        set_thinking(&mut repository, some_id(), chosen).unwrap();
 
-        assert!(!turned_off.thinking());
-        assert!(repository.load(some_id()).unwrap().thinking());
+        assert_eq!(repository.load(some_id()).unwrap().thinking(), chosen);
     }
 
     #[test]
     fn an_unknown_conversation_is_not_found() {
         assert_eq!(
-            set_thinking(&mut FakeConversationRepository::default(), some_id(), false),
+            set_thinking(
+                &mut FakeConversationRepository::default(),
+                some_id(),
+                ThinkingChoice::default()
+            ),
             Err(ApplicationError::Repository(RepositoryError::NotFound))
         );
     }

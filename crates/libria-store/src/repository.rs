@@ -2,7 +2,8 @@ use std::path::Path;
 
 use libria_application::ports::{ConversationRepository, ConversationSummary, RepositoryError};
 use libria_domain::{
-    Conversation, ConversationId, ConversationParts, Interruption, Message, Role, Timestamp, Title,
+    Conversation, ConversationId, ConversationParts, Interruption, Message, ReasoningEffort,
+    ReasoningLimit, Role, ThinkingChoice, Timestamp, Title,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use uuid::Uuid;
@@ -45,15 +46,18 @@ impl SqliteConversationRepository {
         let id = id_text(parts.id);
         transaction.execute(
             "INSERT INTO conversations \
-                 (id, title, created_at, updated_at, last_model_name, system_prompt, thinking) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                 (id, title, created_at, updated_at, last_model_name, system_prompt, thinking, \
+                  reasoning_effort, reasoning_limit) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
              ON CONFLICT (id) DO UPDATE SET \
                  title = excluded.title, \
                  created_at = excluded.created_at, \
                  updated_at = excluded.updated_at, \
                  last_model_name = excluded.last_model_name, \
                  system_prompt = excluded.system_prompt, \
-                 thinking = excluded.thinking",
+                 thinking = excluded.thinking, \
+                 reasoning_effort = excluded.reasoning_effort, \
+                 reasoning_limit = excluded.reasoning_limit",
             params![
                 id,
                 parts.title.as_ref().map(Title::as_str),
@@ -61,7 +65,9 @@ impl SqliteConversationRepository {
                 parts.updated_at.as_unix_millis(),
                 parts.last_model_name,
                 parts.system_prompt,
-                parts.thinking,
+                parts.thinking.enabled,
+                effort_name(parts.thinking.effort),
+                limit_name(parts.thinking.limit),
             ],
         )?;
         replace_messages(&transaction, &id, &parts.messages)?;
@@ -78,7 +84,8 @@ impl SqliteConversationRepository {
         let id_text = id_text(id);
         let Some(row) = transaction
             .query_row(
-                "SELECT title, created_at, updated_at, last_model_name, system_prompt, thinking \
+                "SELECT title, created_at, updated_at, last_model_name, system_prompt, thinking, \
+                        reasoning_effort, reasoning_limit \
                  FROM conversations WHERE id = ?1",
                 [&id_text],
                 ConversationRow::read,
@@ -210,6 +217,8 @@ struct ConversationRow {
     last_model_name: Option<String>,
     system_prompt: Option<String>,
     thinking: bool,
+    reasoning_effort: String,
+    reasoning_limit: String,
 }
 
 impl ConversationRow {
@@ -222,6 +231,8 @@ impl ConversationRow {
             last_model_name: row.get(3)?,
             system_prompt: row.get(4)?,
             thinking: row.get(5)?,
+            reasoning_effort: row.get(6)?,
+            reasoning_limit: row.get(7)?,
         })
     }
 
@@ -240,7 +251,11 @@ impl ConversationRow {
             last_model_name: self.last_model_name,
             system_prompt: self.system_prompt,
             messages,
-            thinking: self.thinking,
+            thinking: ThinkingChoice {
+                enabled: self.thinking,
+                effort: effort_from_name(&self.reasoning_effort)?,
+                limit: limit_from_name(&self.reasoning_limit)?,
+            },
         };
         Ok(Conversation::restore(parts)?)
     }
@@ -272,6 +287,42 @@ fn role_from_name(name: &str) -> Result<Role, StoreError> {
         "user" => Ok(Role::User),
         "assistant" => Ok(Role::Assistant),
         other => Err(StoreError::UnknownRole(other.to_owned())),
+    }
+}
+
+/// How the effort asked of a model that thinks is stored.
+fn effort_name(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium => "medium",
+        ReasoningEffort::High => "high",
+    }
+}
+
+fn effort_from_name(name: &str) -> Result<ReasoningEffort, StoreError> {
+    match name {
+        "low" => Ok(ReasoningEffort::Low),
+        "medium" => Ok(ReasoningEffort::Medium),
+        "high" => Ok(ReasoningEffort::High),
+        other => Err(StoreError::UnknownThinking(other.to_owned())),
+    }
+}
+
+/// How the longest reasoning allowed is stored.
+fn limit_name(limit: ReasoningLimit) -> &'static str {
+    match limit {
+        ReasoningLimit::Short => "short",
+        ReasoningLimit::Medium => "medium",
+        ReasoningLimit::Long => "long",
+    }
+}
+
+fn limit_from_name(name: &str) -> Result<ReasoningLimit, StoreError> {
+    match name {
+        "short" => Ok(ReasoningLimit::Short),
+        "medium" => Ok(ReasoningLimit::Medium),
+        "long" => Ok(ReasoningLimit::Long),
+        other => Err(StoreError::UnknownThinking(other.to_owned())),
     }
 }
 
@@ -312,6 +363,20 @@ mod tests {
         for role in [Role::System, Role::User, Role::Assistant] {
             assert_eq!(role_from_name(role_name(role)).unwrap(), role);
         }
+    }
+
+    #[test]
+    fn each_way_of_thinking_is_read_back_from_its_stored_name() {
+        use {ReasoningEffort as Effort, ReasoningLimit as Limit};
+
+        for effort in [Effort::Low, Effort::Medium, Effort::High] {
+            assert_eq!(effort_from_name(effort_name(effort)).unwrap(), effort);
+        }
+        for limit in [Limit::Short, Limit::Medium, Limit::Long] {
+            assert_eq!(limit_from_name(limit_name(limit)).unwrap(), limit);
+        }
+        assert!(effort_from_name("endless").is_err());
+        assert!(limit_from_name("endless").is_err());
     }
 
     #[test]

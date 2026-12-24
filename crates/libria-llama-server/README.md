@@ -86,14 +86,26 @@ against someone who can change both the folder and the app.
     the context window after it; otherwise the answers go alone;
   - whether it obeys `enable_thinking`: only then can the user turn the
     reasoning off.
-- **A budget** (`reasoning_budget_tokens`, in each request: half of its
-  `max_tokens`) ends the
+
+  `/props` tells a third, the levels of effort the template knows. Of low,
+  medium and high (or `xhigh`, for a model without `high`), the nearest to the
+  user's choice goes with each request (`reasoning_effort`), as a part of the
+  prompt; nothing is asked of a
+  template that knows none of them, or of a model told not to think.
+- **A budget** (`reasoning_budget_tokens`, in each request: the length the
+  user chose, never more than half of its `max_tokens`) ends the
   reasoning, so that the answer keeps room; so does the user, through
   `/v1/chat/completions/control`. The server then adds a sentence that
   tells the model to answer (`END_OF_REASONING`): without it, Qwen3.8-27B in
   1 bit went on thinking in its answer, 2 times out of 12, and none of 8
   with it. **Not for the harmony format** (gpt-oss), told by its
   `<|channel|>` mark: the pinned build then breaks some replies, a
+  workaround to try again with each build.
+- **Muse Glimmer and Muse Spark** do not mark their reasoning by tags but by
+  who each part of the reply is for, and the pinned build does not tell its
+  sampler so: it then answers `{"success": true}` when asked to end the
+  reasoning, and does nothing. LibrIA gives it the marks with each request
+  (`reasoning_budget_start_tag`, `reasoning_budget_end_tags`), another
   workaround to try again with each build.
 - **Why a reply ended:** the server says `length` for both limits. When it
   wrote fewer tokens than `max_tokens`, the context window was full.
@@ -178,8 +190,8 @@ much of the model fits there. The measures are in
   it is not, and the model `LIBRIA_TEST_MODEL` names. `LIBRIA_ENGINE=cpu`
   picks another variant than the usual one.
 - `just test-thinking`: the rules of a model that thinks, with the one
-  `LIBRIA_TEST_THINKING_MODEL` names. Run with Qwen3.8-27B, gpt-oss-20b and
-  Inkling-2-Mini.
+  `LIBRIA_TEST_THINKING_MODEL` names. Run with Qwen3.8-27B, gpt-oss-20b,
+  Inkling-2-Mini and Muse-Glimmer-1.5-30B.
 - The Windows code: `cargo check --target x86_64-pc-windows-gnu -p
   libria-llama-server --tests`, after `rustup target add
   x86_64-pc-windows-gnu`.

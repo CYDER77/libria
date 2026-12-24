@@ -18,7 +18,7 @@ use libria_desktop::{
     ChatWorker, InterruptionView, MessageView, RoleView, WorkerEvents, WorkerPorts, engines,
     server_program,
 };
-use libria_domain::ConversationId;
+use libria_domain::{ConversationId, ThinkingChoice};
 use libria_llama_server::LlamaServerDescription;
 use libria_store::SqliteModelLibrary;
 use tempfile::TempDir;
@@ -50,7 +50,9 @@ fn loaded_worker() -> (ChatWorker, ConversationId, TempDir) {
     let worker = ChatWorker::spawn(ports, WorkerEvents::default()).unwrap();
     worker.import_model(path.clone()).unwrap();
     worker.load_model(path).unwrap();
-    let created = worker.create_conversation(true).unwrap();
+    let created = worker
+        .create_conversation(ThinkingChoice::default())
+        .unwrap();
     let id = ConversationId::from_uuid(Uuid::parse_str(&created.id).unwrap());
     (worker, id, folder)
 }

@@ -182,7 +182,16 @@ describe('chatting', () => {
 
 describe('chatting with a model that thinks', () => {
   beforeEach(async () => {
-    backend.thinkingControls = { canBeTurnedOff: true, canBeEnded: true }
+    backend.thinkingControls = {
+      canBeTurnedOff: true,
+      canBeEnded: true,
+      efforts: ['low', 'medium', 'high'],
+      limits: [
+        { limit: 'short', tokens: 1_024 },
+        { limit: 'medium', tokens: 2_048 },
+        { limit: 'long', tokens: 4_096 },
+      ],
+    }
     renderApp()
     await loadModel()
   })
@@ -207,8 +216,25 @@ describe('chatting with a model that thinks', () => {
     await userEvent.click(screen.getByRole('switch', { name: en.chat.reasoning }))
     await send('17 × 23 ?')
 
-    expect(backend.conversation().thinking).toBe(false)
+    expect(backend.conversation().thinking.enabled).toBe(false)
     expect(screen.getByRole('switch', { name: en.chat.reasoning })).toHaveProperty('checked', false)
+  })
+
+  it('keeps the effort and the length chosen with the conversation', async () => {
+    const choose = (name: string, option: string) =>
+      userEvent.selectOptions(screen.getByRole('combobox', { name }), option)
+    await send('17 × 23 ?')
+    backend.emit('391')
+    backend.finishReply()
+    await choose(en.chat.effort, en.chat.efforts.high)
+    await choose(en.chat.limit, en.chat.limits.short)
+
+    expect(backend.conversation().thinking).toEqual({
+      enabled: true,
+      effort: 'high',
+      limit: 'short',
+    })
+    expect(screen.getByRole('combobox', { name: en.chat.effort })).toHaveProperty('value', 'high')
   })
 
   it('says what to do about an empty reply, and asks for it again', async () => {
@@ -220,6 +246,11 @@ describe('chatting with a model that thinks', () => {
 
     // As advised, the reasoning is turned on first.
     await userEvent.click(screen.getByRole('switch', { name: en.chat.reasoning }))
+    expect(alert.textContent).toContain(en.chat.emptyWithLittleEffort)
+    await userEvent.selectOptions(
+      screen.getByRole('combobox', { name: en.chat.effort }),
+      en.chat.efforts.high,
+    )
     expect(alert.textContent).toContain(en.errors.empty_reply)
     await userEvent.click(await screen.findByRole('button', { name: en.chat.retry }))
     backend.emit('Hi!')

@@ -22,7 +22,8 @@ use libria_application::ports::{
 };
 use libria_domain::{
     GenerationParams, Interruption, MaxTokens, Message, ModelDescriptor, ModelFormat, Reason,
-    Reply, ReplyPart, Role, SamplingSetting, SettingSource, Temperature,
+    ReasoningEffort, ReasoningLimit, Reply, ReplyPart, Role, SamplingSetting, SettingSource,
+    Temperature, ThinkingChoice,
 };
 use libria_gguf::test_support::GgufBytes;
 use libria_llama_server::{LlamaServerEngine, LlamaServerSettings};
@@ -852,6 +853,66 @@ fn an_earlier_reasoning_is_left_out_when_the_reply_would_lack_room() {
     assert_eq!(reasoning_sent(16_377), Value::Null);
 }
 
+/// The settings of a reply where the model thinks as `thinking` says.
+fn thinking_as(thinking: ThinkingChoice) -> GenerationParams {
+    GenerationParams {
+        thinking,
+        max_tokens: MaxTokens::new(16_384).unwrap(),
+        ..GenerationParams::default()
+    }
+}
+
+#[test]
+fn a_model_that_knows_levels_of_effort_is_asked_for_the_nearest_to_the_user_s() {
+    use ReasoningEffort::{High, Low, Medium};
+    let levels = |known: &[&str]| json!({ "effort_levels": known });
+    let muse = levels(&["low", "medium", "high", "xhigh"]);
+    // Its hardest level has another name.
+    let qwen = levels(&["low", "medium", "xhigh"]);
+    let two_levels = levels(&["none", "high", "max"]);
+
+    for (script, efforts, asked) in [
+        (&muse, vec![Low, Medium, High], ["low", "medium", "high"]),
+        (&qwen, vec![Low, Medium, High], ["low", "medium", "xhigh"]),
+        (&two_levels, vec![High], ["high", "high", "high"]),
+    ] {
+        let install = FakeInstall::new();
+        let (mut engine, model) = thinker(&install, script.clone());
+
+        assert_eq!(engine.thinking_controls().efforts, efforts);
+        for (effort, sent) in [Low, Medium, High].into_iter().zip(asked) {
+            let params = thinking_as(ThinkingChoice {
+                effort,
+                ..ThinkingChoice::default()
+            });
+            let body = request_for((&mut engine, &model), &question("Hi"), params);
+            assert_eq!(body["reasoning_effort"], sent);
+        }
+    }
+}
+
+#[test]
+fn no_effort_is_asked_of_a_model_that_knows_none_or_must_not_think() {
+    let install = FakeInstall::new();
+    let (mut engine, model) = thinker(&install, json!({}));
+    let body = request_for(
+        (&mut engine, &model),
+        &question("Hi"),
+        GenerationParams::default(),
+    );
+    assert_eq!(body.get("reasoning_effort"), None);
+
+    let install = FakeInstall::new();
+    let both = json!({ "effort_levels": ["low", "high"], "obeys_thinking": true });
+    let (mut engine, model) = thinker(&install, both);
+    let at_once = thinking_as(ThinkingChoice {
+        enabled: false,
+        ..ThinkingChoice::default()
+    });
+    let body = request_for((&mut engine, &model), &question("Hi"), at_once);
+    assert_eq!(body.get("reasoning_effort"), None);
+}
+
 #[test]
 fn a_model_that_can_be_told_not_to_think_is_told_what_the_user_chose() {
     let install = FakeInstall::new();
@@ -859,10 +920,10 @@ fn a_model_that_can_be_told_not_to_think_is_told_what_the_user_chose() {
 
     assert!(engine.thinking_controls().can_be_turned_off);
     for thinking in [true, false] {
-        let params = GenerationParams {
-            thinking,
-            ..GenerationParams::default()
-        };
+        let params = thinking_as(ThinkingChoice {
+            enabled: thinking,
+            ..ThinkingChoice::default()
+        });
         let body = request_for((&mut engine, &model), &question("Hi"), params);
         assert_eq!(
             body["chat_template_kwargs"],
@@ -879,10 +940,10 @@ fn a_model_that_cannot_be_told_not_to_think_is_told_nothing() {
         let (mut engine, model) = thinker(&install, script);
 
         assert!(!engine.thinking_controls().can_be_turned_off);
-        let params = GenerationParams {
-            thinking: false,
-            ..GenerationParams::default()
-        };
+        let params = thinking_as(ThinkingChoice {
+            enabled: false,
+            ..ThinkingChoice::default()
+        });
         let body = request_for((&mut engine, &model), &question("Hi"), params);
         assert_eq!(body.get("chat_template_kwargs"), None);
     }
@@ -918,16 +979,23 @@ fn a_model_asked_to_end_its_reasoning_is_asked_once_and_answers() {
 }
 
 #[test]
-fn the_reasoning_gets_half_the_reply_so_that_the_answer_keeps_room() {
+fn the_reasoning_ends_where_the_user_said_and_leaves_the_answer_room() {
     let install = FakeInstall::new();
     let (mut engine, model) = thinker(&install, json!({}));
-    let at_most = |max_tokens: u32| GenerationParams {
-        max_tokens: MaxTokens::new(max_tokens).unwrap(),
-        ..GenerationParams::default()
-    };
 
-    for (max_tokens, budget) in [(8_192, 4_096), (300, 150), (1, 0)] {
-        let params = at_most(max_tokens);
+    for (limit, max_tokens, budget) in [
+        (ReasoningLimit::Short, 8_192, 1_024),
+        (ReasoningLimit::Long, 8_192, 4_096),
+        (ReasoningLimit::Long, 300, 150),
+        (ReasoningLimit::Short, 1, 0),
+    ] {
+        let params = GenerationParams {
+            max_tokens: MaxTokens::new(max_tokens).unwrap(),
+            ..thinking_as(ThinkingChoice {
+                limit,
+                ..ThinkingChoice::default()
+            })
+        };
         let body = request_for((&mut engine, &model), &question("Hi"), params);
 
         assert_eq!(body["reasoning_budget_tokens"], budget);
@@ -935,6 +1003,37 @@ fn the_reasoning_gets_half_the_reply_so_that_the_answer_keeps_room() {
         let message = body["reasoning_budget_message"].as_str().unwrap();
         assert!(message.contains("answer"), "{message:?}");
     }
+}
+
+#[test]
+fn the_marks_the_server_does_not_know_of_are_told_with_the_request() {
+    // Without them the server says it ends the reasoning, and does nothing.
+    let marks_sent_for = |template: &str| {
+        let install = FakeInstall::new();
+        let model = install.model_with_template("model.gguf", template);
+        let mut engine = install.engine(LlamaServerSettings::default());
+        engine.load_model(&model.descriptor()).unwrap();
+        assert!(engine.thinking_controls().can_be_ended);
+        let params = GenerationParams::default();
+        let mut body = request_for((&mut engine, &model), &question("Hi"), params);
+        [
+            body["reasoning_budget_start_tag"].take(),
+            body["reasoning_budget_end_tags"].take(),
+        ]
+    };
+    let muse = [
+        json!(" to=self<|message|>"),
+        json!(["<|eom|><|start|>assistant to=user<|message|>"]),
+    ];
+
+    let glimmer = "to=self {{ messages }}<|eom|><atem:function_calls>";
+    let spark = "to=self {{ messages }}<|eom|> to=commentary";
+    assert_eq!(marks_sent_for(glimmer), muse);
+    assert_eq!(marks_sent_for(spark), muse);
+    assert_eq!(
+        marks_sent_for("<think>{{ messages }}</think>"),
+        [Value::Null, Value::Null]
+    );
 }
 
 #[test]

@@ -11,7 +11,7 @@ pub fn list_conversations(
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::{ConversationId, Timestamp, Title};
+    use libria_domain::{ConversationId, ThinkingChoice, Timestamp, Title};
 
     use super::*;
     use crate::fakes::{FakeClock, FakeConversationRepository, FakeIdGenerator, FakeReplyListener};
@@ -38,7 +38,8 @@ mod tests {
         for &time in times {
             clock.set(at(time));
             let conversation =
-                create_conversation(&mut repository, &clock, &mut ids, true).unwrap();
+                create_conversation(&mut repository, &clock, &mut ids, ThinkingChoice::default())
+                    .unwrap();
             created.push(conversation.id());
         }
         Setup {

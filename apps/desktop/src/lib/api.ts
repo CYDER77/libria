@@ -363,7 +363,34 @@ export interface ThinkingControls {
   canBeTurnedOff: boolean
   /** Whether it can be asked to stop thinking and answer. */
   canBeEnded: boolean
+  /** The levels of effort it knows, the easiest first. */
+  efforts: ReasoningEffort[]
+  /** How long it can be let to think, the shortest first. */
+  limits: ReasoningLimitChoice[]
 }
+
+/** How hard a model thinks before it answers. Mirrors `ReasoningEffortView`. */
+export type ReasoningEffort = 'low' | 'medium' | 'high'
+
+/** How long a model may think before it must answer. Mirrors `ReasoningLimitView`. */
+export type ReasoningLimit = 'short' | 'medium' | 'long'
+
+/** One length of reasoning to choose, and the most tokens it is. Mirrors `ReasoningLimitChoiceView`. */
+export interface ReasoningLimitChoice {
+  limit: ReasoningLimit
+  tokens: number
+}
+
+/** How the model thinks in a conversation: the user's choice. Mirrors `ThinkingChoiceView`. */
+export interface ThinkingChoice {
+  /** Whether it thinks before it answers. */
+  enabled: boolean
+  effort: ReasoningEffort
+  limit: ReasoningLimit
+}
+
+/** What a new conversation starts with. Mirrors `ThinkingChoice::default` of the domain. */
+export const USUAL_THINKING: ThinkingChoice = { enabled: true, effort: 'low', limit: 'medium' }
 
 /** A model just loaded: what can be asked of it, and what it runs with. Mirrors `LoadedModelView`. */
 export interface LoadedModel {
@@ -425,8 +452,8 @@ export interface ConversationView {
   /** Null until it has one. */
   title: string | null
   state: GenerationState
-  /** Whether the model may think before its next replies here. */
-  thinking: boolean
+  /** How the model thinks before its next replies here. */
+  thinking: ThinkingChoice
   messages: MessageView[]
 }
 
@@ -602,8 +629,8 @@ export function cancelDownload(repository: string, file: string): Promise<void> 
   return invoke('cancel_download', { repository, file })
 }
 
-/** Starts a new, empty conversation, where the model thinks before it answers if `thinking`. */
-export function createConversation(thinking: boolean): Promise<ConversationView> {
+/** Starts a new, empty conversation, where the model thinks before it answers as `thinking` says. */
+export function createConversation(thinking: ThinkingChoice): Promise<ConversationView> {
   return invoke('create_conversation', { thinking })
 }
 
@@ -669,8 +696,8 @@ export function endReasoning(conversationId: string): Promise<void> {
   return invoke('end_reasoning', { conversationId })
 }
 
-/** Lets the model think before its next replies in the conversation, or tells it not to. */
-export function setThinking(conversationId: string, thinking: boolean): Promise<void> {
+/** Changes how the model thinks before its next replies in the conversation. */
+export function setThinking(conversationId: string, thinking: ThinkingChoice): Promise<void> {
   return invoke('set_thinking', { conversationId, thinking })
 }
 

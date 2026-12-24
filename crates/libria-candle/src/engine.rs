@@ -136,6 +136,7 @@ impl InferenceEngine for CandleEngine {
                 .as_ref()
                 .is_some_and(|loaded| loaded.template.obeys_thinking()),
             can_be_ended: false,
+            efforts: Vec::new(),
         }
     }
 
@@ -434,7 +435,7 @@ impl LoadedModel {
     ) -> Result<(Vec<u32>, ReplyStart), InferenceError> {
         let read = |with_reasoning: bool| {
             let rendering = Rendering {
-                thinking: params.thinking,
+                thinking: params.thinking.enabled,
                 with_reasoning,
             };
             let prompt = Prompt::new(&self.template, messages, rendering)?;

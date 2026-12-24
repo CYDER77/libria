@@ -75,8 +75,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   folded above it, with the seconds it lasts while the model thinks, and a
   click to read it, even live. Under the message field, a switch turns it
   off for the conversation, with a model that obeys, such as Qwen3.8. With
-  GGUF models, "Skip to the answer" cuts it short, and it stops at half the
-  longest reply, so that the answer keeps room (not with gpt-oss,
+  GGUF models, "Skip to the answer" cuts it short, and it stops at the
+  length chosen, so that the answer keeps room (not with gpt-oss,
   whose replies the pinned llama.cpp then breaks). An earlier reasoning goes back to the model only if its template reads it, and while
   there is room for a full reply.
 - A reply cut by a limit says which: its length, with a
@@ -86,8 +86,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed, or only thought) says so, with a button to try again: the message
   is not sent twice, and the button is still there after a restart. The
   error of an empty reply says what to do, and advises to turn the reasoning
-  on when it is off: heavily compressed models often write nothing without
-  it.
+  on when it is off, or to choose a higher effort: heavily compressed models
+  often write nothing without it.
 - The conversations' file gains a migration: a reply's reasoning, why it was
   cut, and each conversation's choice to let the model think. The reasoning
   of older replies, kept between `<think>` tags, moves out of their text.
@@ -98,6 +98,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   DeepSeek-R1-Distill-Qwen-1.5B works. Each model is tried on a short
   prompt as it loads. A reply that meets such numbers later fails, where it
   went on with "!".
+- Beside that switch, two menus: how hard the model thinks (low, medium or
+  high effort, for the models that know levels, such as Muse Glimmer 1.5 and
+  gpt-oss) and how long at most (1,024, 2,048 or 4,096 tokens, never more
+  than half the longest reply). Each conversation keeps its own. The effort
+  is low by default: left to itself, Muse Glimmer 1.5 thinks as hard as it
+  can, 75 s before it answers a simple question, and 9 s with a low effort.
+- "Skip to the answer" and the longest reasoning work with Muse Glimmer and
+  Muse Spark: the pinned llama.cpp said that it ended their reasoning and did
+  nothing (a workaround, ADR 0002).
+- The conversations' file gains a migration: the effort and the length of the
+  reasoning. Older conversations get a low effort and a medium length.
 - `just test-thinking`: the rules of a model that thinks, on real ones.
 - Each model gets the context window it was trained for, shortened only to
   leave a tenth of the computer's memory free (1 GiB at least), in place of
@@ -138,6 +149,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gains `conversation_memory`.
 - In the desktop app: `load_model` resolves with `{ thinking, settings }`; new
   event `context-use`.
+- In `libria-domain`: the choice to let the model think is a `ThinkingChoice`
+  (whether, `ReasoningEffort`, `ReasoningLimit`) in place of a boolean, in
+  `Conversation`, `GenerationParams`, and the use cases and commands that take
+  it. `ThinkingControls` gains the levels of effort the model knows.
 - A model refused before the engine tries to load it leaves the one in use
   loaded, and the screen says so. GGUF files are checked before
   `llama-server` starts: their header, their tensors' types, their length

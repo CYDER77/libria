@@ -19,7 +19,7 @@ use libria_candle::{CandleEngine, CandleSettings};
 use libria_domain::{
     GenerationParams, Interruption, MaxTokens, MemoryShortage, Message, ModelDescriptor,
     ModelSettings, Reason, Reply, ReplyPart, Role, SamplingSetting, Seed, SettingSource,
-    Temperature,
+    Temperature, ThinkingChoice,
 };
 use support::{
     OutgrowsF16, TRAINED_CONTEXT, Writes, write_tiny_model, write_tiny_model_outgrowing_f16,
@@ -205,7 +205,10 @@ fn reply_to(
 fn a_model_thinks_unless_it_is_told_not_to() {
     let (_folder, mut engine) = engine_with_template(THINKER);
     let at_once = GenerationParams {
-        thinking: false,
+        thinking: ThinkingChoice {
+            enabled: false,
+            ..ThinkingChoice::default()
+        },
         ..deterministic(3)
     };
 
@@ -226,6 +229,7 @@ fn what_can_be_asked_of_the_model_is_what_its_template_obeys() {
         ThinkingControls {
             can_be_turned_off: true,
             can_be_ended: false,
+            efforts: Vec::new(),
         }
     );
     assert_eq!(plain.thinking_controls(), ThinkingControls::default());

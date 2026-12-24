@@ -1,6 +1,9 @@
 use uuid::Uuid;
 
-use crate::{DomainError, Interruption, Message, ModelDescriptor, Reply, Role, Timestamp, Title};
+use crate::{
+    DomainError, Interruption, Message, ModelDescriptor, Reply, Role, ThinkingChoice, Timestamp,
+    Title,
+};
 
 /// Identifies a conversation, stable for its whole life.
 ///
@@ -37,7 +40,7 @@ pub struct Conversation {
     last_model_name: Option<String>,
     system_prompt: Option<Message>,
     messages: Vec<Message>,
-    thinking: bool,
+    thinking: ThinkingChoice,
     reply_in_progress: Option<ReplyInProgress>,
 }
 
@@ -82,7 +85,7 @@ pub struct ConversationParts {
     /// See [`Conversation::messages`].
     pub messages: Vec<Message>,
     /// See [`Conversation::thinking`].
-    pub thinking: bool,
+    pub thinking: ThinkingChoice,
 }
 
 impl From<&Conversation> for ConversationParts {
@@ -115,7 +118,7 @@ impl Conversation {
             last_model_name: None,
             system_prompt: None,
             messages: Vec::new(),
-            thinking: true,
+            thinking: ThinkingChoice::default(),
             reply_in_progress: None,
         }
     }
@@ -217,15 +220,14 @@ impl Conversation {
         self.reply_in_progress.is_some()
     }
 
-    /// Whether the model may think before it answers. It may from the
-    /// start; only some models do, and only some of those can be told not
-    /// to.
-    pub fn thinking(&self) -> bool {
+    /// Whether, how hard and how long the model thinks before it answers.
+    /// Only some models do, and only some of those can be told how.
+    pub fn thinking(&self) -> ThinkingChoice {
         self.thinking
     }
 
-    /// Lets the model think before its next replies, or tells it not to.
-    pub fn set_thinking(&mut self, thinking: bool) {
+    /// Changes how the model thinks before its next replies.
+    pub fn set_thinking(&mut self, thinking: ThinkingChoice) {
         self.thinking = thinking;
     }
 
@@ -386,7 +388,7 @@ impl Conversation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ModelDescriptor, ModelFormat};
+    use crate::{ModelFormat, ReasoningEffort, ReasoningLimit};
 
     fn cut(reply: impl Into<Reply>, why: Interruption) -> Message {
         Message::reply(reply.into(), Some(why)).unwrap()
@@ -1029,14 +1031,19 @@ mod tests {
     }
 
     #[test]
-    fn the_model_thinks_before_it_answers_until_the_user_says_otherwise() {
+    fn the_model_thinks_a_little_until_the_user_says_otherwise() {
         let mut conversation = new_conversation();
         let at_first = conversation.thinking();
+        let chosen = ThinkingChoice {
+            enabled: false,
+            effort: ReasoningEffort::High,
+            limit: ReasoningLimit::Long,
+        };
 
-        conversation.set_thinking(false);
+        conversation.set_thinking(chosen);
 
-        assert!(at_first);
-        assert!(!conversation.thinking());
+        assert_eq!(at_first, ThinkingChoice::default());
+        assert_eq!(conversation.thinking(), chosen);
         // Not a turn of the conversation: its place in the list stays.
         assert_eq!(conversation.updated_at(), start());
         assert_eq!(

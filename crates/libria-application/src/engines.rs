@@ -308,9 +308,13 @@ mod tests {
         let controls = ThinkingControls {
             can_be_turned_off: true,
             can_be_ended: false,
+            efforts: Vec::new(),
         };
         let log = Log::default();
-        let mut registry = registry_with(&log, FakeEngine::default().thinking(&["Hmm"], controls));
+        let mut registry = registry_with(
+            &log,
+            FakeEngine::default().thinking(&["Hmm"], controls.clone()),
+        );
         assert_eq!(registry.thinking_controls(), ThinkingControls::default());
 
         registry.load_model(&safetensors("qwen")).unwrap();

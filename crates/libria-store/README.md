@@ -88,12 +88,14 @@ creates the first two, migration 2
 downloads to the last two, every model and download kept until then
 becoming a GGUF file. Migration 6 (`src/migrations/006_reasoning.sql`)
 gives replies their reasoning and what cut them, and conversations their
-choice to let the model think:
+choice to let the model think, and migration 7
+(`src/migrations/007_thinking_choice.sql`) adds how hard and how long:
 
 - `conversations`: one row per conversation: id (UUID text), title,
   creation and update times (milliseconds since the Unix epoch), name of
   the model that last replied, system prompt, and whether the model may
-  think there. Migration 1 also kept
+  think there, how hard (`low`, `medium` or `high`) and how long at most
+  (`short`, `medium` or `long`). Migration 1 also kept
   whether a reply was in progress at the time of the save; migration 2
   drops that column. A reply in progress cannot go on after a restart,
   and a conversation still marked as replying would refuse every

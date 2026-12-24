@@ -1,4 +1,6 @@
-use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelSettings, Reason, ReplyPart};
+use libria_domain::{
+    GenerationParams, Message, ModelDescriptor, ModelSettings, Reason, ReasoningEffort, ReplyPart,
+};
 
 /// What hears a reply as an engine writes it: each piece of text with the
 /// part of the reply it belongs to, never empty. Its answer says what the
@@ -36,12 +38,15 @@ pub enum StopReason {
 
 /// What can be asked of a model that thinks before it answers. The default
 /// is nothing: the model does not think, or does as it always does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ThinkingControls {
-    /// Whether [`GenerationParams::thinking`] is obeyed.
+    /// Whether [`ThinkingChoice::enabled`](libria_domain::ThinkingChoice::enabled) is obeyed.
     pub can_be_turned_off: bool,
-    /// Whether [`NextStep::EndReasoning`] is.
+    /// Whether [`NextStep::EndReasoning`] and [`ThinkingChoice::limit`](libria_domain::ThinkingChoice::limit) are.
     pub can_be_ended: bool,
+    /// The levels of [`ThinkingChoice::effort`](libria_domain::ThinkingChoice::effort) the model knows, the easiest
+    /// first; none when it knows no level.
+    pub efforts: Vec<ReasoningEffort>,
 }
 
 /// The port through which the application drives a language model,

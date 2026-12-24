@@ -11,8 +11,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use libria_domain::{
-    Conversation, ConversationId, Interruption, ModelDescriptor, ModelFormat, Reply, Timestamp,
-    Title,
+    Conversation, ConversationId, Interruption, ModelDescriptor, ModelFormat, ReasoningEffort,
+    ReasoningLimit, Reply, ThinkingChoice, Timestamp, Title,
 };
 use uuid::Uuid;
 
@@ -78,7 +78,7 @@ fn conversation(number: u128, updated_at: i64) -> Conversation {
 }
 
 /// A conversation with every part a conversation can have: a system
-/// prompt, a chosen title, the model used, thinking turned off, user
+/// prompt, a chosen title, the model used, a choice of its thinking, user
 /// messages, a completed reply with its reasoning and an interrupted one.
 fn full_conversation(number: u128) -> Conversation {
     let model =
@@ -87,7 +87,11 @@ fn full_conversation(number: u128) -> Conversation {
         Conversation::with_system_prompt(id(number), "Be brief.", at(1_000)).unwrap();
     conversation.rename(Title::new("Greetings").unwrap());
     conversation.record_model_used(&model);
-    conversation.set_thinking(false);
+    conversation.set_thinking(ThinkingChoice {
+        enabled: false,
+        effort: ReasoningEffort::High,
+        limit: ReasoningLimit::Long,
+    });
     conversation.add_user_message("Hello", at(2_000)).unwrap();
     conversation.start_reply().unwrap();
     let reply = Reply {

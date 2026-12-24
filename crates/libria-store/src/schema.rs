@@ -16,6 +16,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("migrations/004_downloads.sql"),
     include_str!("migrations/005_model_files.sql"),
     include_str!("migrations/006_reasoning.sql"),
+    include_str!("migrations/007_thinking_choice.sql"),
 ];
 
 /// Applies the `migrations` the database at `connection` lacks, all in
@@ -84,7 +85,7 @@ mod tests {
 
         migrate(&mut connection, MIGRATIONS).unwrap();
 
-        assert_eq!(version(&connection), 6);
+        assert_eq!(version(&connection), 7);
         assert_eq!(
             tables(&connection),
             [
@@ -549,6 +550,25 @@ mod tests {
     }
 
     #[test]
+    fn migration_7_has_the_model_think_a_little_in_every_conversation_kept() {
+        let mut connection = with_messages(&[]);
+
+        migrate(&mut connection, &MIGRATIONS[..7]).unwrap();
+
+        assert_eq!(
+            rows(
+                &connection,
+                "SELECT id, reasoning_effort, reasoning_limit FROM conversations"
+            ),
+            [text(&[Some("kept"), Some("low"), Some("medium")])]
+        );
+        for column in ["reasoning_effort", "reasoning_limit"] {
+            let unknown = format!("UPDATE conversations SET {column} = 'endless'");
+            assert!(connection.execute(&unknown, []).is_err(), "{column}");
+        }
+    }
+
+    #[test]
     fn migrating_twice_is_harmless() {
         let mut connection = Connection::open_in_memory().unwrap();
         migrate(&mut connection, MIGRATIONS).unwrap();
@@ -563,7 +583,7 @@ mod tests {
         let second_run = migrate(&mut connection, MIGRATIONS);
 
         assert!(second_run.is_ok(), "{second_run:?}");
-        assert_eq!(version(&connection), 6);
+        assert_eq!(version(&connection), 7);
         let count: i64 = connection
             .query_row("SELECT COUNT(*) FROM conversations", [], |row| row.get(0))
             .unwrap();

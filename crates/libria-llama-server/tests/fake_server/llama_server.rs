@@ -39,6 +39,8 @@ struct Script {
     rereads_reasoning: bool,
     /// The chat template reads `enable_thinking`.
     obeys_thinking: bool,
+    /// The levels of reasoning effort the server finds in the chat template.
+    effort_levels: Vec<String>,
     /// The server refuses to apply the chat template.
     refuses_apply_template: bool,
     /// The window it chooses when that is left to it (`--ctx-size 0`):
@@ -296,7 +298,10 @@ impl Server {
                 });
                 let sampling = self.script.sampling.clone().unwrap_or(usual);
                 let settings = json!({ "n_ctx": self.context_size, "params": sampling });
-                let properties = json!({ "default_generation_settings": settings });
+                let properties = json!({
+                    "default_generation_settings": settings,
+                    "chat_template_caps": { "reasoning_effort_levels": self.script.effort_levels },
+                });
                 respond(&mut connection, 200, &properties);
             }
             "/apply-template" if self.script.refuses_apply_template => {

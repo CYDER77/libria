@@ -18,7 +18,7 @@ use libria_application::fakes::{
 use libria_desktop::{
     ChatWorker, FormatView, RoleView, WorkerEvents, WorkerPorts, engines, server_program,
 };
-use libria_domain::ConversationId;
+use libria_domain::{ConversationId, ThinkingChoice};
 use libria_llama_server::LlamaServerDescription;
 use libria_store::SqliteModelLibrary;
 use tempfile::TempDir;
@@ -59,7 +59,9 @@ fn worker() -> (ChatWorker, TempDir) {
 
 /// Asks [`QUESTION`] in a new conversation and gives the reply.
 fn ask(worker: &ChatWorker) -> String {
-    let created = worker.create_conversation(true).unwrap();
+    let created = worker
+        .create_conversation(ThinkingChoice::default())
+        .unwrap();
     let id = ConversationId::from_uuid(Uuid::parse_str(&created.id).unwrap());
     worker
         .send_message(id, QUESTION.to_owned(), |_, _| {})

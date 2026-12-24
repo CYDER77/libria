@@ -4,6 +4,8 @@
 use libria_domain::{GenerationParams, Message, Role, Temperature, TopP};
 use serde::Serialize;
 
+use crate::template::ReasoningEnd;
+
 /// The part of a request that makes what the model reads, which the server
 /// also takes alone, to lay it out without writing a reply.
 #[derive(Debug, Serialize)]
@@ -11,8 +13,19 @@ pub(crate) struct Prompt<'conversation> {
     messages: Vec<ChatMessage<'conversation>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     chat_template_kwargs: Option<TemplateOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
     #[serde(flatten)]
     continuation: Option<Continuation>,
+}
+
+/// What the model is told of its thinking: only what its chat template reads.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ThinkingOrders {
+    /// Whether to think.
+    pub(crate) enabled: Option<bool>,
+    /// How hard, as its template names it.
+    pub(crate) effort: Option<&'static str>,
 }
 
 /// What the chat template is told.
@@ -51,12 +64,11 @@ enum ContinuedPart {
 impl<'conversation> Prompt<'conversation> {
     /// What the model reads to write the reply that follows `messages`, or
     /// to go on with the last one if it is a reply. Earlier replies come
-    /// with their reasoning if `with_reasoning`; `thinking` is for a chat
-    /// template that reads it, and `None` for the others.
+    /// with their reasoning if `with_reasoning`.
     pub(crate) fn new(
         messages: &'conversation [Message],
         with_reasoning: bool,
-        thinking: Option<bool>,
+        thinking: ThinkingOrders,
     ) -> Self {
         let continued = messages
             .last()
@@ -69,7 +81,9 @@ impl<'conversation> Prompt<'conversation> {
         Self {
             messages: messages.collect(),
             chat_template_kwargs: thinking
+                .enabled
                 .map(|enable_thinking| TemplateOptions { enable_thinking }),
+            reasoning_effort: thinking.effort,
             continuation: continued.map(continuation),
         }
     }
@@ -108,13 +122,36 @@ const END_OF_REASONING: &str = "\n\nConsidering the limited time given by the us
 
 /// How the server ends the reasoning before the model does.
 #[derive(Debug, Serialize)]
-struct ReasoningEnd {
+struct EarlyEnd {
     /// Lets it be ended while the reply is written.
     reasoning_control: bool,
-    /// The most tokens the model may think for: its reasoning counts in the
-    /// length of the reply, which could leave no room for an answer.
+    /// The most tokens the model may think for.
     reasoning_budget_tokens: u32,
     reasoning_budget_message: &'static str,
+    /// The marks around the reasoning, when the server does not know them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_budget_start_tag: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_budget_end_tags: Option<[&'static str; 1]>,
+}
+
+impl EarlyEnd {
+    /// The end of a reasoning that takes `most_tokens`, or that the user asks
+    /// for sooner; `None` when the server must not end it.
+    fn new(end: ReasoningEnd, most_tokens: u32) -> Option<Self> {
+        let marks = match end {
+            ReasoningEnd::Never => return None,
+            ReasoningEnd::KnownMarks => None,
+            ReasoningEnd::MarksToTell(marks) => Some(marks),
+        };
+        Some(Self {
+            reasoning_control: true,
+            reasoning_budget_tokens: most_tokens,
+            reasoning_budget_message: END_OF_REASONING,
+            reasoning_budget_start_tag: marks.map(|marks| marks.start),
+            reasoning_budget_end_tags: marks.map(|marks| [marks.end]),
+        })
+    }
 }
 
 /// The request, with only what LibrIA has a value for: the server fills in
@@ -132,16 +169,16 @@ struct ChatRequest<'conversation> {
     #[serde(skip_serializing_if = "Option::is_none")]
     seed: Option<u32>,
     #[serde(flatten)]
-    reasoning_end: Option<ReasoningEnd>,
+    reasoning_end: Option<EarlyEnd>,
 }
 
-/// The body that asks for the reply that follows `prompt`, streamed. If
-/// `ends_reasoning`, its reasoning can be ended, and is once it takes half
-/// the longest reply: the other half is for the answer.
+/// The body that asks for the reply that follows `prompt`, streamed. `end`
+/// is how its reasoning can be ended, which it is once it has taken all the
+/// user allows.
 pub(crate) fn chat_request(
     prompt: Prompt<'_>,
     params: GenerationParams,
-    ends_reasoning: bool,
+    end: ReasoningEnd,
 ) -> serde_json::Result<String> {
     serde_json::to_string(&ChatRequest {
         prompt,
@@ -150,11 +187,7 @@ pub(crate) fn chat_request(
         temperature: params.temperature.map(Temperature::value),
         top_p: params.top_p.map(TopP::value),
         seed: params.seed.value(),
-        reasoning_end: ends_reasoning.then(|| ReasoningEnd {
-            reasoning_control: true,
-            reasoning_budget_tokens: params.max_tokens.value() / 2,
-            reasoning_budget_message: END_OF_REASONING,
-        }),
+        reasoning_end: EarlyEnd::new(end, params.thinking.limit.tokens(params.max_tokens)),
     })
 }
 
@@ -170,8 +203,8 @@ mod tests {
     }
 
     fn body(messages: &[Message], params: GenerationParams) -> Value {
-        let prompt = Prompt::new(messages, true, None);
-        serde_json::from_str(&chat_request(prompt, params, false).unwrap()).unwrap()
+        let prompt = Prompt::new(messages, true, ThinkingOrders::default());
+        serde_json::from_str(&chat_request(prompt, params, ReasoningEnd::Never).unwrap()).unwrap()
     }
 
     #[test]

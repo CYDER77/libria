@@ -1,27 +1,31 @@
 <!--
   Where the user writes. Enter sends, Shift+Enter starts a new line; while
   the model writes, a Stop button (or Escape) replaces Send. Below, for a
-  model that obeys, whether it thinks before it answers.
+  model that obeys, how it thinks before it answers.
 -->
 <script lang="ts">
+  import type { ThinkingChoice, ThinkingControls } from '../api'
   import { i18n } from '../i18n'
+  import ThinkingOptions from './ThinkingOptions.svelte'
 
   interface Props {
     /** Whether a model is ready to read what is written. */
     enabled: boolean
     /** Whether the model is writing a reply. */
     generating: boolean
-    /** Whether the model may think before its next replies; null when it cannot be told. */
-    thinking: boolean | null
+    /** How the model thinks before its next replies. */
+    thinking: ThinkingChoice
+    /** What the model obeys of it; null without a model. */
+    controls: ThinkingControls | null
     /** Called with the text to send. */
     onSend: (text: string) => void
     /** Called to stop the reply being written. */
     onStop: () => void
-    /** Called with the user's choice to let the model think, or not. */
-    onThinking: (thinking: boolean) => void
+    /** Called with the user's choice of how the model thinks. */
+    onThinking: (thinking: ThinkingChoice) => void
   }
 
-  let { enabled, generating, thinking, onSend, onStop, onThinking }: Props = $props()
+  let { enabled, generating, thinking, controls, onSend, onStop, onThinking }: Props = $props()
 
   let text = $state('')
   let field = $state<HTMLTextAreaElement>()
@@ -108,16 +112,8 @@
     <p id="composer-hint" class="hint">
       {generating ? i18n.m.chat.hintGenerating : i18n.m.chat.hint}
     </p>
-    {#if thinking !== null}
-      <label class="thinking">
-        <input
-          type="checkbox"
-          role="switch"
-          checked={thinking}
-          onchange={(event) => onThinking(event.currentTarget.checked)}
-        />
-        {i18n.m.chat.reasoning}
-      </label>
+    {#if controls !== null}
+      <ThinkingOptions choice={thinking} {controls} onChange={onThinking} />
     {/if}
   </div>
 </form>
@@ -228,6 +224,7 @@
 
   .below {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 1rem;
@@ -239,45 +236,8 @@
   }
 
   .hint {
+    flex: 1 1 0;
+    min-width: 9rem;
     margin: 0;
-  }
-
-  .thinking {
-    display: inline-flex;
-    flex: none;
-    align-items: center;
-    gap: 0.4rem;
-    cursor: pointer;
-  }
-
-  .thinking input {
-    position: relative;
-    width: 1.7rem;
-    height: 0.95rem;
-    margin: 0;
-    appearance: none;
-    background: var(--border-strong);
-    border-radius: 1rem;
-    cursor: pointer;
-    transition: background-color 120ms ease;
-  }
-
-  .thinking input::before {
-    content: '';
-    position: absolute;
-    inset: 0.125rem auto auto 0.125rem;
-    width: 0.7rem;
-    height: 0.7rem;
-    background: var(--surface);
-    border-radius: 50%;
-    transition: transform 120ms ease;
-  }
-
-  .thinking input:checked {
-    background: var(--accent);
-  }
-
-  .thinking input:checked::before {
-    transform: translateX(0.75rem);
   }
 </style>

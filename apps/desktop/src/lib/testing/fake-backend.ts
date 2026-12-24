@@ -37,9 +37,11 @@ import type {
   SearchPage,
   SetAsideFile,
   StartupProblem,
+  ThinkingChoice,
   ThinkingControls,
   Verdict,
 } from '../api'
+import { USUAL_THINKING } from '../api'
 import type { Backend } from '../backend'
 
 /** A message as the worker gives it: whole and without reasoning, unless `more` says otherwise. */
@@ -237,6 +239,14 @@ function pending<T = void>(): { promise: Promise<T>; control: Pending<T> } {
   return { promise, control }
 }
 
+/** What can be asked of the thinking of a model that does not think. */
+export const NO_THINKING: ThinkingControls = {
+  canBeTurnedOff: false,
+  canBeEnded: false,
+  efforts: [],
+  limits: [],
+}
+
 /** The id of the first conversation a FakeBackend starts. */
 export const CONVERSATION_ID = 'conversation-1'
 
@@ -247,8 +257,8 @@ export interface FakeConversation {
   /** When it last changed, in milliseconds since the Unix epoch. */
   updatedAt: number
   state: GenerationState
-  /** Whether the model may think before its next replies here. */
-  thinking: boolean
+  /** How the model thinks before its next replies here. */
+  thinking: ThinkingChoice
   messages: MessageView[]
 }
 
@@ -289,7 +299,7 @@ export class FakeBackend implements Backend {
   /** Every path it was asked to load, oldest first. */
   readonly loads: string[] = []
   /** What can be asked of the thinking of the models it loads. */
-  thinkingControls: ThinkingControls = { canBeTurnedOff: false, canBeEnded: false }
+  thinkingControls: ThinkingControls = NO_THINKING
   /** What the next model loaded runs with. */
   modelSettings: ModelSettings | null = null
   /** How many conversations it was asked to start. */
@@ -376,12 +386,12 @@ export class FakeBackend implements Backend {
   addConversation({
     title = null,
     updatedAt = this.#now(),
-    thinking = true,
+    thinking = USUAL_THINKING,
     messages = [],
   }: {
     title?: string | null
     updatedAt?: number
-    thinking?: boolean
+    thinking?: ThinkingChoice
     messages?: MessageView[]
   } = {}): string {
     this.#stored += 1
@@ -683,7 +693,7 @@ export class FakeBackend implements Backend {
   }
 
   /** Starts a conversation, named `conversation-1`, `conversation-2`… */
-  createConversation(thinking: boolean): Promise<ConversationView> {
+  createConversation(thinking: ThinkingChoice): Promise<ConversationView> {
     this.created += 1
     const conversation: FakeConversation = {
       id: `conversation-${this.created}`,
@@ -810,7 +820,7 @@ export class FakeBackend implements Backend {
     return Promise.resolve()
   }
 
-  setThinking(conversationId: string, thinking: boolean): Promise<void> {
+  setThinking(conversationId: string, thinking: ThinkingChoice): Promise<void> {
     if (this.thinkingFailure !== null) {
       return Promise.reject(this.thinkingFailure)
     }

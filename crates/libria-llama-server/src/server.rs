@@ -11,19 +11,19 @@ use std::time::{Duration, Instant};
 
 use libria_application::ports::{InferenceError, NextStep, OnChunk, StopReason, ThinkingControls};
 use libria_domain::{
-    ChatTemplate, GenerationParams, HeaderFacts, MaxTokens, Message, ModelSettings, ReplyPart,
-    Role, SamplingSetting,
+    ChatTemplate, GenerationParams, HeaderFacts, MaxTokens, Message, ModelSettings,
+    ReasoningEffort, ReplyPart, Role, SamplingSetting, ThinkingChoice,
 };
 
 use crate::capabilities::engine_name;
 use crate::client::{Answer, Client, is_timeout};
 use crate::command::{self, ApiKey};
 use crate::log::{LastLines, ServerLog};
-use crate::properties::{context_size_in, sampling_in};
+use crate::properties::{KnownEffort, context_size_in, efforts_in, sampling_in};
 use crate::refusal::reason_in;
-use crate::request::{Prompt, chat_request};
+use crate::request::{Prompt, ThinkingOrders, chat_request};
 use crate::sse::{Piece, ReplyEvent, error_in, next_event};
-use crate::template::{TemplateAbilities, reasoning_can_be_ended};
+use crate::template::{ReasoningEnd, TemplateAbilities, reasoning_end};
 use crate::tied_child::TiedChild;
 use crate::window::Window;
 use crate::{LlamaServerSettings, ServerProgram};
@@ -46,8 +46,10 @@ pub(crate) struct Server {
     /// How the model runs, the window the server opened among others.
     model: ModelSettings,
     template: TemplateAbilities,
-    /// Whether the reasoning can be ended before the model ends it.
-    reasoning_can_be_ended: bool,
+    /// How the reasoning can be ended before the model ends it.
+    reasoning_end: ReasoningEnd,
+    /// The levels of effort the model knows.
+    efforts: Vec<KnownEffort>,
     /// The folders of the model and of the engine, which its log names.
     folders: [PathBuf; 2],
 }
@@ -103,7 +105,8 @@ impl Server {
                 sampling: Vec::new(),
             },
             template: TemplateAbilities::default(),
-            reasoning_can_be_ended: reasoning_can_be_ended(template),
+            reasoning_end: reasoning_end(template),
+            efforts: Vec::new(),
             folders: [model, &program.executable].map(folder_of),
         };
         server.wait_until_ready()?;
@@ -122,6 +125,7 @@ impl Server {
                     self.model.context_tokens = tokens;
                 }
                 self.model.sampling = sampling_in(&properties, recommended_sampling);
+                self.efforts = efforts_in(&properties);
             }
             Err(error) => tracing::warn!("could not read the server's properties: {error}"),
         }
@@ -135,7 +139,8 @@ impl Server {
     pub(crate) fn thinking_controls(&self) -> ThinkingControls {
         ThinkingControls {
             can_be_turned_off: self.template.obeys_thinking,
-            can_be_ended: self.reasoning_can_be_ended,
+            can_be_ended: self.reasoning_end != ReasoningEnd::Never,
+            efforts: self.efforts_known(),
         }
     }
 
@@ -171,15 +176,15 @@ impl Server {
             return Err(self.crash(status));
         }
         let prompt = self.prompt(messages, params);
-        let request = chat_request(prompt, params, self.reasoning_can_be_ended)
-            .map_err(|error| failure(&error))?;
+        let request =
+            chat_request(prompt, params, self.reasoning_end).map_err(|error| failure(&error))?;
         let mut reply = match self.client.ask(request) {
             Ok(Answer::Reply(reply)) => reply,
             Ok(Answer::Refusal(status, body)) => return Err(refused_request(status, &body)),
             Err(error) => return Err(self.lost(&error)),
         };
         let mut end = StopReason::Finished;
-        let mut may_end_reasoning = self.reasoning_can_be_ended;
+        let mut may_end_reasoning = self.reasoning_end != ReasoningEnd::Never;
         loop {
             let piece = match next_event(&mut reply) {
                 Ok(Some(ReplyEvent::Piece(piece))) => piece,
@@ -231,7 +236,7 @@ impl Server {
         messages: &'messages [Message],
         params: GenerationParams,
     ) -> Prompt<'messages> {
-        let thinking = self.template.obeys_thinking.then_some(params.thinking);
+        let thinking = self.thinking_orders(params.thinking);
         let answers_alone = Prompt::new(messages, false, thinking);
         if !self.template.rereads_reasoning || !holds_earlier_reasoning(messages) {
             return answers_alone;
@@ -245,6 +250,29 @@ impl Server {
                 answers_alone
             }
         }
+    }
+
+    /// What the model is told of the user's `choice`: only what its template
+    /// reads, or the server would refuse the request.
+    fn thinking_orders(&self, choice: ThinkingChoice) -> ThinkingOrders {
+        let obeys = self.template.obeys_thinking;
+        let thinks = choice.enabled || !obeys;
+        ThinkingOrders {
+            enabled: obeys.then_some(choice.enabled),
+            effort: self.name_of(choice.effort).filter(|_| thinks),
+        }
+    }
+
+    /// The levels of effort the model knows, the easiest first.
+    fn efforts_known(&self) -> Vec<ReasoningEffort> {
+        self.efforts.iter().map(|known| known.effort).collect()
+    }
+
+    /// What the model calls the level it knows nearest to `effort`.
+    fn name_of(&self, effort: ReasoningEffort) -> Option<&'static str> {
+        let nearest = effort.nearest_among(&self.efforts_known())?;
+        let known = self.efforts.iter().find(|known| known.effort == nearest)?;
+        Some(known.name)
     }
 
     /// Whether a reply of `max_tokens` fits after a prompt of `tokens`.

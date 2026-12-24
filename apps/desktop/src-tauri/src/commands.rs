@@ -23,7 +23,7 @@ use crate::{
     Catalogue, ChatWorker, ChunkView, ConversationSummaryView, ConversationView,
     DownloadRequestView, DownloadView, ErrorCode, FormatView, LoadFailureView, LoadedModelView,
     LocalModelView, ModelFailureView, RepositoryFilesView, SearchPageView, StartupProblemView,
-    VerdictView,
+    ThinkingChoiceView, VerdictView,
 };
 
 /// Resolves with why the app opened without its conversations, or `null`
@@ -171,14 +171,14 @@ pub async fn cancel_download(
 }
 
 /// Starts a new, empty conversation, where the model thinks before it
-/// answers if `thinking`, and resolves with it.
+/// answers as `thinking` says, and resolves with it.
 #[tauri::command]
 pub async fn create_conversation(
-    thinking: bool,
+    thinking: ThinkingChoiceView,
     worker: State<'_, ChatWorker>,
 ) -> Result<ConversationView, ErrorCode> {
     let worker = worker.inner().clone();
-    in_blocking_pool(move || worker.create_conversation(thinking)).await
+    in_blocking_pool(move || worker.create_conversation(thinking.into())).await
 }
 
 /// Resolves with every conversation, the most recently updated first.
@@ -291,17 +291,17 @@ pub async fn end_reasoning(
     in_blocking_pool(move || worker.end_reasoning(id)).await
 }
 
-/// Lets the model think before its next replies in the conversation
-/// `conversation_id`, or tells it not to.
+/// Changes how the model thinks before its next replies in the conversation
+/// `conversation_id`.
 #[tauri::command]
 pub async fn set_thinking(
     conversation_id: String,
-    thinking: bool,
+    thinking: ThinkingChoiceView,
     worker: State<'_, ChatWorker>,
 ) -> Result<(), ErrorCode> {
     let id = parse_id(&conversation_id)?;
     let worker = worker.inner().clone();
-    in_blocking_pool(move || worker.set_thinking(id, thinking)).await
+    in_blocking_pool(move || worker.set_thinking(id, thinking.into())).await
 }
 
 /// Withdraws the reply that waits in the conversation `conversation_id`,

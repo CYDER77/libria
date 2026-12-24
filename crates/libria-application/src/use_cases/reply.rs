@@ -1,6 +1,6 @@
 use libria_domain::{
     ContextUse, Conversation, ConversationId, DomainError, GenerationParams, Interruption, Message,
-    ModelDescriptor, Reply, ReplyChoices, ReplyPart, Role, Timestamp,
+    ModelDescriptor, Reply, ReplyChoices, ReplyPart, Role, ThinkingChoice, Timestamp,
 };
 
 use crate::ApplicationError;
@@ -19,7 +19,7 @@ pub struct ReplyJob<L> {
     turn: Turn,
     prompt: Vec<Message>,
     choices: ReplyChoices,
-    thinking: bool,
+    thinking: ThinkingChoice,
     stop: StopSignal,
     end_reasoning: StopSignal,
     listener: L,
@@ -616,7 +616,7 @@ mod tests {
             turn: Turn::Reply,
             prompt: vec![user("Tell me a story")],
             choices: ReplyChoices::default(),
-            thinking: true,
+            thinking: ThinkingChoice::default(),
             stop,
             end_reasoning: StopSignal::default(),
             listener,
@@ -856,6 +856,7 @@ mod tests {
         let controls = ThinkingControls {
             can_be_turned_off: true,
             can_be_ended: true,
+            efforts: Vec::new(),
         };
         FakeEngine::replying(&["Paris", "."]).thinking(&["The capital", " of France."], controls)
     }
@@ -884,12 +885,16 @@ mod tests {
     #[test]
     fn a_conversation_told_not_to_think_tells_the_engine() {
         let mut conversation = Conversation::new(some_id(), at(1_000));
-        conversation.set_thinking(false);
+        let at_once = ThinkingChoice {
+            enabled: false,
+            ..ThinkingChoice::default()
+        };
+        conversation.set_thinking(at_once);
         let mut setup = Setup::holding(conversation, thinker());
 
         let listener = setup.send("Capital of France?");
 
-        assert!(!setup.engine.generate_calls()[0].params.thinking);
+        assert_eq!(setup.engine.generate_calls()[0].params.thinking, at_once);
         assert!(listener.reasoning().is_empty());
         assert_eq!(setup.stored().messages()[1], assistant("Paris."));
     }

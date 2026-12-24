@@ -29,6 +29,7 @@ use libria_application::ports::{
 use libria_desktop::{ChatWorker, MessageView, RoleView, WorkerEvents, WorkerPorts};
 use libria_domain::{
     ConversationId, GenerationParams, Message, ModelDescriptor, ModelSettings, ReplyPart,
+    ThinkingChoice,
 };
 use libria_store::SqliteConversationRepository;
 use tempfile::TempDir;
@@ -129,7 +130,7 @@ fn user(text: &str) -> MessageView {
 fn app_writing_an_endless_reply() {
     let database = PathBuf::from(env::var_os(DATABASE_VARIABLE).expect("started by the parent"));
     let app = worker(EndlessEngine, &database);
-    let created = app.create_conversation(true).unwrap();
+    let created = app.create_conversation(ThinkingChoice::default()).unwrap();
     let id = ConversationId::from_uuid(Uuid::parse_str(&created.id).unwrap());
     let mut told = false;
 

@@ -121,7 +121,8 @@ them; the spike that backs it is on the `spike/safetensors` branch
   engine writes the end mark itself (`</think>`, after a sentence that
   says so, as `END_OF_REASONING` does for llama-server), when asked
   (`NextStep::EndReasoning`) or once the budget is spent, then lets the
-  model go on; `thinking_controls` then says that it can be ended.
+  model go on; `thinking_controls` then says that it can be ended, and the
+  menu of the longest reasoning appears with it.
 - **Count F32 weights at F16 in the memory fit.** The file list
   estimates a safetensors model's memory from its weights as stored, but
   candle converts them to F16 at load: a model stored in F32 (rare among
@@ -195,7 +196,8 @@ Since task 4b.6 the files refused are no longer downloaded: Discover greys
 those the hub tells enough of, and the first megabytes of the others stop
 their download.
 Since task 4b.7 (2026-12-23) the reasoning of point 4 is kept and shown
-apart from the answer, has a budget of half the reply, and is sent back
+apart from the answer, has a budget (half the reply at first, a length the
+user chooses since 2026-12-24), and is sent back
 only to a model whose template reads it, while there is room; a reply cut
 by a limit says so, and can go on.
 Since task 4b.8 (2026-12-24) the window of point 4 is the model's own,

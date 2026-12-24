@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { USUAL_THINKING, type ThinkingChoice, type ThinkingControls } from '../api'
 import { en } from '../i18n/en'
 import { i18n } from '../i18n'
 import Composer from './Composer.svelte'
@@ -13,13 +14,13 @@ beforeEach(() => {
 function renderComposer({
   enabled = true,
   generating = false,
-  thinking = null as boolean | null,
+  controls = null as ThinkingControls | null,
 } = {}) {
   const onSend = vi.fn<(text: string) => void>()
   const onStop = vi.fn<() => void>()
-  const onThinking = vi.fn<(thinking: boolean) => void>()
+  const onThinking = vi.fn<(thinking: ThinkingChoice) => void>()
   const result = render(Composer, {
-    props: { enabled, generating, thinking, onSend, onStop, onThinking },
+    props: { enabled, generating, thinking: USUAL_THINKING, controls, onSend, onStop, onThinking },
   })
   const field = screen.getByRole('textbox', { name: en.chat.message })
   return { ...result, field, onSend, onStop, onThinking }
@@ -126,25 +127,92 @@ describe('while a reply is being written', () => {
   })
 })
 
-describe('the switch of the model’s reasoning', () => {
+describe('choosing how the model thinks', () => {
+  /** What Muse Glimmer lets the user choose. */
+  const levels: ThinkingControls = {
+    canBeTurnedOff: false,
+    canBeEnded: true,
+    efforts: ['low', 'medium', 'high'],
+    limits: [
+      { limit: 'short', tokens: 1_024 },
+      { limit: 'medium', tokens: 2_048 },
+      { limit: 'long', tokens: 4_096 },
+    ],
+  }
+  const nothing: ThinkingControls = {
+    canBeTurnedOff: false,
+    canBeEnded: false,
+    efforts: [],
+    limits: [],
+  }
   const theSwitch = () => screen.queryByRole('switch', { name: en.chat.reasoning })
+  const effort = () => screen.queryByRole('combobox', { name: en.chat.effort })
+  const limit = () => screen.queryByRole('combobox', { name: en.chat.limit })
 
-  it('is not there when the model cannot be told not to think', () => {
-    renderComposer({ thinking: null })
+  it('is not offered without a model, or for one that cannot be told', async () => {
+    const { rerender } = renderComposer({ controls: null })
+    expect(screen.queryByText(en.chat.reasoning)).toBeNull()
 
-    expect(theSwitch()).toBeNull()
+    await rerender({ controls: nothing })
+
+    expect(screen.queryByText(en.chat.reasoning)).toBeNull()
   })
 
-  it('shows the choice and asks for the other one', async () => {
-    const { onThinking, rerender } = renderComposer({ thinking: true })
+  it('shows whether it thinks and asks for the other choice', async () => {
+    const controls = { ...nothing, canBeTurnedOff: true }
+    const { onThinking, rerender } = renderComposer({ controls })
     expect(theSwitch()).toHaveProperty('checked', true)
 
     await userEvent.click(theSwitch() as HTMLElement)
-    expect(onThinking).toHaveBeenLastCalledWith(false)
+    expect(onThinking).toHaveBeenLastCalledWith({ ...USUAL_THINKING, enabled: false })
 
-    await rerender({ thinking: false })
+    await rerender({ thinking: { ...USUAL_THINKING, enabled: false } })
     expect(theSwitch()).toHaveProperty('checked', false)
     await userEvent.click(theSwitch() as HTMLElement)
-    expect(onThinking).toHaveBeenLastCalledWith(true)
+    expect(onThinking).toHaveBeenLastCalledWith(USUAL_THINKING)
+  })
+
+  it('lets the user choose how hard and how long, in words', async () => {
+    const { onThinking } = renderComposer({ controls: levels })
+    expect(theSwitch()).toBeNull()
+    expect(screen.getByText(en.chat.reasoning)).toBeDefined()
+    expect(effort()).toHaveProperty('value', 'low')
+    expect(limit()).toHaveProperty('value', 'medium')
+    expect(limit()?.getAttribute('title')).toContain('2,048')
+
+    await userEvent.selectOptions(effort() as HTMLElement, en.chat.efforts.high)
+    expect(onThinking).toHaveBeenLastCalledWith({ ...USUAL_THINKING, effort: 'high' })
+    await userEvent.selectOptions(limit() as HTMLElement, en.chat.limits.long)
+    expect(onThinking).toHaveBeenLastCalledWith({ ...USUAL_THINKING, limit: 'long' })
+  })
+
+  it('offers only what the model knows', () => {
+    renderComposer({ controls: { ...levels, efforts: ['low', 'high'], limits: [] } })
+
+    const offered = [...(effort() as HTMLSelectElement).options].map((option) => option.value)
+    expect(offered).toEqual(['low', 'high'])
+    expect(limit()).toBeNull()
+  })
+
+  it('offers no effort when the model knows a single one', () => {
+    renderComposer({ controls: { ...levels, efforts: ['high'] } })
+
+    expect(effort()).toBeNull()
+  })
+
+  it('shows the nearest effort the model knows, the one it will be asked for', () => {
+    renderComposer({ controls: { ...levels, efforts: ['medium', 'high'] } })
+
+    expect(effort()).toHaveProperty('value', 'medium')
+  })
+
+  it('hides both once the model is told not to think', async () => {
+    const { rerender } = renderComposer({ controls: { ...levels, canBeTurnedOff: true } })
+    expect(effort()).not.toBeNull()
+
+    await rerender({ thinking: { ...USUAL_THINKING, enabled: false } })
+
+    expect(effort()).toBeNull()
+    expect(limit()).toBeNull()
   })
 })

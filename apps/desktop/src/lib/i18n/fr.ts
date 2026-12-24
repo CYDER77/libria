@@ -201,6 +201,21 @@ export const fr: Messages = {
     thinking: 'LibrIA réfléchit…',
     thinkingFor: (seconds) => `Réfléchit… ${seconds} s`,
     reasoning: 'Réflexion',
+    effort: 'Effort de réflexion',
+    effortHint:
+      'Un effort plus élevé peut mieux répondre aux questions difficiles, mais prend plus de temps.',
+    efforts: {
+      low: 'Effort faible',
+      medium: 'Effort moyen',
+      high: 'Effort élevé',
+    },
+    limit: 'Durée maximale de réflexion',
+    limitHint: (tokens) => `Le modèle doit répondre après ${tokens} tokens de réflexion.`,
+    limits: {
+      short: 'Durée courte',
+      medium: 'Durée moyenne',
+      long: 'Durée longue',
+    },
     skipToAnswer: 'Passer à la réponse',
     interrupted: 'Interrompu avant la fin',
     cutByLength: (tokens) => `Coupée : longueur maximale atteinte (${tokens} tokens).`,
@@ -212,6 +227,8 @@ export const fr: Messages = {
     continue: 'Continuer',
     noReply: 'Pas de réponse.',
     retry: 'Réessayer',
+    emptyWithLittleEffort:
+      'Le modèle s’est arrêté sans rien répondre. Choisissez un effort de réflexion plus élevé, puis réessayez ; si cela continue, choisissez un modèle plus grand ou moins compressé.',
     emptyWithoutThinking:
       'Le modèle s’est arrêté sans rien répondre. Activez la réflexion, puis réessayez ; si cela continue, choisissez un modèle plus grand ou moins compressé.',
     message: 'Message',

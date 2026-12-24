@@ -56,9 +56,10 @@ describe('errorMessage', () => {
   it('advises to let the model think when an empty reply came without it', () => {
     const empty = failureOf('empty_reply')
 
-    expect(errorMessage(empty, { thinkingOff: true })).toBe(en.chat.emptyWithoutThinking)
-    expect(errorMessage(empty, { thinkingOff: false })).toBe(en.errors.empty_reply)
-    expect(errorMessage(failureOf('busy'), { thinkingOff: true })).toBe(en.errors.busy)
+    expect(errorMessage(empty, { advice: 'think' })).toBe(en.chat.emptyWithoutThinking)
+    expect(errorMessage(empty, { advice: 'harder' })).toBe(en.chat.emptyWithLittleEffort)
+    expect(errorMessage(empty, { advice: null })).toBe(en.errors.empty_reply)
+    expect(errorMessage(failureOf('busy'), { advice: 'think' })).toBe(en.errors.busy)
   })
 
   it('says how much memory a model needs and how much is free', () => {

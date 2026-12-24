@@ -30,14 +30,14 @@ use libria_application::queue::{GenerationQueue, StateChange};
 use libria_application::use_cases::{self, FileJudge, ReplyJob, WrittenReply};
 use libria_domain::{
     ContextUse, ConversationId, DownloadProgress, EngineAbilities, LocalModel, ModelSettings,
-    RemotePackage, ReplyChoices, ReplyPart,
+    RemotePackage, ReplyChoices, ReplyPart, ThinkingChoice,
 };
 
 use crate::error_code::code_of;
 use crate::pacing::{PROGRESS_INTERVAL, ProgressPacer};
 use crate::{
     ConversationSummaryView, ConversationView, DownloadView, ErrorCode, LoadFailureView,
-    LoadedModelView, LocalModelView, ModelFailureView, ModelSettingsView,
+    LoadedModelView, LocalModelView, ModelFailureView, ModelSettingsView, ThinkingControlsView,
 };
 
 /// A handle to the threads that own the inference engine and the
@@ -100,7 +100,7 @@ enum Request {
         answer: Answer<Vec<DownloadView>>,
     },
     CreateConversation {
-        thinking: bool,
+        thinking: ThinkingChoice,
         answer: Answer<ConversationView>,
     },
     ListConversations {
@@ -138,7 +138,7 @@ enum Request {
     },
     SetThinking {
         id: ConversationId,
-        thinking: bool,
+        thinking: ThinkingChoice,
         answer: Answer<()>,
     },
     StopGeneration {
@@ -427,7 +427,10 @@ impl ChatWorker {
 
     /// Starts a new, empty conversation, where the model thinks before it
     /// answers if `thinking`, and returns it.
-    pub fn create_conversation(&self, thinking: bool) -> Result<ConversationView, ErrorCode> {
+    pub fn create_conversation(
+        &self,
+        thinking: ThinkingChoice,
+    ) -> Result<ConversationView, ErrorCode> {
         self.ask(|answer| Request::CreateConversation { thinking, answer })
     }
 
@@ -509,7 +512,11 @@ impl ChatWorker {
 
     /// Lets the model think before its next replies in the conversation
     /// `id`, or tells it not to; one being written goes on as it began.
-    pub fn set_thinking(&self, id: ConversationId, thinking: bool) -> Result<(), ErrorCode> {
+    pub fn set_thinking(
+        &self,
+        id: ConversationId,
+        thinking: ThinkingChoice,
+    ) -> Result<(), ErrorCode> {
         self.ask(|answer| Request::SetThinking {
             id,
             thinking,
@@ -785,7 +792,11 @@ impl Coordinator {
         }
         outcome
             .map(|loaded| LoadedModelView {
-                thinking: loaded.thinking.into(),
+                thinking: ThinkingControlsView::new(
+                    loaded.thinking,
+                    loaded.settings.as_ref(),
+                    &self.choices,
+                ),
                 settings: loaded
                     .settings
                     .map(|settings| ModelSettingsView::new(&settings, &self.choices)),
@@ -916,7 +927,10 @@ impl Coordinator {
         self.downloads.downloads().map(DownloadView::from).collect()
     }
 
-    fn create_conversation(&mut self, thinking: bool) -> Result<ConversationView, ErrorCode> {
+    fn create_conversation(
+        &mut self,
+        thinking: ThinkingChoice,
+    ) -> Result<ConversationView, ErrorCode> {
         let conversation = use_cases::create_conversation(
             self.repository.as_mut(),
             self.clock.as_ref(),
@@ -1055,7 +1069,8 @@ mod tests {
     use libria_domain::{
         Conversation, DownloadProgress, FileHeader, GenerationParams, HeaderFacts, MaxTokens,
         MemoryShortage, Message, ModelDescriptor, ModelFile, ModelFormat, ModelPackage, Reason,
-        RemoteFile, RepositoryId, SamplingSetting, SamplingValue, SettingSource, Sha256, Timestamp,
+        ReasoningEffort, RemoteFile, RepositoryId, SamplingSetting, SamplingValue, SettingSource,
+        Sha256, Timestamp,
     };
     use libria_store::{SqliteConversationRepository, SqliteModelLibrary};
     use tempfile::TempDir;
@@ -1065,7 +1080,8 @@ mod tests {
     use crate::views::ModelOriginView;
     use crate::views::parse_id;
     use crate::{
-        DownloadStateView, FormatView, GenerationStateView, InterruptionView, MessageView, RoleView,
+        DownloadStateView, FormatView, GenerationStateView, InterruptionView, MessageView,
+        ReasoningEffortView, RoleView,
     };
 
     /// How long a test waits for a request that should be answered at once.
@@ -1190,7 +1206,13 @@ mod tests {
     }
 
     fn new_conversation(worker: &ChatWorker) -> ConversationId {
-        parse_id(&worker.create_conversation(true).unwrap().id).unwrap()
+        parse_id(
+            &worker
+                .create_conversation(ThinkingChoice::default())
+                .unwrap()
+                .id,
+        )
+        .unwrap()
     }
 
     /// A chunk sink that hands every chunk over to the test, and the end
@@ -1319,7 +1341,9 @@ mod tests {
     fn a_new_conversation_is_empty_idle_and_listed() {
         let worker = worker_replying(&["Hi"]);
 
-        let created = worker.create_conversation(true).unwrap();
+        let created = worker
+            .create_conversation(ThinkingChoice::default())
+            .unwrap();
 
         assert!(created.messages.is_empty());
         assert_eq!(created.title, None);
@@ -1495,7 +1519,9 @@ mod tests {
                 worker.list_conversations().map(|list| list.len()),
                 worker.open_conversation(writing).map(|view| view.state),
                 worker.rename_conversation(other, "Renamed".to_owned()),
-                worker.create_conversation(true).map(|_| ()),
+                worker
+                    .create_conversation(ThinkingChoice::default())
+                    .map(|_| ()),
             )
         });
 
@@ -1630,6 +1656,7 @@ mod tests {
         let controls = ThinkingControls {
             can_be_turned_off: true,
             can_be_ended: true,
+            efforts: vec![ReasoningEffort::Low],
         };
         FakeEngine::replying(&["Hi", "!"]).thinking(&["Hmm", "."], controls)
     }
@@ -1642,6 +1669,7 @@ mod tests {
 
         assert!(controls.can_be_turned_off);
         assert!(controls.can_be_ended);
+        assert_eq!(controls.efforts, [ReasoningEffortView::Low]);
     }
 
     #[test]
@@ -1739,7 +1767,11 @@ mod tests {
     #[test]
     fn whether_to_think_is_chosen_for_each_conversation() {
         let worker = worker_with(thinker(), FakeConversationRepository::default());
-        let created = worker.create_conversation(false).unwrap();
+        let at_once = ThinkingChoice {
+            enabled: false,
+            ..ThinkingChoice::default()
+        };
+        let created = worker.create_conversation(at_once).unwrap();
         let conversation = parse_id(&created.id).unwrap();
         let reasoning_of_the_reply = || {
             worker
@@ -1749,11 +1781,19 @@ mod tests {
             messages.pop().unwrap().reasoning
         };
 
-        assert!(!created.thinking);
+        assert!(!created.thinking.enabled);
         assert_eq!(reasoning_of_the_reply(), None);
-        worker.set_thinking(conversation, true).unwrap();
+        worker
+            .set_thinking(conversation, ThinkingChoice::default())
+            .unwrap();
         assert_eq!(reasoning_of_the_reply().as_deref(), Some("Hmm."));
-        assert!(worker.open_conversation(conversation).unwrap().thinking);
+        assert!(
+            worker
+                .open_conversation(conversation)
+                .unwrap()
+                .thinking
+                .enabled
+        );
     }
 
     #[test]
@@ -2052,7 +2092,12 @@ mod tests {
             worker.import_model(file_to_import()).map(|_| ()),
             Err(ErrorCode::EngineStopped.into())
         );
-        assert_eq!(worker.create_conversation(true).map(|_| ()), stopped);
+        assert_eq!(
+            worker
+                .create_conversation(ThinkingChoice::default())
+                .map(|_| ()),
+            stopped
+        );
         assert_eq!(worker.list_conversations().map(|_| ()), stopped);
         assert_eq!(worker.open_conversation(id).map(|_| ()), stopped);
         assert_eq!(worker.rename_conversation(id, "Title".to_owned()), stopped);

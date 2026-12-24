@@ -3,7 +3,9 @@
 //! one that keeps the books) are called here one after the other, on one
 //! thread, with fakes.
 
-use libria_domain::{ConversationId, Message, ModelDescriptor, ModelFormat, ReplyChoices, Role};
+use libria_domain::{
+    ConversationId, Message, ModelDescriptor, ModelFormat, ReplyChoices, Role, ThinkingChoice,
+};
 
 use crate::ApplicationError;
 use crate::fakes::{
@@ -39,9 +41,14 @@ impl App {
     }
 
     fn new_conversation(&mut self) -> ConversationId {
-        create_conversation(&mut self.repository, &self.clock, &mut self.ids, true)
-            .unwrap()
-            .id()
+        create_conversation(
+            &mut self.repository,
+            &self.clock,
+            &mut self.ids,
+            ThinkingChoice::default(),
+        )
+        .unwrap()
+        .id()
     }
 
     /// The user sends `text` in conversation `id`; returns what its

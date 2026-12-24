@@ -20,7 +20,8 @@ Security Policy, the built app does.
    with `LIBRIA_TEST_SAFETENSORS_MODEL` set (see
    `crates/libria-candle/README.md`), `just test-both-formats` with both,
    and `just test-thinking` with `LIBRIA_TEST_THINKING_MODEL` set to a GGUF
-   model that thinks.
+   model that thinks, once with an ordinary one (Qwen3.8) and once with Muse
+   Glimmer, whose reasoning ends by a workaround.
 5. **Build.** `just build`, then run the manual test script below on
    `target/release/libria`.
 6. **Tag.** Commit, then `git tag -a vX.Y.Z -m "LibrIA X.Y.Z"`, and push

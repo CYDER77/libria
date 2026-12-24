@@ -38,6 +38,7 @@ const READY = {
   file: MODEL.name,
   path: MODEL.path,
   thinking: { canBeTurnedOff: false, canBeEnded: false },
+  settings: null,
 }
 
 /**
@@ -51,6 +52,19 @@ async function startSending(text: string): Promise<{ sending: Promise<void> }> {
 }
 
 describe('using a model', () => {
+  it('knows what the model loaded runs with', async () => {
+    backend.modelSettings = {
+      contextTokens: 16_384,
+      trainedTokens: 262_144,
+      replyTokens: 8_192,
+      sampling: [{ setting: 'temperature', value: 0.7, source: 'model' }],
+    }
+
+    await loadAModel()
+
+    expect(session.model).toEqual({ ...READY, settings: backend.modelSettings })
+  })
+
   it('starts with no model, no message and no error', () => {
     expect(session.model).toEqual({ status: 'none' })
     expect(session.messages).toEqual([])
@@ -1192,5 +1206,81 @@ describe('deleting a conversation', () => {
     expect(session.error).toBe('storage_failure')
     expect(session.openId).toBe(crepes)
     expect(listed()).toContain(crepes)
+  })
+})
+
+describe('the room a conversation takes in the model’s window', () => {
+  /** The first conversation takes 13,000 tokens of 16,384, too many for the longest reply. */
+  const NEARLY_FULL = {
+    conversationId: CONVERSATION_ID,
+    tokens: 13_000,
+    window: 16_384,
+    nearlyFull: true,
+  }
+
+  beforeEach(async () => {
+    await session.start()
+    await loadAModel()
+  })
+
+  it('is worth a warning once the next reply may be cut, while there is still room', async () => {
+    const { sending } = await startSending('Hello')
+    backend.tellContextUse({ ...NEARLY_FULL, tokens: 900, nearlyFull: false })
+    expect(session.contextWarning).toBeNull()
+
+    backend.tellContextUse(NEARLY_FULL)
+
+    expect(session.contextWarning).toEqual(NEARLY_FULL)
+    backend.finishReply()
+    await sending
+    expect(session.contextWarning).toEqual(NEARLY_FULL)
+  })
+
+  it('belongs to its conversation', async () => {
+    const { sending } = await startSending('Hello')
+    backend.finishReply()
+    await sending
+    backend.tellContextUse(NEARLY_FULL)
+
+    session.newConversation()
+    expect(session.contextWarning).toBeNull()
+
+    await session.openConversation(CONVERSATION_ID)
+    expect(session.contextWarning).toEqual(NEARLY_FULL)
+  })
+
+  it('is forgotten with the model: the next one has a window of its own', async () => {
+    const { sending } = await startSending('Hello')
+    backend.finishReply()
+    await sending
+    backend.tellContextUse(NEARLY_FULL)
+
+    const loading = session.useModel(OTHER_MODEL)
+    await flush()
+    backend.finishLoading()
+    await loading
+
+    expect(session.contextWarning).toBeNull()
+  })
+
+  it('is not told twice when the last reply already says the window is full', async () => {
+    const { sending } = await startSending('Hello')
+    backend.emit('Hi')
+    backend.tellContextUse(NEARLY_FULL)
+    backend.finishReply({ interruption: { kind: 'full_context', tokens: 16_384 } })
+    await sending
+
+    expect(session.contextWarning).toBeNull()
+  })
+
+  it('is no longer listened to once the session is over', async () => {
+    const { sending } = await startSending('Hello')
+    session.dispose()
+
+    backend.tellContextUse(NEARLY_FULL)
+
+    expect(session.contextWarning).toBeNull()
+    backend.finishReply()
+    await sending
   })
 })

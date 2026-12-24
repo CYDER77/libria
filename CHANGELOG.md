@@ -75,11 +75,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   folded above it, with the seconds it lasts while the model thinks, and a
   click to read it, even live. Under the message field, a switch turns it
   off for the conversation, with a model that obeys, such as Qwen3.8. With
-  GGUF models, "Skip to the answer" cuts it short, and it stops at 1,024
-  tokens, half a reply, so that the answer keeps room (not with gpt-oss,
+  GGUF models, "Skip to the answer" cuts it short, and it stops at half the
+  longest reply, so that the answer keeps room (not with gpt-oss,
   whose replies the pinned llama.cpp then breaks). An earlier reasoning goes back to the model only if its template reads it, and while
   there is room for a full reply.
-- A reply cut by a limit says which: its length (2,048 tokens), with a
+- A reply cut by a limit says which: its length, with a
   button to go on in the same message, or a full context window, with a
   button to start a new conversation. Both used to look finished.
 - A message that got no answer (the model stopped before its first word,
@@ -99,6 +99,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prompt as it loads. A reply that meets such numbers later fails, where it
   went on with "!".
 - `just test-thinking`: the rules of a model that thinks, on real ones.
+- Each model gets the context window it was trained for, shortened only to
+  leave a tenth of the computer's memory free (1 GiB at least), in place of
+  4,096 tokens for all. A model without the memory for 16,384 tokens (or for
+  its own maximum, when shorter) is refused.
+- The longest reply follows the window: a quarter of it, 8,192 tokens at
+  most, or half for a model that thinks, 16,384 at most.
+- LibrIA counts a conversation's tokens before the model reads it, and says
+  above the message field when a full reply may no longer fit, with a button
+  to start a new conversation.
+- My models shows, for the model in use, its context window, its longest
+  reply and its sampling settings (temperature, top-k, top-p, min-p), and
+  whether each comes from the model or is a usual value.
+- Safetensors models use the temperature, top-k and top-p of their
+  `generation_config.json`, in place of 0.8 and 0.95 for all.
 - LibrIA has its logo: as the app's icon, beside its name in the top bar,
   and on the first screen. On Linux, `just install-launcher` adds the app
   to the desktop's applications, which Wayland needs to show the icon of
@@ -106,6 +120,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Discover's "fits in memory" follows the rules of a load: a file said to fit
+  loads with 16,384 tokens or more and leaves the memory margin; one that
+  needs the margin is said to be tight. What a conversation takes is read in
+  the first 64 KiB of the repository's smallest GGUF file, or in its
+  `config.json`, when the repository is opened.
+- The memory of a graphics chip that shares the computer's is no longer
+  counted twice when a GGUF model is checked.
+- When a GGUF model crashes or lacks memory with the window chosen for it, it
+  is loaded once more with the shortest one.
+- In `libria-candle`: a conversation is read by blocks of 256 tokens, and the
+  place of each token is computed in F32, through a Qwen2 network of its own
+  (a workaround, ADR 0001). Past 2,048 tokens, models used to lose the order
+  of the words.
+- In `libria-application`: the `InferenceEngine` port gains `settings` and
+  `count_tokens`, `ReplyListener` gains `on_context`, and `ModelCatalog`
+  gains `conversation_memory`.
+- In the desktop app: `load_model` resolves with `{ thinking, settings }`; new
+  event `context-use`.
 - A model refused before the engine tries to load it leaves the one in use
   loaded, and the screen says so. GGUF files are checked before
   `llama-server` starts: their header, their tensors' types, their length
@@ -133,8 +165,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `continue_reply`, `retry_reply`, `end_reasoning` and `set_thinking`.
 - In `libria-domain`: the temperature and the top-p of `GenerationParams`
   are optional, and left out by default, so that an engine can apply what
-  the model recommends. `libria-candle` cannot tell, and keeps 0.8 and
-  0.95.
+  the model recommends.
 - Messages left without a reply (a crash, an engine error, a stop before
   the first word) reach the model as one with the next, a blank line
   between them: many chat templates refuse two messages in a row from the

@@ -2,7 +2,8 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use libria_domain::{
-    FileHeader, ModelFile, ModelFormat, RemoteFile, RemoteModel, RepositoryFacts, RepositoryId,
+    ConversationMemory, FileHeader, ModelFile, ModelFormat, RemoteFile, RemoteModel, RemotePackage,
+    RepositoryFacts, RepositoryId,
 };
 
 /// The port through which the application browses a catalogue of models
@@ -39,6 +40,16 @@ pub trait ModelCatalog {
     /// gives it, or [`CatalogError::RepositoryNotFound`] when there is no
     /// such repository.
     fn facts(&self, repository: &RepositoryId) -> Result<RepositoryFacts, CatalogError>;
+
+    /// What a conversation takes in the memory of `package`, read from the
+    /// first bytes of its GGUF file or from its configuration: a small
+    /// request, to make for the one repository the user opened. A fact the
+    /// catalogue's adapter does not find there is not known;
+    /// [`CatalogError::RepositoryNotFound`] when there is no such file.
+    fn conversation_memory(
+        &self,
+        package: &RemotePackage,
+    ) -> Result<ConversationMemory, CatalogError>;
 
     /// The header of `file`, a GGUF file, read from the catalogue without
     /// downloading the rest: a few megabytes, so ask it only for the one

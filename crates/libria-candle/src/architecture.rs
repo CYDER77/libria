@@ -1,19 +1,26 @@
-use candle_core::{DType, Tensor};
+use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
-use candle_transformers::models::qwen2;
+use candle_transformers::models::qwen2::Config as Qwen2Config;
 use libria_application::ports::InferenceError;
-use libria_domain::Reason;
+use libria_domain::{AttentionShape, Reason};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::errors::failure;
 use crate::folder::CONFIG;
-use crate::memory::{AttentionShape, count};
+use crate::memory::{Attention, count};
+use crate::qwen2::Qwen2;
 
 /// The `model_type` of every architecture this engine runs, as a model's
 /// `config.json` names it: what the catalogue shows a model with, to say
 /// whether this version of LibrIA can run it.
 pub const SUPPORTED_ARCHITECTURES: &[&str] = &[QWEN2];
+
+/// How many tokens of a conversation a model reads at a time. The memory
+/// that takes grows with the size of the block times the length of the
+/// conversation. Measured in F16 with Qwen2.5-0.5B on 2,048 tokens: 175
+/// tokens a second by 512, 170 by 256, 148 by 128 and 141 all at once.
+pub(crate) const READ_BLOCK: usize = 256;
 
 /// Alibaba's Qwen2 and Qwen2.5 families.
 const QWEN2: &str = "qwen2";
@@ -25,7 +32,7 @@ const QWEN2: &str = "qwen2";
 #[derive(Debug, Clone)]
 pub(crate) enum Architecture {
     /// Alibaba's Qwen2 and Qwen2.5 families.
-    Qwen2(qwen2::Config),
+    Qwen2(Qwen2Config),
 }
 
 impl Architecture {
@@ -54,28 +61,35 @@ impl Architecture {
         }
     }
 
-    /// The most tokens the model was trained to read at once.
+    /// The longest conversation the model was trained to read, in tokens. For
+    /// one trained to look only so far back, which this engine does not do,
+    /// what it sees at once.
     pub(crate) fn trained_context(&self) -> usize {
         match self {
+            Self::Qwen2(config) if config.use_sliding_window => {
+                config.max_position_embeddings.min(config.sliding_window)
+            }
             Self::Qwen2(config) => config.max_position_embeddings,
         }
     }
 
     /// The shape of the model's attention, which decides the memory a
     /// reply takes.
-    pub(crate) fn attention(&self) -> AttentionShape {
+    pub(crate) fn attention(&self) -> Attention {
         match self {
-            Self::Qwen2(config) => AttentionShape {
-                layers: count(config.num_hidden_layers),
+            Self::Qwen2(config) => Attention {
                 heads: count(config.num_attention_heads),
-                kv_heads: count(config.num_key_value_heads),
-                // candle's Qwen2 splits the hidden size evenly between heads.
-                head_dim: count(
-                    config
-                        .hidden_size
-                        .checked_div(config.num_attention_heads)
-                        .unwrap_or(0),
-                ),
+                kept: AttentionShape {
+                    layers: count(config.num_hidden_layers),
+                    kept_heads: count(config.num_key_value_heads),
+                    // Qwen2 splits the hidden size evenly between heads.
+                    head_size: count(
+                        config
+                            .hidden_size
+                            .checked_div(config.num_attention_heads)
+                            .unwrap_or(0),
+                    ),
+                },
             },
         }
     }
@@ -84,7 +98,7 @@ impl Architecture {
     /// [`Self::dtype`] as it reads them.
     pub(crate) fn build(&self, weights: VarBuilder) -> candle_core::Result<Model> {
         match self {
-            Self::Qwen2(config) => Ok(Model::Qwen2(qwen2::ModelForCausalLM::new(config, weights)?)),
+            Self::Qwen2(config) => Ok(Model::Qwen2(Qwen2::new(config, weights)?)),
         }
     }
 }
@@ -106,28 +120,37 @@ fn parse<T: DeserializeOwned>(config: &str) -> Result<T, InferenceError> {
 #[derive(Debug)]
 pub(crate) enum Model {
     /// A model of the Qwen2 architecture.
-    Qwen2(qwen2::ModelForCausalLM),
+    Qwen2(Qwen2),
 }
 
 impl Model {
     /// The model's score for each token of its vocabulary to come after
     /// `input`, whose first token sits at `position`, after the tokens it
     /// read before. It keeps what it read of `input` for the next call.
+    ///
+    /// A long `input` is read in blocks of [`READ_BLOCK`] tokens.
     pub(crate) fn next_token_scores(
         &mut self,
-        input: &Tensor,
+        input: &[u32],
         position: usize,
+        device: &Device,
     ) -> candle_core::Result<Tensor> {
-        match self {
-            Self::Qwen2(model) => model.forward(input, position),
+        let mut scores = None;
+        let places = (position..).step_by(READ_BLOCK);
+        for (block, position) in input.chunks(READ_BLOCK).zip(places) {
+            let block = Tensor::new(block, device)?.unsqueeze(0)?;
+            scores = Some(match self {
+                Self::Qwen2(model) => model.next_token_scores(&block, position)?,
+            });
         }
+        scores.ok_or_else(|| candle_core::Error::Msg("nothing to read".to_owned()))
     }
 
     /// Forgets the tokens read so far, which frees the memory it kept them
     /// in (its key-value cache).
     pub(crate) fn forget(&mut self) {
         match self {
-            Self::Qwen2(model) => model.clear_kv_cache(),
+            Self::Qwen2(model) => model.forget(),
         }
     }
 }
@@ -168,16 +191,34 @@ mod tests {
     }
 
     #[test]
+    fn a_model_that_looks_only_so_far_back_reads_no_longer_a_conversation() {
+        let trained_with = |sliding: &str| {
+            let config = TINY_QWEN2
+                .replace(r#""sliding_window": 64"#, r#""sliding_window": 48"#)
+                .replace(r#""use_sliding_window": false"#, sliding);
+            Architecture::from_config(&config)
+                .unwrap()
+                .trained_context()
+        };
+
+        assert_eq!(trained_with(r#""use_sliding_window": true"#), 48);
+        // Most say how far, and that they do not use it.
+        assert_eq!(trained_with(r#""use_sliding_window": false"#), 64);
+    }
+
+    #[test]
     fn the_attention_shape_comes_from_the_config() {
         let architecture = Architecture::from_config(TINY_QWEN2).unwrap();
 
         assert_eq!(
             architecture.attention(),
-            AttentionShape {
-                layers: 2,
+            Attention {
                 heads: 4,
-                kv_heads: 2,
-                head_dim: 4,
+                kept: AttentionShape {
+                    layers: 2,
+                    kept_heads: 2,
+                    head_size: 4,
+                },
             }
         );
     }

@@ -1,4 +1,4 @@
-use libria_domain::{GenerationParams, Message, ModelDescriptor, Reason, ReplyPart};
+use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelSettings, Reason, ReplyPart};
 
 /// What hears a reply as an engine writes it: each piece of text with the
 /// part of the reply it belongs to, never empty. Its answer says what the
@@ -86,6 +86,22 @@ pub trait InferenceEngine {
     /// What can be asked of the model loaded about its thinking; nothing
     /// when no model is loaded.
     fn thinking_controls(&self) -> ThinkingControls;
+
+    /// How the model loaded runs: the context window the engine opened for
+    /// it, and the sampling it uses when the user chose none; `None` when no
+    /// model is loaded.
+    fn settings(&self) -> Option<ModelSettings>;
+
+    /// How many tokens the model loaded reads to write the reply that
+    /// follows `messages`, laid out by its chat template as
+    /// [`Self::generate`] would with the same `params`. A conversation too
+    /// long for the context window is counted too: that is what tells how
+    /// much too long it is.
+    fn count_tokens(
+        &mut self,
+        messages: &[Message],
+        params: GenerationParams,
+    ) -> Result<u32, InferenceError>;
 
     /// Writes the reply that follows `messages` (system prompt first, if
     /// any), handing each piece of text to `on_chunk` as soon as it exists,

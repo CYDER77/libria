@@ -2,7 +2,7 @@
   The My models tab: the buttons that import a GGUF file or a safetensors
   model's folder, the downloads not ended, and the models on this
   computer, each with its format, where it came from and the buttons that
-  use or remove it. The model in use cannot be removed, nor one whose file
+  use or remove it, and what the one in use runs with. The model in use cannot be removed, nor one whose file
   or folder is gone be used. Removing asks for a confirmation,
   which the App shows.
 -->
@@ -14,6 +14,7 @@
   import type { ModelsSession } from '../models/models.svelte'
   import DownloadRow from './DownloadRow.svelte'
   import ErrorBanner from './ErrorBanner.svelte'
+  import ModelSettings from './ModelSettings.svelte'
 
   interface Props {
     models: ModelsSession
@@ -132,6 +133,9 @@
                 {m.remove}
               </button>
             </div>
+            {#if inUse && model.status === 'ready' && model.settings !== null}
+              <ModelSettings settings={model.settings} />
+            {/if}
           </li>
         {/each}
       </ul>

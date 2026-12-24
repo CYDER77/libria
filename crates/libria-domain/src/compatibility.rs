@@ -1,5 +1,5 @@
 use crate::{
-    Candidate, CandidateForm, HeaderFacts, MemoryFit, MemoryShortage, MissingFact, ModelFormat,
+    Candidate, CandidateForm, ConversationMemory, HeaderFacts, MemoryFit, MissingFact, ModelFormat,
     Quantization, Reason, Verdict, Warning, estimate_memory_fit,
 };
 
@@ -87,6 +87,8 @@ pub struct ModelFacts {
     /// Whether its repository asks users to accept terms or to be
     /// approved before downloading.
     pub gated: bool,
+    /// What a conversation takes in memory beside its weights.
+    pub conversation: ConversationMemory,
     /// The whole memory of the machine that would run it, in bytes: a model
     /// larger than that never runs there. When not known, its size is not
     /// checked.
@@ -157,17 +159,10 @@ pub fn judge_header(
         architecture: header.architecture.clone(),
         // The header gives their numbers, which `refusal` checked.
         tensor_types: Some(Vec::new()),
+        conversation: header.conversation,
         ..facts.clone()
     };
-    let verdict = judge(&read, engine);
-    let shortage = facts
-        .total_memory
-        .and_then(|total| header.memory_shortage(facts.candidate.weights_bytes(), total));
-    match (verdict, shortage) {
-        (Verdict::Unusable(reason), _) => Verdict::Unusable(reason),
-        (_, Some(shortage)) => Verdict::Unusable(Reason::TooLarge(Some(shortage))),
-        (verdict, None) => verdict,
-    }
+    judge(&read, engine)
 }
 
 /// One check of [`judge`], on one or two facts.
@@ -257,26 +252,29 @@ fn access(facts: &ModelFacts, _: &EngineAbilities) -> Outcome {
     }
 }
 
-/// Whether the model's weights fit in the machine's whole memory, when
-/// known.
+/// Whether the model fits in the machine's whole memory, when known, with
+/// the shortest conversation worth loading it for.
 fn memory(facts: &ModelFacts, _: &EngineAbilities) -> Outcome {
-    let needed_bytes = facts.candidate.weights_bytes();
-    match facts.total_memory {
-        Some(available_bytes) if needed_bytes > available_bytes => {
-            Outcome::Fails(Reason::TooLarge(Some(MemoryShortage {
-                needed_bytes,
-                available_bytes,
-            })))
-        }
-        _ => Outcome::Passes,
+    let shortage = facts.total_memory.and_then(|total| {
+        facts
+            .conversation
+            .shortage(facts.candidate.weights_bytes(), total)
+    });
+    match shortage {
+        Some(shortage) => Outcome::Fails(Reason::TooLarge(Some(shortage))),
+        None => Outcome::Passes,
     }
 }
 
-/// How the model's weights fit in the memory to spare, when known.
+/// How the model fits in the memory to spare, when known.
 fn memory_fit(facts: &ModelFacts) -> Option<MemoryFit> {
-    facts
-        .available_memory
-        .map(|memory| estimate_memory_fit(facts.candidate.weights_bytes(), memory))
+    let available = facts.available_memory?;
+    Some(estimate_memory_fit(
+        facts.candidate.weights_bytes(),
+        &facts.conversation,
+        available,
+        facts.total_memory.unwrap_or(available),
+    ))
 }
 
 /// What the user should know before running the model, which passed
@@ -304,7 +302,7 @@ fn warnings(facts: &ModelFacts) -> Vec<Warning> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ChatTemplate, ModelFile, Sha256};
+    use crate::{ChatTemplate, MemoryShortage, ModelFile, Sha256};
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -359,6 +357,7 @@ mod tests {
             tensor_types: None,
             quantization_method: None,
             gated: false,
+            conversation: ConversationMemory::default(),
             total_memory: Some(16 * GIB),
             available_memory: Some(16 * GIB),
         }
@@ -596,7 +595,8 @@ mod tests {
             holds_layers: true,
             tensor_types: vec![12],
             least_file_bytes: 1_000,
-            bytes_per_token: 0,
+            conversation: ConversationMemory::default(),
+            recommended_sampling: Vec::new(),
             chat_template: None,
         }
     }
@@ -695,17 +695,47 @@ mod tests {
             ..qwen()
         };
         let header = HeaderFacts {
-            bytes_per_token: 1_024,
+            conversation: ConversationMemory {
+                bytes_per_token: Some(1_024),
+                trained_context: None,
+            },
             ..qwen_header()
         };
 
         assert_eq!(
             once_read(&barely, header),
             Verdict::Unusable(Reason::TooLarge(Some(MemoryShortage {
-                needed_bytes: 4 * GIB + 512 * 1_024,
+                needed_bytes: 4 * GIB + 16_384 * 1_024,
                 available_bytes: 4 * GIB,
             })))
         );
+    }
+
+    #[test]
+    fn a_long_conversation_the_catalogue_knows_of_counts_in_the_memory() {
+        // 4 GiB of weights, 1 GiB for the shortest conversation.
+        let hungry = |total: u64| ModelFacts {
+            conversation: ConversationMemory {
+                bytes_per_token: Some(64 * 1_024),
+                trained_context: Some(131_072),
+            },
+            total_memory: Some(total),
+            available_memory: Some(total),
+            ..qwen()
+        };
+
+        assert_eq!(
+            judge(&hungry(5 * GIB - 1), &llama()),
+            Verdict::Unusable(Reason::TooLarge(Some(MemoryShortage {
+                needed_bytes: 5 * GIB,
+                available_bytes: 5 * GIB - 1,
+            })))
+        );
+        assert_eq!(
+            judge(&hungry(6 * GIB), &llama()),
+            Verdict::UsableWithWarnings(vec![Warning::TightMemory])
+        );
+        assert_eq!(judge(&hungry(16 * GIB), &llama()), Verdict::Usable);
     }
 
     #[test]

@@ -62,7 +62,7 @@ mod tests {
     ) -> Result<Option<Verdict>, ApplicationError> {
         let judge = FileJudge {
             engine: &FakeEngineDescription::new(gguf_abilities()),
-            memory: &FakeSystemMemory::with_available(10_000),
+            memory: &FakeSystemMemory::with_available(16 * 1024 * 1024 * 1024),
         };
         check_remote_file(catalog, &judge, package)
     }

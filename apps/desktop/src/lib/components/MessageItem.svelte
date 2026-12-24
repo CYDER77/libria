@@ -7,6 +7,7 @@
 <script lang="ts">
   import type { ChatMessage } from '../chat/session.svelte'
   import { i18n } from '../i18n'
+  import { formatNumber } from '../models/format'
   import Markdown from './Markdown.svelte'
   import Reasoning from './Reasoning.svelte'
 
@@ -68,7 +69,7 @@
 
   /** `tokens` as the language writes numbers. */
   function count(tokens: number): string {
-    return new Intl.NumberFormat(i18n.locale).format(tokens)
+    return formatNumber(tokens, i18n.locale)
   }
 </script>
 

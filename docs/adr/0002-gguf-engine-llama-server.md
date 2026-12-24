@@ -323,7 +323,9 @@ From the spike:
 - start it with `--host 127.0.0.1 --port <port> --no-webui --offline`,
   the key in `LLAMA_API_KEY`, `GGML_NO_BACKTRACE` set, and **always a
   context size and one slot chosen by LibrIA** (`-c`, `-np 1`), with a
-  bounded `--cache-ram`: never `--fit`'s choice of context;
+  bounded `--cache-ram`: never `--fit`'s choice of context (**amended by
+  task 4b.8**: `--fit` chooses, within the margin LibrIA gives it, see the
+  end);
 - tie the server's life to the app: `PR_SET_PDEATHSIG` from the engine
   thread on Linux, a Job Object on Windows, SIGTERM (or its Windows
   equivalent) on exit;
@@ -560,3 +562,45 @@ The desktop app runs GGUF models with `libria-llama-server` only;
   tokens written (`timings.predicted_n`) tell them apart.
 - **A reply goes on** with `continue_final_message`, which wants
   `add_generation_prompt` false, from its answer or from its reasoning.
+
+## The window follows the model and the machine (2026-12-24, task 4b.8)
+
+**This amends the decision above**, which refused `--fit`'s choice of
+context. The maintainer chose: the model's whole context, shortened only to
+leave a tenth of the memory free (1 GiB at least), with no ceiling, and a
+model refused when it lacks the memory for 16,384 tokens (or for its own
+maximum, when shorter).
+
+- **How:** `--ctx-size 0 --fit on --fit-ctx <shortest> --fit-target
+  <margins>`. The window opened is read back from `/props`, never assumed.
+- **What `--fit` does not see.** It compares the model with what each card
+  says is free, or, without a card, with *all* the computer's memory, and
+  knows nothing of what other programs hold of a memory they share. So the
+  margin LibrIA gives (`window.rs`) holds three things: the tenth, what the
+  others take, and the 2 GiB of conversations set aside (`--cache-ram`).
+  Whether a card shares the memory is read in the Vulkan backend's log
+  (`uma: 1`), whose words may change with a build; when it is not known, the
+  margin counts as if it did.
+- **Qwen3.8-27B `UD-IQ1_S`** (Vulkan, 62 GB machine): all its 262,144
+  tokens, loaded in 7.5 to 13 s, 21.8 GiB in all; 27.5 GiB still available.
+  The conversation of the ROADMAP's diagnosis point 4, stuck at 4,101 tokens,
+  goes on, in the app too.
+- **What the longer window costs.** The memory is taken as the model loads,
+  whatever the length of the conversation: 16 GiB there.
+- **The GPU crash of Inkling 2** with a very large window can come back, since
+  there is no ceiling. When a load with a window `--fit` chose crashes or
+  lacks memory, it is tried once more with the shortest window. **Tested with
+  the fake server only**: the crash was not provoked again on the
+  development machine, whose screen uses the same GPU.
+- **An empty reply is the model's, not the window's.** Qwen3.8 `UD-IQ1_S`
+  sometimes stops at once on that conversation: 3 times out of 28 with the
+  sampling its file recommends and 1 out of 27 with the one before, the same
+  counts with a window of 8,192 tokens as with 262,144.
+- **The reasoning's budget goes with each request**
+  (`reasoning_budget_tokens`), half of the longest reply, now that this one
+  depends on the window. It replaces the start option of task 4b.7.
+- **Sampling:** `/props` gives the values the server uses but not where they
+  come from; the file's own `general.sampling.*` tells which are the
+  model's. Only the temperature, top-k, top-p and min-p are shown.
+- **Counting:** `/v1/chat/completions/input_tokens` takes the same body as a
+  reply and gives the exact count before the model reads anything.

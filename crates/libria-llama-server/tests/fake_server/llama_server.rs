@@ -41,6 +41,15 @@ struct Script {
     obeys_thinking: bool,
     /// The server refuses to apply the chat template.
     refuses_apply_template: bool,
+    /// The window it chooses when that is left to it (`--ctx-size 0`):
+    /// what the model was trained for, shortened to what fits. Never under
+    /// `--fit-ctx`.
+    fitting_context: usize,
+    /// What happens after `loading` when the window is left to it.
+    loading_fitted: Vec<Step>,
+    /// The sampling settings it uses when a request has none, as `/props`
+    /// names them; its own usual values otherwise.
+    sampling: Option<Value>,
 }
 
 /// One thing that happens.
@@ -71,6 +80,8 @@ enum Step {
 struct Server {
     key: String,
     context_size: usize,
+    /// Whether the window was left to it.
+    fitted: bool,
     script: Script,
     journal: PathBuf,
     ready: AtomicBool,
@@ -95,11 +106,23 @@ fn main() {
     if script.ignores_stop {
         ignore_stop();
     }
+    let asked: usize = value_of(&arguments, "--ctx-size").unwrap().parse().unwrap();
+    let context_size = if asked == 0 {
+        assert_eq!(value_of(&arguments, "--fit"), Some("on"));
+        let margins = value_of(&arguments, "--fit-target").expect("a margin");
+        let mut margins = margins.split(',').map(str::parse::<u64>);
+        assert!(margins.all(|margin| margin.is_ok()));
+        let shortest = value_of(&arguments, "--fit-ctx").expect("a shortest window");
+        script.fitting_context.max(shortest.parse().unwrap())
+    } else {
+        asked
+    };
     let host = value_of(&arguments, "--host").expect("a host");
     let port: u16 = value_of(&arguments, "--port").unwrap().parse().unwrap();
     let server = Arc::new(Server {
         key: env::var("LLAMA_API_KEY").expect("a key"),
-        context_size: value_of(&arguments, "--ctx-size").unwrap().parse().unwrap(),
+        context_size,
+        fitted: asked == 0,
         journal: PathBuf::from(format!("{model}.journal")),
         ready: AtomicBool::new(false),
         reasoning_ended: AtomicBool::new(false),
@@ -152,7 +175,12 @@ fn judge_template(file: &Path) -> ! {
 fn list_devices() -> ! {
     let beside = env::current_exe().unwrap().with_file_name("devices.txt");
     let devices = fs::read_to_string(beside).unwrap_or("  (none)\n".to_owned());
-    print!("Available devices:\n{devices}");
+    // What it finds of each card, its log says, not the list.
+    let (found, listed): (Vec<&str>, Vec<&str>) = devices
+        .lines()
+        .partition(|line| line.contains("ggml_vulkan: "));
+    eprintln!("{}", found.join("\n"));
+    println!("Available devices:\n{}", listed.join("\n"));
     process::exit(0);
 }
 
@@ -222,6 +250,9 @@ impl Server {
     fn load(&self, model: &Path) {
         eprintln!("0.00.000.001 I srv    load_model: loading model");
         self.script.loading.iter().for_each(run);
+        if self.fitted {
+            self.script.loading_fitted.iter().for_each(run);
+        }
         let mut start = [0; 8];
         File::open(model).unwrap().read_exact(&mut start).unwrap();
         if start != *b"GGUF\x03\0\0\0" {
@@ -259,7 +290,12 @@ impl Server {
                 respond(&mut connection, 200, &json!({ "success": known }));
             }
             "/props" => {
-                let settings = json!({ "n_ctx": self.context_size });
+                let usual = json!({
+                    "temperature": 0.800000011920929, "top_k": 40,
+                    "top_p": 0.949999988079071, "min_p": 0.05000000074505806,
+                });
+                let sampling = self.script.sampling.clone().unwrap_or(usual);
+                let settings = json!({ "n_ctx": self.context_size, "params": sampling });
                 let properties = json!({ "default_generation_settings": settings });
                 respond(&mut connection, 200, &properties);
             }
@@ -271,10 +307,13 @@ impl Server {
                 let prompt = json!({ "prompt": self.apply_template(&body) });
                 respond(&mut connection, 200, &prompt);
             }
-            "/tokenize" => {
-                let words = body["content"].as_str().unwrap().split_whitespace();
-                let tokens: Vec<usize> = words.enumerate().map(|(number, _)| number).collect();
-                respond(&mut connection, 200, &json!({ "tokens": tokens }));
+            "/v1/chat/completions/input_tokens" if self.script.refuses_apply_template => {
+                let refusal = error("the template refuses it", "invalid_request_error");
+                respond(&mut connection, 400, &refusal);
+            }
+            "/v1/chat/completions/input_tokens" => {
+                let tokens = self.apply_template(&body).split_whitespace().count();
+                respond(&mut connection, 200, &json!({ "input_tokens": tokens }));
             }
             other => panic!("the real server has no {other}"),
         }

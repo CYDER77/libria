@@ -128,11 +128,28 @@ them; the spike that backs it is on the `spike/safetensors` branch
   chat models, most are BF16) is said to need twice what it does.
   Approach: read `torch_dtype` from `config.json`, which the hub gives
   with `config=true`, and halve the weights of an F32 model.
+- **Drop our own Qwen2 network** (`libria-candle`'s `qwen2.rs`) once candle
+  reads a conversation in blocks in F16 and places the tokens in F32
+  ([ADR 0001](docs/adr/0001-safetensors-engine.md)). Both defects are still
+  to be reported upstream.
+- **Read a conversation faster on the CPU.** candle reads some 2.3 times
+  faster in F32 than in F16, but writes 1.5 times slower, for twice the
+  memory. Worth a try where the memory allows it.
 
 ## Conversations
 
-- **Editable generation settings.** Temperature, top_p and `max_tokens`
-  always use their defaults.
+- **Editable generation settings.** The temperature, top-p and longest reply
+  are those that suit the model (task 4b.8), shown in My models but not
+  editable. What is missing is the screen and a place to keep the choices:
+  the domain's `ReplyChoices` already replaces the model's values, and the
+  worker holds one (`Coordinator::choices`), empty for now. To add with it:
+  - top-k and min-p, which `ReplyChoices` does not hold;
+  - a limit on the context window, for who would rather keep the memory:
+    Qwen3.8's takes 16 GiB as soon as it loads.
+- **Apply every recommended setting.** A model may also recommend a
+  repetition penalty (Qwen2.5's `generation_config.json` does), and a
+  safetensors one a min-p. llama-server applies those of a GGUF file, but
+  the repetition penalty is not shown; `libria-candle` applies neither.
 
 ## Desktop app
 
@@ -181,6 +198,12 @@ Since task 4b.7 (2026-12-23) the reasoning of point 4 is kept and shown
 apart from the answer, has a budget of half the reply, and is sent back
 only to a model whose template reads it, while there is room; a reply cut
 by a limit says so, and can go on.
+Since task 4b.8 (2026-12-24) the window of point 4 is the model's own,
+shortened only to leave a tenth of the memory free: 262,144 tokens for
+Qwen3.8 on this machine, in place of 4,096. The conversation kept in
+libria-dev.db goes on, tried on a copy of it. The 1-bit file of point 5 still
+stops without a word on it now and then (3 tries out of 28), whatever the
+window.
 
 1. **Vision projectors offered as models.** Six `mmproj-….gguf` files
    (5.8 GB: five of Qwen3.8-Flash-Next, one of Inkling 2) are the image

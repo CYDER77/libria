@@ -36,6 +36,24 @@ impl Default for GenerationParams {
     }
 }
 
+/// What the user chose for the replies: each setting left out is LibrIA's to
+/// fill, with what the model recommends or what suits it. The default leaves
+/// everything out.
+///
+/// The fields are public because each one is already valid by its type and
+/// no rule links them.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ReplyChoices {
+    /// How random the choice of the next token is.
+    pub temperature: Option<Temperature>,
+    /// The share of probable tokens the model chooses from.
+    pub top_p: Option<TopP>,
+    /// The most tokens one reply may have, its reasoning included.
+    pub max_tokens: Option<MaxTokens>,
+    /// Whether replies are reproducible.
+    pub seed: Seed,
+}
+
 /// How random the model's choice of the next token is.
 ///
 /// Valid range: 0.0 to 2.0, both included. At 0 the model always picks the
@@ -116,9 +134,10 @@ impl Default for TopP {
 /// The most tokens the model may generate for one reply; generation stops
 /// there even if the reply is unfinished.
 ///
-/// Valid range: 1 or more. The real upper limit is the model's context
-/// window, which the domain does not know, so the inference adapter must
-/// cap it. Default: 2048, enough for a long answer without a runaway.
+/// Valid range: 1 or more. The real upper limit is the room left in the
+/// model's context window, which the inference adapter knows. What suits a
+/// window is [`MaxTokens::for_window`]; the default, 2048, is for a model
+/// whose window is not known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MaxTokens(u32);
 
@@ -136,6 +155,16 @@ impl MaxTokens {
         } else {
             Err(DomainError::InvalidMaxTokens)
         }
+    }
+
+    /// The longest reply that suits a context window of `window` tokens: a
+    /// share of it, so that a conversation has room for several, more for a
+    /// model that `reasons`, whose reasoning counts in the reply. Capped, as
+    /// a model that goes round in circles would otherwise fill a large window
+    /// before it stops.
+    pub fn for_window(window: u32, reasons: bool) -> Self {
+        let (share, most) = if reasons { (2, 16_384) } else { (4, 8_192) };
+        Self((window / share).clamp(Self::MIN, most))
     }
 
     /// The limit as a number, for the inference engine.
@@ -246,6 +275,25 @@ mod tests {
     #[test]
     fn the_default_max_tokens_is_2048() {
         assert_eq!(MaxTokens::default().value(), 2048);
+    }
+
+    #[test]
+    fn a_reply_takes_a_quarter_of_the_window_and_half_for_a_model_that_reasons() {
+        assert_eq!(MaxTokens::for_window(16_384, false).value(), 4_096);
+        assert_eq!(MaxTokens::for_window(16_384, true).value(), 8_192);
+        assert_eq!(MaxTokens::for_window(4_096, false).value(), 1_024);
+    }
+
+    #[test]
+    fn a_reply_does_not_grow_without_end_with_the_window() {
+        assert_eq!(MaxTokens::for_window(262_144, false).value(), 8_192);
+        assert_eq!(MaxTokens::for_window(1_048_576, true).value(), 16_384);
+    }
+
+    #[test]
+    fn a_reply_has_a_token_even_in_an_absurd_window() {
+        assert_eq!(MaxTokens::for_window(0, false).value(), 1);
+        assert_eq!(MaxTokens::for_window(1, true).value(), 1);
     }
 
     #[test]

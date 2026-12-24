@@ -27,7 +27,9 @@ use libria_application::ports::{
     InferenceEngine, InferenceError, NextStep, OnChunk, StopReason, ThinkingControls,
 };
 use libria_desktop::{ChatWorker, MessageView, RoleView, WorkerEvents, WorkerPorts};
-use libria_domain::{ConversationId, GenerationParams, Message, ModelDescriptor, ReplyPart};
+use libria_domain::{
+    ConversationId, GenerationParams, Message, ModelDescriptor, ModelSettings, ReplyPart,
+};
 use libria_store::SqliteConversationRepository;
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -66,6 +68,18 @@ impl InferenceEngine for EndlessEngine {
 
     fn thinking_controls(&self) -> ThinkingControls {
         ThinkingControls::default()
+    }
+
+    fn settings(&self) -> Option<ModelSettings> {
+        None
+    }
+
+    fn count_tokens(
+        &mut self,
+        _messages: &[Message],
+        _params: GenerationParams,
+    ) -> Result<u32, InferenceError> {
+        Err(InferenceError::NoModelLoaded)
     }
 
     fn generate(

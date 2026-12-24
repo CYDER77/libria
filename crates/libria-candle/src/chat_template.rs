@@ -22,6 +22,7 @@ pub(crate) struct ChatTemplate {
     bos_token: Option<String>,
     eos_token: Option<String>,
     obeys_thinking: bool,
+    writes_reasoning: bool,
 }
 
 /// How a conversation is laid out.
@@ -70,11 +71,13 @@ impl ChatTemplate {
         bos_token: Option<String>,
         eos_token: Option<String>,
     ) -> Result<Self, InferenceError> {
+        let writes_reasoning = libria_domain::ChatTemplate::new(source.as_str()).writes_reasoning();
         let mut template = Self {
             environment: environment(source)?,
             bos_token,
             eos_token,
             obeys_thinking: false,
+            writes_reasoning,
         };
         let sample = Message::new(Role::User, "Hello")
             .map_err(|error| failure("the sample conversation cannot be written", error))?;
@@ -91,6 +94,11 @@ impl ChatTemplate {
     /// Whether the template can tell the model not to think.
     pub(crate) fn obeys_thinking(&self) -> bool {
         self.obeys_thinking
+    }
+
+    /// Whether the template is one of a model that thinks.
+    pub(crate) fn writes_reasoning(&self) -> bool {
+        self.writes_reasoning
     }
 
     /// The text of the tokenizer's end token, such as `<|im_end|>`, when

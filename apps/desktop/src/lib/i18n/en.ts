@@ -4,6 +4,8 @@ import type {
   ModelFormat,
   ModelWarning,
   ReasonCode,
+  SamplingSetting,
+  SettingSource,
   StartupProblemKind,
 } from '../api'
 
@@ -64,6 +66,23 @@ export const en = {
     removeDeletes: (size: string) => `Its files will be deleted from your disk (${size} freed).`,
     removeForgets: 'Its files stay where they are; LibrIA only forgets them.',
     inUseCannotRemove: 'Load another model before removing this one.',
+    // What the model in use runs with
+    runsWith: 'Settings of the model in use',
+    contextWindow: 'Context window',
+    tokens: (count: string) => `${count} tokens`,
+    shortened: (trained: string) => `shortened to fit in memory: it can read ${trained}`,
+    longestReply: 'Longest reply',
+    settings: {
+      temperature: 'Temperature',
+      top_k: 'Top-k',
+      top_p: 'Top-p',
+      min_p: 'Min-p',
+    } satisfies Record<SamplingSetting, string>,
+    sources: {
+      user: 'your choice',
+      model: 'recommended by the model',
+      default: 'usual value',
+    } satisfies Record<SettingSource, string>,
     // Downloads
     progress: (done: string, total: string) => `${done} of ${total}`,
     remaining: (duration: string) => `about ${duration} left`,
@@ -204,6 +223,10 @@ export const en = {
     cutByLength: (tokens: string) => `Cut: maximum length reached (${tokens} tokens).`,
     cutByContext: (tokens: string) =>
       `Cut: the conversation fills the model’s window (${tokens} tokens).`,
+    /** Names the notice below, for screen readers. */
+    windowNotice: 'Length of the conversation',
+    nearlyFull: (tokens: string, window: string) =>
+      `This conversation takes ${tokens} of the ${window} tokens the model can read at once: its next reply may be cut.`,
     continue: 'Continue',
     /** Under a message of the user's that got no reply. */
     noReply: 'No reply.',

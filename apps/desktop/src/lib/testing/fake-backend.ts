@@ -7,6 +7,7 @@
 // downloads, one at a time, which move on only when the test says.
 
 import type {
+  ContextUse,
   ConversationSummary,
   ConversationView,
   DownloadFailure,
@@ -18,10 +19,12 @@ import type {
   GenerationState,
   GenerationStateChange,
   Interruption,
+  LoadedModel,
   LoadFailure,
   LocalModelView,
   MessageView,
   ModelFormat,
+  ModelSettings,
   Offer,
   PackageFile,
   Reason,
@@ -287,6 +290,8 @@ export class FakeBackend implements Backend {
   readonly loads: string[] = []
   /** What can be asked of the thinking of the models it loads. */
   thinkingControls: ThinkingControls = { canBeTurnedOff: false, canBeEnded: false }
+  /** What the next model loaded runs with. */
+  modelSettings: ModelSettings | null = null
   /** How many conversations it was asked to start. */
   created = 0
   /** Every message it was asked to send, oldest first. */
@@ -348,10 +353,11 @@ export class FakeBackend implements Backend {
   /** "owner/name/file" of each download cancelled, oldest first. */
   readonly cancels: string[] = []
 
-  #load: Pending<ThinkingControls> | null = null
+  #load: Pending<LoadedModel> | null = null
   #check: Pending<Verdict> | null = null
   #replies: PendingReply[] = []
   #listeners = new Set<(change: GenerationStateChange) => void>()
+  #contextListeners = new Set<(used: ContextUse) => void>()
   #downloadListeners = new Set<(downloads: DownloadView[]) => void>()
   #libraryListeners = new Set<() => void>()
   #lastTime = 0
@@ -418,16 +424,16 @@ export class FakeBackend implements Backend {
     return Promise.resolve({ ...model })
   }
 
-  loadModel(path: string): Promise<ThinkingControls> {
+  loadModel(path: string): Promise<LoadedModel> {
     this.loads.push(path)
-    const { promise, control } = pending<ThinkingControls>()
+    const { promise, control } = pending<LoadedModel>()
     this.#load = control
     return promise
   }
 
   /** Ends the pending load with success. */
   finishLoading(): void {
-    this.#load?.resolve({ ...this.thinkingControls })
+    this.#load?.resolve({ thinking: { ...this.thinkingControls }, settings: this.modelSettings })
     this.#load = null
   }
 
@@ -896,6 +902,20 @@ export class FakeBackend implements Backend {
   stopGeneration(conversationId: string): Promise<void> {
     this.stops.push(conversationId)
     return Promise.resolve()
+  }
+
+  onContextUse(handler: (used: ContextUse) => void): Promise<() => void> {
+    this.#contextListeners.add(handler)
+    return Promise.resolve(() => {
+      this.#contextListeners.delete(handler)
+    })
+  }
+
+  /** Tells the page how much of the model's window a conversation takes, as the worker does. */
+  tellContextUse(used: ContextUse): void {
+    for (const listener of this.#contextListeners) {
+      listener(used)
+    }
   }
 
   onGenerationStateChange(

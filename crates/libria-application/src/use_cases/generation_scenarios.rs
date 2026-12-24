@@ -3,9 +3,7 @@
 //! one that keeps the books) are called here one after the other, on one
 //! thread, with fakes.
 
-use libria_domain::{
-    ConversationId, GenerationParams, Message, ModelDescriptor, ModelFormat, Role,
-};
+use libria_domain::{ConversationId, Message, ModelDescriptor, ModelFormat, ReplyChoices, Role};
 
 use crate::ApplicationError;
 use crate::fakes::{
@@ -62,11 +60,7 @@ impl App {
     }
 
     fn start(&mut self) -> Option<ReplyJob<FakeReplyListener>> {
-        start_next_reply(
-            &mut self.queue,
-            &self.repository,
-            GenerationParams::default(),
-        )
+        start_next_reply(&mut self.queue, &self.repository, ReplyChoices::default())
     }
 
     fn write_and_finish(&mut self, job: ReplyJob<FakeReplyListener>) {

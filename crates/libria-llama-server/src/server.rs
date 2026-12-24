@@ -10,17 +10,22 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use libria_application::ports::{InferenceError, NextStep, OnChunk, StopReason, ThinkingControls};
-use libria_domain::{ChatTemplate, GenerationParams, MaxTokens, Message, ReplyPart, Role};
+use libria_domain::{
+    ChatTemplate, GenerationParams, HeaderFacts, MaxTokens, Message, ModelSettings, ReplyPart,
+    Role, SamplingSetting,
+};
 
 use crate::capabilities::engine_name;
 use crate::client::{Answer, Client, is_timeout};
 use crate::command::{self, ApiKey};
 use crate::log::{LastLines, ServerLog};
+use crate::properties::{context_size_in, sampling_in};
 use crate::refusal::reason_in;
 use crate::request::{Prompt, chat_request};
 use crate::sse::{Piece, ReplyEvent, error_in, next_event};
-use crate::template::{TemplateAbilities, context_size_in, reasoning_can_be_ended};
+use crate::template::{TemplateAbilities, reasoning_can_be_ended};
 use crate::tied_child::TiedChild;
+use crate::window::Window;
 use crate::{LlamaServerSettings, ServerProgram};
 
 /// How often a server that loads its model is asked whether it is ready.
@@ -38,9 +43,8 @@ pub(crate) struct Server {
     log: ServerLog,
     client: Client,
     settings: LlamaServerSettings,
-    /// The size of the context window, in tokens: the one asked for, or
-    /// what the model was trained for if it is less.
-    context_size: u32,
+    /// How the model runs, the window the server opened among others.
+    model: ModelSettings,
     template: TemplateAbilities,
     /// Whether the reasoning can be ended before the model ends it.
     reasoning_can_be_ended: bool,
@@ -59,16 +63,18 @@ impl fmt::Debug for Server {
 
 impl Server {
     /// Starts `program`, already checked, with the model at `model`, whose
-    /// chat template is `template`, and waits until it can write replies.
+    /// header says `facts`, and the context window `window`, then waits
+    /// until it can write replies.
     pub(crate) fn start(
         program: &ServerProgram,
         model: &Path,
-        template: Option<&ChatTemplate>,
+        facts: &HeaderFacts,
         settings: LlamaServerSettings,
+        window: &Window,
     ) -> Result<Self, InferenceError> {
         let key = ApiKey::random().map_err(|error| failure(&error))?;
         let port = free_port().map_err(|error| failure(&error))?;
-        let reasoning_can_be_ended = reasoning_can_be_ended(template);
+        let template = facts.chat_template.as_ref();
         let mut command = command::serve(
             program,
             std::env::vars_os(),
@@ -76,7 +82,7 @@ impl Server {
             port,
             &key,
             &settings,
-            reasoning_can_be_ended,
+            window,
         );
         let (output, server_output) = io::pipe().map_err(|error| failure(&error))?;
         let server_errors = server_output.try_clone().map_err(|e| failure(&e))?;
@@ -90,27 +96,40 @@ impl Server {
             log: ServerLog::follow(output).map_err(|error| failure(&error))?,
             client: Client::new(port, &key, settings.silence_timeout),
             settings,
-            context_size: settings.context_size.get(),
+            model: ModelSettings {
+                context_tokens: window.least_tokens(),
+                trained_tokens: facts.conversation.trained_context,
+                reasons: template.is_some_and(ChatTemplate::writes_reasoning),
+                sampling: Vec::new(),
+            },
             template: TemplateAbilities::default(),
-            reasoning_can_be_ended,
+            reasoning_can_be_ended: reasoning_can_be_ended(template),
             folders: [model, &program.executable].map(folder_of),
         };
         server.wait_until_ready()?;
-        server.learn_about_the_model();
+        server.learn_about_the_model(&facts.recommended_sampling);
         Ok(server)
     }
 
     /// Asks the server, now ready, what LibrIA must know of its model to
     /// write to it. What it does not say keeps its first value: the model
     /// can chat all the same.
-    fn learn_about_the_model(&mut self) {
+    fn learn_about_the_model(&mut self, recommended_sampling: &[SamplingSetting]) {
         self.template = TemplateAbilities::of(&self.client);
         match self.client.properties() {
             Ok(properties) => {
-                self.context_size = context_size_in(&properties).unwrap_or(self.context_size);
+                if let Some(tokens) = context_size_in(&properties) {
+                    self.model.context_tokens = tokens;
+                }
+                self.model.sampling = sampling_in(&properties, recommended_sampling);
             }
             Err(error) => tracing::warn!("could not read the server's properties: {error}"),
         }
+    }
+
+    /// How the model runs.
+    pub(crate) fn model_settings(&self) -> &ModelSettings {
+        &self.model
     }
 
     pub(crate) fn thinking_controls(&self) -> ThinkingControls {
@@ -188,6 +207,22 @@ impl Server {
         }
     }
 
+    /// How many tokens the model reads to write the reply that follows
+    /// `messages`, or to go on with the last one.
+    pub(crate) fn count_tokens(
+        &mut self,
+        messages: &[Message],
+        params: GenerationParams,
+    ) -> Result<u32, InferenceError> {
+        if let Some(status) = self.process.status() {
+            return Err(self.crash(status));
+        }
+        let prompt = self.prompt(messages, params);
+        self.client
+            .count_tokens(&prompt)
+            .map_err(|error| failure(&error))
+    }
+
     /// What the model reads. A template that gives it its earlier reasoning
     /// again gets it, as the model was trained with, unless the reply would
     /// then lack room: a few long reasonings fill the context window.
@@ -202,7 +237,7 @@ impl Server {
             return answers_alone;
         }
         let whole = Prompt::new(messages, true, thinking);
-        match self.tokens_of(&whole) {
+        match self.client.count_tokens(&whole) {
             Ok(tokens) if self.leaves_room(tokens, params.max_tokens) => whole,
             Ok(_) => answers_alone,
             Err(error) => {
@@ -212,22 +247,16 @@ impl Server {
         }
     }
 
-    fn tokens_of(&self, prompt: &Prompt<'_>) -> io::Result<usize> {
-        self.client
-            .count_tokens(&self.client.apply_template(prompt)?)
-    }
-
     /// Whether a reply of `max_tokens` fits after a prompt of `tokens`.
-    fn leaves_room(&self, tokens: usize, max_tokens: MaxTokens) -> bool {
-        let tokens = u32::try_from(tokens).unwrap_or(u32::MAX);
-        tokens.saturating_add(max_tokens.value()) <= self.context_size
+    fn leaves_room(&self, tokens: u32, max_tokens: MaxTokens) -> bool {
+        tokens.saturating_add(max_tokens.value()) <= self.model.context_tokens
     }
 
     /// Which limit ended a reply of `tokens`: when the length asked for was
     /// not reached, the context window was full.
     fn limit_met(&self, tokens: u32, max_tokens: MaxTokens) -> StopReason {
         if tokens < max_tokens.value() {
-            StopReason::FullContext(self.context_size)
+            StopReason::FullContext(self.model.context_tokens)
         } else {
             StopReason::MaxTokens
         }

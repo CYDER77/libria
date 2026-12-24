@@ -1,6 +1,6 @@
 use std::ops::RangeInclusive;
 
-use libria_domain::HeaderFacts;
+use libria_domain::{ConversationMemory, HeaderFacts};
 
 use crate::facts::Values;
 
@@ -53,11 +53,28 @@ pub fn read_header(prefix: &[u8]) -> Result<HeaderReading, GgufError> {
     }
 }
 
+/// What a conversation takes in the model of the GGUF file that starts with
+/// `prefix`, which need not hold the whole header: the sizes of a model come
+/// before its vocabulary, the bulk of the header. Nothing is known (the
+/// default) when `prefix` ends before the vocabulary starts, since a size
+/// may be missing, or is no GGUF header.
+pub fn read_conversation(prefix: &[u8]) -> ConversationMemory {
+    let mut values = Values::default();
+    match Fields::of(prefix).header_into(&mut values) {
+        Err(Stop::Short(_)) if !values.reached_the_vocabulary() => ConversationMemory::default(),
+        Ok(_) | Err(Stop::Short(_)) => values.conversation(),
+        Err(Stop::Refused(_)) => ConversationMemory::default(),
+    }
+}
+
 /// The four bytes every GGUF file starts with.
 const SIGNATURE: &[u8] = b"GGUF";
 /// The versions of the format this reader knows: the only ones llama.cpp
 /// still reads.
 const VERSIONS: RangeInclusive<u32> = 2..=3;
+/// The longest list of numbers that is kept: one per layer of a model, of
+/// which the largest has a hundred or two. A vocabulary has one per word.
+const LONGEST_KEPT_LIST: u64 = 4_096;
 /// The most dimensions a tensor has in llama.cpp.
 const MAX_DIMENSIONS: u32 = 4;
 /// The fewest bytes a metadata entry takes: the length of its key, its
@@ -154,13 +171,18 @@ impl<'prefix> Fields<'prefix> {
         Ok(self.position as u64)
     }
 
-    /// One metadata entry, kept in `values` when it is a text or a
-    /// non-negative integer.
+    /// One metadata entry, kept in `values` when it is a text, a
+    /// non-negative integer or a short list of them.
     fn entry_into(&mut self, values: &mut Values<'prefix>) -> Result<(), Stop> {
         let key = self.text()?;
+        values.key(key);
         match self.u32()? {
             STRING => values.text(key, self.text()?),
-            ARRAY => self.skip_list()?,
+            ARRAY => {
+                if let Some(numbers) = self.list()? {
+                    values.list(key, numbers);
+                }
+            }
             value_type => {
                 if let Some(integer) = self.number(value_type)? {
                     values.integer(key, integer);
@@ -192,7 +214,9 @@ impl<'prefix> Fields<'prefix> {
         Ok(u64::try_from(integer).ok())
     }
 
-    fn skip_list(&mut self) -> Result<(), Stop> {
+    /// A list, passed over: given when it is a short one of non-negative
+    /// integers, or of booleans, as 0 and 1.
+    fn list(&mut self) -> Result<Option<Vec<u64>>, Stop> {
         let item_type = self.u32()?;
         let count = self.u64()?;
         if item_type == STRING {
@@ -200,12 +224,17 @@ impl<'prefix> Fields<'prefix> {
                 self.items_to_follow = left.saturating_mul(SMALLEST_TEXT);
                 self.text()?;
             }
-            return Ok(());
+            return Ok(None);
         }
         // A list of lists is refused, as llama.cpp does.
         let size = number_size(item_type).ok_or(damaged("a list of an unknown type"))?;
-        self.bytes(size.saturating_mul(count))?;
-        Ok(())
+        let mut items = Fields::of(self.bytes(size.saturating_mul(count))?);
+        if count > LONGEST_KEPT_LIST {
+            return Ok(None);
+        }
+        // Read as the number of one byte that a boolean is.
+        let item_type = if item_type == BOOL { UINT8 } else { item_type };
+        (0..count).map(|_| items.number(item_type)).collect()
     }
 
     /// What follows a tensor's name: its dimensions, passed over, then its
@@ -273,7 +302,7 @@ fn number_size(value_type: u32) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::{CandidateForm, ChatTemplate};
+    use libria_domain::{CandidateForm, ChatTemplate, ConversationMemory};
 
     use super::*;
     use crate::test_support::{GgufBytes, value_type};
@@ -328,7 +357,8 @@ mod tests {
                 holds_layers: true,
                 tensor_types: vec![0],
                 least_file_bytes: a_model().build().len().next_multiple_of(32) as u64 + 32,
-                bytes_per_token: 0,
+                conversation: ConversationMemory::default(),
+                recommended_sampling: Vec::new(),
                 chat_template: Some(ChatTemplate::new(TEMPLATE)),
             }
         );
@@ -346,10 +376,56 @@ mod tests {
                 // The header takes 86 bytes; the tensor starts at the next
                 // multiple of 32.
                 least_file_bytes: 96,
-                bytes_per_token: 0,
+                conversation: ConversationMemory::default(),
+                recommended_sampling: Vec::new(),
                 chat_template: None,
             }
         );
+    }
+
+    /// The start of a real header: the model's sizes, then its vocabulary.
+    fn with_a_vocabulary(sizes: GgufBytes) -> Vec<u8> {
+        let words = vec!["word"; 1_000];
+        sizes
+            .text("tokenizer.ggml.model", "gpt2")
+            .texts("tokenizer.ggml.tokens", &words)
+            .build()
+    }
+
+    #[test]
+    fn what_a_conversation_takes_is_known_before_the_vocabulary_is_read() {
+        let sizes = GgufBytes::default()
+            .text("general.architecture", "qwen2")
+            .u32("qwen2.context_length", 32_768)
+            .u32("qwen2.block_count", 24)
+            .u32("qwen2.attention.head_count_kv", 2)
+            .u32("qwen2.attention.key_length", 64)
+            .u32("qwen2.attention.value_length", 64);
+        let bytes = with_a_vocabulary(sizes);
+        let whole = ConversationMemory {
+            bytes_per_token: Some(24 * 2 * 128 * 2),
+            trained_context: Some(32_768),
+        };
+
+        assert_eq!(read_conversation(&bytes), whole);
+        assert_eq!(read_conversation(&bytes[..1_000]), whole);
+    }
+
+    #[test]
+    fn what_a_conversation_takes_is_not_guessed_from_part_of_the_sizes() {
+        // Cut before the pattern that says which layers slide, or in bytes
+        // that are no header.
+        let sizes = GgufBytes::default()
+            .text("general.architecture", "qwen2")
+            .u32("qwen2.context_length", 32_768)
+            .u32("qwen2.block_count", 2)
+            .u32("qwen2.attention.head_count_kv", 2);
+        let bytes = with_a_vocabulary(sizes);
+        let vocabulary = bytes.windows(9).position(|at| at == b"tokenizer").unwrap();
+
+        for start in [&bytes[..vocabulary], &b"PK\x03\x04"[..], b""] {
+            assert_eq!(read_conversation(start), ConversationMemory::default());
+        }
     }
 
     #[test]

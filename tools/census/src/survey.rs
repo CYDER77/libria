@@ -4,8 +4,8 @@
 use libria_application::ports::{EngineDescription, SystemMemory};
 use libria_application::use_cases::{FileJudge, judge_repository};
 use libria_domain::{
-    Candidate, CandidateForm, FileHeader, Judgement, ModelFile, ModelFormat, RemoteFile,
-    RepositoryFacts, RepositoryId,
+    Candidate, CandidateForm, ConversationMemory, FileHeader, Judgement, ModelFile, ModelFormat,
+    RemoteFile, RepositoryFacts, RepositoryId,
 };
 use libria_hub::RepositoryDetails;
 use serde::Deserialize;
@@ -232,7 +232,14 @@ fn judge_in(
     let of_models = facts
         .of(format)
         .of_models_among(candidates, &engine.abilities());
-    let judgements = judge_repository(engine, judges.memory, files, facts);
+    let judgements = judge_repository(
+        engine,
+        judges.memory,
+        files,
+        facts,
+        // Not asked, one more request for each repository.
+        ConversationMemory::default(),
+    );
     Found {
         architecture: of_models.architecture,
         best: Judgement::best(&judgements).cloned(),

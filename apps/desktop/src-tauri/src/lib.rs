@@ -3,7 +3,8 @@
 //! The inference engine and the conversations live on the threads of the
 //! [`ChatWorker`]; the Tauri commands only pass requests to it. Failures
 //! reach the frontend as [`ErrorCode`]s, which the UI translates, and each
-//! conversation's state changes as [`GENERATION_STATE_EVENT`] events.
+//! conversation's state changes as [`GENERATION_STATE_EVENT`] events, what
+//! it takes of the model's context window as [`CONTEXT_USE_EVENT`] ones.
 
 mod catalogue;
 mod commands;
@@ -20,13 +21,14 @@ pub use error_code::ErrorCode;
 pub use startup::StartupError;
 pub use system::{engines, server_program, startup_environment};
 pub use views::{
-    ChecksumView, ChunkView, ConversationSummaryView, ConversationView, DOWNLOADS_EVENT,
-    DownloadRequestView, DownloadStateView, DownloadView, FailureView, FileChoiceView, FormatView,
-    GENERATION_STATE_EVENT, GenerationStateView, InterruptionView, LIBRARY_EVENT, LoadFailureView,
-    LocalModelView, MemoryFitView, MessageView, ModelFailureView, ModelOriginView, OfferView,
+    CONTEXT_USE_EVENT, ChecksumView, ChunkView, ContextUseView, ConversationSummaryView,
+    ConversationView, DOWNLOADS_EVENT, DownloadRequestView, DownloadStateView, DownloadView,
+    FailureView, FileChoiceView, FormatView, GENERATION_STATE_EVENT, GenerationStateView,
+    InterruptionView, LIBRARY_EVENT, LoadFailureView, LoadedModelView, LocalModelView,
+    MemoryFitView, MessageView, ModelFailureView, ModelOriginView, ModelSettingsView, OfferView,
     PackageFileView, ReasonView, RemoteModelView, ReplyPartView, RepositoryFilesView, RoleView,
-    SearchPageView, SetAsideView, StartupProblemView, StateChangeView, ThinkingControlsView,
-    VerdictView, WarningView,
+    SamplingSettingView, SamplingValueView, SearchPageView, SetAsideView, SettingSourceView,
+    StartupProblemView, StateChangeView, ThinkingControlsView, VerdictView, WarningView,
 };
 pub use worker::{ChatWorker, Shutdown, WorkerEvents, WorkerPorts};
 
@@ -170,10 +172,14 @@ fn start_worker(app: &App) -> Result<ChatWorker, StartupError> {
 /// listens to. Sending fails only when the window is gone, and then no one
 /// is left to tell.
 fn window_events(app: &AppHandle) -> WorkerEvents {
-    let (states, downloads, library) = (app.clone(), app.clone(), app.clone());
+    let (states, contexts) = (app.clone(), app.clone());
+    let (downloads, library) = (app.clone(), app.clone());
     WorkerEvents {
         on_state: Box::new(move |change: StateChange| {
             let _ = states.emit(GENERATION_STATE_EVENT, StateChangeView::from(change));
+        }),
+        on_context: Box::new(move |conversation, used| {
+            let _ = contexts.emit(CONTEXT_USE_EVENT, ContextUseView::new(conversation, used));
         }),
         on_downloads: Box::new(move |list: Vec<DownloadView>| {
             let _ = downloads.emit(DOWNLOADS_EVENT, list);

@@ -24,4 +24,4 @@ mod header;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
-pub use header::{GgufError, HeaderReading, MAX_HEADER_BYTES, read_header};
+pub use header::{GgufError, HeaderReading, MAX_HEADER_BYTES, read_conversation, read_header};

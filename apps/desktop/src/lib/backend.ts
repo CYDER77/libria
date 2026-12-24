@@ -3,18 +3,19 @@
 // a fake. The same idea as the ports of libria-application, on the UI side.
 
 import type {
+  ContextUse,
   ConversationSummary,
   ConversationView,
   DownloadRequest,
   DownloadView,
   GenerationStateChange,
+  LoadedModel,
   LocalModelView,
   ModelFormat,
   ReplyChunk,
   RepositoryFiles,
   SearchPage,
   StartupProblem,
-  ThinkingControls,
   Verdict,
 } from './api'
 
@@ -36,9 +37,10 @@ export interface Backend {
   importModel(path: string): Promise<LocalModelView>
   /**
    * Loads the model of the library at `path`; resolves once it is loaded,
-   * with what can be asked of its thinking, or rejects with a `LoadFailure`.
+   * with what can be asked of its thinking and what it runs with, or rejects
+   * with a `LoadFailure`.
    */
-  loadModel(path: string): Promise<ThinkingControls>
+  loadModel(path: string): Promise<LoadedModel>
   /** Every model of the library, in the order they were added. */
   listModels(): Promise<LocalModelView[]>
   /** Takes the model at `path` out of the library, deleting its files if downloaded. */
@@ -108,6 +110,12 @@ export interface Backend {
   onGenerationStateChange(
     handler: (change: GenerationStateChange) => void,
   ): Promise<() => void>
+  /**
+   * Calls `handler` with how much of the model's window a conversation takes,
+   * before each reply and after it. Resolves with the function that stops
+   * listening.
+   */
+  onContextUse(handler: (used: ContextUse) => void): Promise<() => void>
   /** Opens a web link in the user's default browser, outside the app. */
   openLink(url: string): Promise<void>
   /** Puts `text` on the system clipboard. */

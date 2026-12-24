@@ -1,6 +1,7 @@
 use libria_domain::{
-    Candidate, CatalogTemplate, FileHeader, Judgement, MissingFact, ModelFacts, ModelFile,
-    ModelFormat, Reason, RemoteModel, RepositoryFacts, TemplateFact, Verdict, judge, judge_header,
+    Candidate, CatalogTemplate, ConversationMemory, FileHeader, Judgement, MissingFact, ModelFacts,
+    ModelFile, ModelFormat, Reason, RemoteModel, RepositoryFacts, TemplateFact, Verdict, judge,
+    judge_header,
 };
 
 use crate::ports::{EngineDescription, SystemMemory};
@@ -31,15 +32,18 @@ impl<'a> EngineDescriptions<'a> {
 /// candidate its `files` hold in that format (see
 /// [`Candidate::in_repository`]), with the facts the catalogue gives,
 /// the chat template tried by the engine once for all of them, and the
-/// memory `memory` says. In the order the candidates are listed;
+/// memory `memory` says, beside which a conversation takes `conversation`.
+/// In the order the candidates are listed;
 /// [`Judgement::best`] picks the one to report.
 pub fn judge_repository(
     engine: &dyn EngineDescription,
     memory: &dyn SystemMemory,
     files: &[ModelFile],
     facts: &RepositoryFacts,
+    conversation: ConversationMemory,
 ) -> Vec<Judgement> {
-    judge_candidates(engine, Some(memory), Candidate::in_repository(files), facts)
+    let candidates = Candidate::in_repository(files);
+    judge_candidates(engine, Some(memory), candidates, facts, conversation)
 }
 
 /// What a search tells of a repository's models in one format.
@@ -69,7 +73,8 @@ pub fn judge_found(engine: &dyn EngineDescription, repository: &RemoteModel) -> 
         .of(abilities.format)
         .of_models_among(&candidates, &abilities)
         .architecture;
-    let judgements = judge_candidates(engine, None, candidates, &repository.facts);
+    let unknown = ConversationMemory::default();
+    let judgements = judge_candidates(engine, None, candidates, &repository.facts, unknown);
     let verdict = match Judgement::best(&judgements) {
         Some(judgement) => judgement.verdict.clone(),
         None if repository.facts.gated => Verdict::Unusable(Reason::Gated),
@@ -83,12 +88,14 @@ pub fn judge_found(engine: &dyn EngineDescription, repository: &RemoteModel) -> 
 }
 
 /// Judges those of `candidates` in the format `engine` runs, which share
-/// `facts`; without a `memory`, their size is not looked at.
+/// `facts` and what a conversation takes; without a `memory`, their size is
+/// not looked at.
 fn judge_candidates(
     engine: &dyn EngineDescription,
     memory: Option<&dyn SystemMemory>,
     candidates: Vec<Candidate>,
     facts: &RepositoryFacts,
+    conversation: ConversationMemory,
 ) -> Vec<Judgement> {
     let abilities = engine.abilities();
     let candidates: Vec<Candidate> = candidates
@@ -115,6 +122,7 @@ fn judge_candidates(
                 tensor_types: of_format.tensor_types.clone(),
                 quantization_method: of_format.quantization_method.clone(),
                 gated: facts.gated,
+                conversation,
                 total_memory,
                 available_memory,
             };
@@ -159,6 +167,7 @@ impl FileJudge<'_> {
             quantization_method: None,
             // Whoever reads the file was given access to it.
             gated: false,
+            conversation: header.conversation,
             total_memory: self.memory.total_bytes(),
             available_memory: self.memory.available_bytes(),
         };
@@ -256,6 +265,41 @@ mod tests {
             .iter()
             .map(|judgement| (judgement.candidate.name(), &judgement.verdict))
             .collect()
+    }
+
+    /// Judges `files`, of models of which it is not known what a
+    /// conversation takes.
+    fn judge_repository(
+        engine: &dyn EngineDescription,
+        memory: &dyn SystemMemory,
+        files: &[ModelFile],
+        facts: &RepositoryFacts,
+    ) -> Vec<Judgement> {
+        super::judge_repository(engine, memory, files, facts, ConversationMemory::default())
+    }
+
+    #[test]
+    fn what_a_conversation_takes_counts_in_the_verdict() {
+        // 1 GiB for the shortest conversation, beside 4 GiB.
+        let hungry = ConversationMemory {
+            bytes_per_token: Some(64 * 1_024),
+            trained_context: Some(131_072),
+        };
+        let verdict = |memory: u64| {
+            let files = [file("qwen-Q4_K_M.gguf", 4 * GIB)];
+            let memory = FakeSystemMemory::with_available(memory);
+            let judged = super::judge_repository(&llama(), &memory, &files, &qwen(), hungry);
+            judged[0].verdict.clone()
+        };
+
+        assert_eq!(verdict(16 * GIB), Verdict::Usable);
+        assert!(matches!(
+            verdict(9 * GIB / 2),
+            Verdict::Unusable(Reason::TooLarge(Some(MemoryShortage {
+                needed_bytes,
+                ..
+            }))) if needed_bytes == 5 * GIB
+        ));
     }
 
     #[test]

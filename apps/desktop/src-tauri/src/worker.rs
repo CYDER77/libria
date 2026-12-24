@@ -29,15 +29,15 @@ use libria_application::ports::{
 use libria_application::queue::{GenerationQueue, StateChange};
 use libria_application::use_cases::{self, FileJudge, ReplyJob, WrittenReply};
 use libria_domain::{
-    ConversationId, DownloadProgress, EngineAbilities, GenerationParams, LocalModel, RemotePackage,
-    ReplyPart,
+    ContextUse, ConversationId, DownloadProgress, EngineAbilities, LocalModel, ModelSettings,
+    RemotePackage, ReplyChoices, ReplyPart,
 };
 
 use crate::error_code::code_of;
 use crate::pacing::{PROGRESS_INTERVAL, ProgressPacer};
 use crate::{
     ConversationSummaryView, ConversationView, DownloadView, ErrorCode, LoadFailureView,
-    LocalModelView, ModelFailureView, ThinkingControlsView,
+    LoadedModelView, LocalModelView, ModelFailureView, ModelSettingsView,
 };
 
 /// A handle to the threads that own the inference engine and the
@@ -82,7 +82,7 @@ enum Request {
     },
     LoadModel {
         path: PathBuf,
-        answer: Answer<ThinkingControlsView, LoadFailureView>,
+        answer: Answer<LoadedModelView, LoadFailureView>,
     },
     ListModels {
         answer: Answer<Vec<LocalModelView>>,
@@ -149,14 +149,19 @@ enum Request {
     ShutDown {
         done: Sender<()>,
     },
+    /// From the engine thread: how much of the context window a conversation
+    /// takes.
+    ContextMeasured {
+        id: ConversationId,
+        used: ContextUse,
+    },
     /// From the engine thread: a load has ended.
     ModelLoaded {
-        /// What can be asked of the thinking of the model loaded.
-        outcome: Result<ThinkingControls, ApplicationError>,
+        outcome: Result<LoadedModel, ApplicationError>,
         /// After a failure, whether the engine still holds the model loaded
         /// before.
         model_kept: bool,
-        answer: Answer<ThinkingControlsView, LoadFailureView>,
+        answer: Answer<LoadedModelView, LoadFailureView>,
     },
     /// From the engine thread: a reply has been written, or stopped.
     ReplyWritten(WrittenReply<Waiter>),
@@ -186,11 +191,17 @@ enum DownloadAction {
     Cancel(DownloadKey),
 }
 
+/// What the engine says of the model it has just loaded.
+struct LoadedModel {
+    thinking: ThinkingControls,
+    settings: Option<ModelSettings>,
+}
+
 /// What the engine thread is asked to do.
 enum EngineJob {
     Load {
         model: LocalModel,
-        answer: Answer<ThinkingControlsView, LoadFailureView>,
+        answer: Answer<LoadedModelView, LoadFailureView>,
     },
     Write(ReplyJob<Waiter>),
 }
@@ -198,13 +209,25 @@ enum EngineJob {
 /// The handle waiting for a reply: it gets the reply's pieces on the
 /// engine thread as they are written, then the outcome.
 struct Waiter {
+    conversation: ConversationId,
     on_chunk: ChunkSink,
     answer: Answer<()>,
+    /// Hears what the conversation takes of the context window: all the
+    /// window's events come from the coordinator.
+    coordinator: Sender<Request>,
 }
 
 impl ReplyListener for Waiter {
     fn on_chunk(&mut self, part: ReplyPart, chunk: &str) {
         (self.on_chunk)(part, chunk);
+    }
+
+    fn on_context(&mut self, used: ContextUse) {
+        // Fails only when the coordinator has stopped.
+        let _ = self.coordinator.send(Request::ContextMeasured {
+            id: self.conversation,
+            used,
+        });
     }
 
     fn on_end(self, outcome: Result<(), ApplicationError>) {
@@ -252,6 +275,9 @@ pub struct WorkerPorts {
 pub struct WorkerEvents {
     /// Hears every change of a conversation's generation state.
     pub on_state: Box<dyn FnMut(StateChange) + Send>,
+    /// Hears how much of the model's context window a conversation takes,
+    /// before each reply and after it.
+    pub on_context: Box<dyn FnMut(ConversationId, ContextUse) + Send>,
     /// Hears the whole list of downloads each time one of them changes.
     pub on_downloads: Box<dyn FnMut(Vec<DownloadView>) + Send>,
     /// Hears that a download added a model to the library.
@@ -262,6 +288,7 @@ impl Default for WorkerEvents {
     fn default() -> Self {
         Self {
             on_state: Box::new(|_| {}),
+            on_context: Box::new(|_, _| {}),
             on_downloads: Box::new(|_| {}),
             on_library: Box::new(|| {}),
         }
@@ -313,6 +340,7 @@ impl ChatWorker {
             clock,
             ids,
             queue: GenerationQueue::new(),
+            choices: ReplyChoices::default(),
             engine: jobs,
             loaded: None,
             loading: None,
@@ -338,12 +366,12 @@ impl ChatWorker {
 
     /// Loads the model of the library whose file is at `path` in place of
     /// the current model, and returns once it is loaded, with what can be
-    /// asked of its thinking. Refused with
+    /// asked of its thinking and what it runs with. Refused with
     /// [`ErrorCode::ModelNotInLibrary`] when no model of the library has
     /// this path, and with [`ErrorCode::ModelInUse`] while a reply is
     /// queued or being written. The failure says whether the current model
     /// stays loaded.
-    pub fn load_model(&self, path: PathBuf) -> Result<ThinkingControlsView, LoadFailureView> {
+    pub fn load_model(&self, path: PathBuf) -> Result<LoadedModelView, LoadFailureView> {
         self.ask(|answer| Request::LoadModel { path, answer })
     }
 
@@ -437,11 +465,10 @@ impl ChatWorker {
         text: String,
         on_chunk: impl FnMut(ReplyPart, &str) + Send + 'static,
     ) -> Result<(), ErrorCode> {
-        let on_chunk: ChunkSink = Box::new(on_chunk);
         self.ask(|answer| Request::SendMessage {
             id,
             text,
-            waiter: Waiter { on_chunk, answer },
+            waiter: self.waiter(id, on_chunk, answer),
         })
     }
 
@@ -453,10 +480,9 @@ impl ChatWorker {
         id: ConversationId,
         on_chunk: impl FnMut(ReplyPart, &str) + Send + 'static,
     ) -> Result<(), ErrorCode> {
-        let on_chunk: ChunkSink = Box::new(on_chunk);
         self.ask(|answer| Request::ContinueReply {
             id,
-            waiter: Waiter { on_chunk, answer },
+            waiter: self.waiter(id, on_chunk, answer),
         })
     }
 
@@ -468,10 +494,9 @@ impl ChatWorker {
         id: ConversationId,
         on_chunk: impl FnMut(ReplyPart, &str) + Send + 'static,
     ) -> Result<(), ErrorCode> {
-        let on_chunk: ChunkSink = Box::new(on_chunk);
         self.ask(|answer| Request::RetryReply {
             id,
-            waiter: Waiter { on_chunk, answer },
+            waiter: self.waiter(id, on_chunk, answer),
         })
     }
 
@@ -521,6 +546,21 @@ impl ChatWorker {
         }
     }
 
+    /// Who waits for a reply in `conversation`.
+    fn waiter(
+        &self,
+        conversation: ConversationId,
+        on_chunk: impl FnMut(ReplyPart, &str) + Send + 'static,
+        answer: Answer<()>,
+    ) -> Waiter {
+        Waiter {
+            conversation,
+            on_chunk: Box::new(on_chunk),
+            answer,
+            coordinator: self.requests.clone(),
+        }
+    }
+
     /// Posts a request and waits for the coordinator's answer.
     fn ask<T, E: From<ErrorCode>>(
         &self,
@@ -544,6 +584,9 @@ struct Coordinator {
     clock: Box<dyn Clock + Send>,
     ids: Box<dyn IdGenerator + Send>,
     queue: GenerationQueue<Waiter>,
+    /// What the user chose for the replies: nothing yet, the settings cannot
+    /// be edited.
+    choices: ReplyChoices,
     /// Where jobs for the engine thread are posted.
     engine: Sender<EngineJob>,
     /// The path of the model loaded: it may not leave the library meanwhile.
@@ -619,6 +662,7 @@ impl Coordinator {
             } => {
                 let _ = answer.send(self.end_load(outcome, model_kept));
             }
+            Request::ContextMeasured { id, used } => (self.events.on_context)(id, used),
             Request::ListModels { answer } => {
                 let _ = answer.send(self.list_models());
             }
@@ -715,7 +759,7 @@ impl Coordinator {
 
     /// Hands the model of the library at `path` to the engine, unless there
     /// is none or the queue refuses a load now.
-    fn load_model(&mut self, path: &Path, answer: Answer<ThinkingControlsView, LoadFailureView>) {
+    fn load_model(&mut self, path: &Path, answer: Answer<LoadedModelView, LoadFailureView>) {
         match self.model_to_load(path) {
             Ok(model) => self.to_engine(EngineJob::Load { model, answer }),
             Err(refused) => {
@@ -729,9 +773,9 @@ impl Coordinator {
     /// is loaded.
     fn end_load(
         &mut self,
-        outcome: Result<ThinkingControls, ApplicationError>,
+        outcome: Result<LoadedModel, ApplicationError>,
         model_kept: bool,
-    ) -> Result<ThinkingControlsView, LoadFailureView> {
+    ) -> Result<LoadedModelView, LoadFailureView> {
         self.queue.end_model_load();
         let new_model = self.loading.take();
         if outcome.is_ok() {
@@ -740,7 +784,12 @@ impl Coordinator {
             self.loaded = None;
         }
         outcome
-            .map(ThinkingControlsView::from)
+            .map(|loaded| LoadedModelView {
+                thinking: loaded.thinking.into(),
+                settings: loaded
+                    .settings
+                    .map(|settings| ModelSettingsView::new(&settings, &self.choices)),
+            })
             .map_err(|error| self.load_failure(error))
     }
 
@@ -764,11 +813,8 @@ impl Coordinator {
 
     /// Hands the next reply to the engine, when it is free and one waits.
     fn start_next_reply(&mut self) {
-        let next = use_cases::start_next_reply(
-            &mut self.queue,
-            self.repository.as_ref(),
-            GenerationParams::default(),
-        );
+        let next =
+            use_cases::start_next_reply(&mut self.queue, self.repository.as_ref(), self.choices);
         if let Some(job) = next {
             self.to_engine(EngineJob::Write(job));
         }
@@ -972,8 +1018,10 @@ fn run_engine(
 fn do_job(engine: &mut dyn InferenceEngine, job: EngineJob) -> Request {
     match job {
         EngineJob::Load { model, answer } => {
-            let outcome =
-                use_cases::load_model(engine, &model).map(|()| engine.thinking_controls());
+            let outcome = use_cases::load_model(engine, &model).map(|()| LoadedModel {
+                thinking: engine.thinking_controls(),
+                settings: engine.settings(),
+            });
             Request::ModelLoaded {
                 model_kept: outcome.is_err() && engine.loaded_model().is_some(),
                 outcome,
@@ -1005,9 +1053,9 @@ mod tests {
     };
     use libria_application::queue::GenerationState;
     use libria_domain::{
-        Conversation, DownloadProgress, FileHeader, GenerationParams, HeaderFacts, MemoryShortage,
-        Message, ModelDescriptor, ModelFile, ModelFormat, ModelPackage, Reason, RemoteFile,
-        RepositoryId, Sha256, Timestamp,
+        Conversation, DownloadProgress, FileHeader, GenerationParams, HeaderFacts, MaxTokens,
+        MemoryShortage, Message, ModelDescriptor, ModelFile, ModelFormat, ModelPackage, Reason,
+        RemoteFile, RepositoryId, SamplingSetting, SamplingValue, SettingSource, Sha256, Timestamp,
     };
     use libria_store::{SqliteConversationRepository, SqliteModelLibrary};
     use tempfile::TempDir;
@@ -1590,10 +1638,57 @@ mod tests {
     fn a_loaded_model_says_what_can_be_asked_of_its_thinking() {
         let worker = worker_with(thinker(), FakeConversationRepository::default());
 
-        let controls = worker.load_model(some_model_path()).unwrap();
+        let controls = worker.load_model(some_model_path()).unwrap().thinking;
 
         assert!(controls.can_be_turned_off);
         assert!(controls.can_be_ended);
+    }
+
+    #[test]
+    fn a_loaded_model_says_what_it_runs_with() {
+        let temperature = SamplingValue {
+            setting: SamplingSetting::Temperature,
+            value: 0.5,
+            source: SettingSource::Model,
+        };
+        let engine = FakeEngine::default()
+            .with_context_window(16_384)
+            .sampling_with(vec![temperature]);
+        let worker = worker_with(engine, FakeConversationRepository::default());
+
+        let settings = worker.load_model(some_model_path()).unwrap().settings;
+
+        let settings = settings.unwrap();
+        assert_eq!(settings.context_tokens, 16_384);
+        assert_eq!(settings.reply_tokens, 4_096);
+        assert_eq!(settings.sampling, [temperature.into()]);
+    }
+
+    #[test]
+    fn the_room_a_conversation_takes_is_told_before_its_reply_and_after() {
+        let engine = FakeEngine::replying(&["Hi", " there"]).with_context_window(100);
+        let (sender, heard) = mpsc::channel();
+        let events = WorkerEvents {
+            on_context: Box::new(move |conversation, used| {
+                sender.send((conversation, used)).unwrap();
+            }),
+            ..WorkerEvents::default()
+        };
+        let ports = ports(engine, FakeConversationRepository::default(), library());
+        let worker = ChatWorker::spawn(ports, events).unwrap();
+        let conversation = new_conversation(&worker);
+
+        worker
+            .send_message(conversation, "How are you?".to_owned(), ignore_chunks)
+            .unwrap();
+
+        let told: Vec<_> = heard.try_iter().collect();
+        let [(first, before), (second, after)] = told[..] else {
+            panic!("{told:?}");
+        };
+        assert_eq!([first, second], [conversation; 2]);
+        assert_eq!((before.tokens, before.window), (3, 100));
+        assert!(after.tokens > before.tokens, "{told:?}");
     }
 
     #[test]
@@ -1675,7 +1770,7 @@ mod tests {
 
         worker.continue_reply(conversation, sink).unwrap();
 
-        let limit = GenerationParams::default().max_tokens.value();
+        let limit = MaxTokens::default().value();
         assert_eq!(
             cut[1].interruption,
             Some(InterruptionView::MaxTokens { tokens: limit })
@@ -1995,6 +2090,18 @@ mod tests {
             ThinkingControls::default()
         }
 
+        fn settings(&self) -> Option<ModelSettings> {
+            None
+        }
+
+        fn count_tokens(
+            &mut self,
+            _messages: &[Message],
+            _params: GenerationParams,
+        ) -> Result<u32, InferenceError> {
+            Err(InferenceError::NoModelLoaded)
+        }
+
         fn generate(
             &mut self,
             _messages: &[Message],
@@ -2053,6 +2160,18 @@ mod tests {
             ThinkingControls::default()
         }
 
+        fn settings(&self) -> Option<ModelSettings> {
+            None
+        }
+
+        fn count_tokens(
+            &mut self,
+            _messages: &[Message],
+            _params: GenerationParams,
+        ) -> Result<u32, InferenceError> {
+            Err(InferenceError::NoModelLoaded)
+        }
+
         fn generate(
             &mut self,
             _messages: &[Message],
@@ -2096,6 +2215,18 @@ mod tests {
 
         fn thinking_controls(&self) -> ThinkingControls {
             ThinkingControls::default()
+        }
+
+        fn settings(&self) -> Option<ModelSettings> {
+            None
+        }
+
+        fn count_tokens(
+            &mut self,
+            _messages: &[Message],
+            _params: GenerationParams,
+        ) -> Result<u32, InferenceError> {
+            Err(InferenceError::NoModelLoaded)
         }
 
         fn generate(

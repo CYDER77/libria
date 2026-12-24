@@ -19,8 +19,8 @@
 use std::num::NonZeroUsize;
 
 use libria_domain::{
-    CatalogTemplate, ChatTemplate, FormatFacts, GitBlobSha1, ModelFile, ModelFormat, RemoteFile,
-    RemoteModel, RepositoryFacts, RepositoryId, Sha256,
+    CatalogTemplate, ChatTemplate, FormatFacts, GitBlobSha1, ModelFile, ModelFormat, ModelPackage,
+    RemoteFile, RemoteModel, RemotePackage, RepositoryFacts, RepositoryId, Sha256,
 };
 
 use crate::ports::{CatalogError, ModelCatalog, Page, PageRequest};
@@ -82,6 +82,7 @@ macro_rules! model_catalog_contract {
             the_facts_of_a_repository_are_those_its_search_gives,
             the_facts_of_an_unknown_repository_are_not_found,
             the_header_of_a_file_of_an_unknown_repository_is_not_found,
+            the_memory_of_a_model_of_an_unknown_repository_is_not_found,
         );
     };
     (@rules $new_catalog:expr; $($rule:ident),+ $(,)?) => {
@@ -598,6 +599,23 @@ pub fn the_facts_of_an_unknown_repository_are_not_found<C: ModelCatalog>(
     let result = catalog.facts(&repository_id("nobody/No-Such-Model-GGUF"));
 
     assert_eq!(result, Err(CatalogError::RepositoryNotFound));
+}
+
+/// So is asking what a conversation takes in a model of such a repository.
+pub fn the_memory_of_a_model_of_an_unknown_repository_is_not_found<C: ModelCatalog>(
+    new_catalog: &impl Fn(CatalogContent) -> C,
+) {
+    let catalog = new_catalog(six_repositories());
+    let files = [file("model-Q4_K_M.gguf", 4_000, 0xab)];
+
+    for package in ModelPackage::in_repository(&files) {
+        let result = catalog.conversation_memory(&RemotePackage {
+            repository: repository_id("nobody/No-Such-Model-GGUF"),
+            package,
+        });
+
+        assert_eq!(result, Err(CatalogError::RepositoryNotFound));
+    }
 }
 
 /// So is reading the header of a file of such a repository.

@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use libria_domain::{CandidateForm, ChatTemplate, HeaderFacts};
+use libria_domain::{
+    CandidateForm, ChatTemplate, ConversationMemory, HeaderFacts, SamplingSetting,
+};
 
 /// The values of a header, as the file gives them, that say something of
 /// the model: its texts, its integers and its layers.
@@ -10,6 +12,10 @@ use libria_domain::{CandidateForm, ChatTemplate, HeaderFacts};
 pub(crate) struct Values<'prefix> {
     texts: HashMap<&'prefix [u8], &'prefix [u8]>,
     integers: HashMap<&'prefix [u8], u64>,
+    /// The short lists of integers, such as one per layer.
+    lists: HashMap<&'prefix [u8], Vec<u64>>,
+    /// The names of all the values met, kept here or not.
+    keys: HashSet<&'prefix [u8]>,
     /// The numbers of the layers named "blk.<number>".
     layers: HashSet<u64>,
     /// Whether a tensor belongs to a layer, whatever comes before "blk".
@@ -25,6 +31,20 @@ pub(crate) struct Values<'prefix> {
 /// this many bytes.
 const DEFAULT_ALIGNMENT: u64 = 32;
 
+/// More layers than any model has: a damaged file may claim any number.
+const MOST_LAYERS: usize = 4_096;
+
+/// What the names of a model's vocabulary start with.
+const VOCABULARY: &[u8] = b"tokenizer.";
+
+/// The sampling settings a file may recommend, as GGUF names them.
+const SAMPLING: [(&[u8], SamplingSetting); 4] = [
+    (b"general.sampling.temp", SamplingSetting::Temperature),
+    (b"general.sampling.top_k", SamplingSetting::TopK),
+    (b"general.sampling.top_p", SamplingSetting::TopP),
+    (b"general.sampling.min_p", SamplingSetting::MinP),
+];
+
 /// The bytes of a number that llama.cpp keeps of a conversation: 16 bits.
 const KEPT_NUMBER_BYTES: u64 = 2;
 
@@ -35,6 +55,21 @@ impl<'prefix> Values<'prefix> {
 
     pub(crate) fn integer(&mut self, key: &'prefix [u8], value: u64) {
         self.integers.insert(key, value);
+    }
+
+    pub(crate) fn list(&mut self, key: &'prefix [u8], numbers: Vec<u64>) {
+        self.lists.insert(key, numbers);
+    }
+
+    /// Takes note that the header has a value named `key`, whatever it is.
+    pub(crate) fn key(&mut self, key: &'prefix [u8]) {
+        self.keys.insert(key);
+    }
+
+    /// Whether the vocabulary has begun: the model's sizes, which files give
+    /// first, are then all known.
+    pub(crate) fn reached_the_vocabulary(&self) -> bool {
+        self.keys.iter().any(|key| key.starts_with(VOCABULARY))
     }
 
     /// Takes note of the tensor `name`, of the type GGUF numbers
@@ -58,10 +93,12 @@ impl<'prefix> Values<'prefix> {
         let architecture = self.text_at("general.architecture");
         HeaderFacts {
             form: self.form(architecture.as_deref()),
-            bytes_per_token: architecture
-                .as_deref()
-                .and_then(|architecture| self.bytes_per_token(architecture))
-                .unwrap_or(0),
+            conversation: self.conversation(),
+            recommended_sampling: SAMPLING
+                .into_iter()
+                .filter(|(key, _)| self.keys.contains(key))
+                .map(|(_, setting)| setting)
+                .collect(),
             architecture,
             holds_layers: self.any_layer || self.is_split(),
             tensor_types: self.tensor_types.iter().copied().collect(),
@@ -69,6 +106,20 @@ impl<'prefix> Values<'prefix> {
             chat_template: self
                 .text_at("tokenizer.chat_template")
                 .map(ChatTemplate::new),
+        }
+    }
+
+    /// What a conversation takes in the model.
+    pub(crate) fn conversation(&self) -> ConversationMemory {
+        let Some(architecture) = self.text_at("general.architecture") else {
+            return ConversationMemory::default();
+        };
+        ConversationMemory {
+            bytes_per_token: self.bytes_per_token(&architecture),
+            trained_context: self
+                .integer_at(&format!("{architecture}.context_length"))
+                .and_then(|tokens| u32::try_from(tokens).ok())
+                .filter(|tokens| *tokens > 0),
         }
     }
 
@@ -139,22 +190,84 @@ impl<'prefix> Values<'prefix> {
             .saturating_add(last_tensor)
     }
 
-    /// The memory a token of the conversation takes: in each layer, a key
-    /// and a value for each head that has its own. `None` when the header
-    /// does not tell, or counts the heads of each layer apart, as when some
-    /// layers keep nothing.
+    /// The memory a token of the conversation takes: a key and a value for
+    /// each head that has its own, in each layer that keeps every token.
+    /// `None` when the header does not tell.
     fn bytes_per_token(&self, architecture: &str) -> Option<u64> {
         let of = |key: &str| self.integer_at(&format!("{architecture}.{key}"));
-        let heads = of("attention.head_count_kv")?;
         let width = || of("embedding_length")?.checked_div(of("attention.head_count")?);
         let key = of("attention.key_length").or_else(width)?;
         let value = of("attention.value_length").or_else(width)?;
         Some(
-            of("block_count")?
-                .saturating_mul(heads)
+            self.heads_keeping_all(architecture)?
                 .saturating_mul(key.saturating_add(value))
                 .saturating_mul(KEPT_NUMBER_BYTES),
         )
+    }
+
+    /// How many heads, over all the layers, keep something of every token.
+    /// Some layers keep less: only the last tokens (a sliding window), or a
+    /// memory whose size does not change (a recurrent layer).
+    ///
+    /// `None` when the header does not say which, as only llama.cpp's code
+    /// knows it for some architectures.
+    fn heads_keeping_all(&self, architecture: &str) -> Option<u64> {
+        let named = |key: &str| format!("{architecture}.{key}");
+        let layers = usize::try_from(self.integer_at(&named("block_count"))?)
+            .ok()
+            .filter(|layers| *layers <= MOST_LAYERS)?;
+        let per_layer = self.lists.get(named("attention.head_count_kv").as_bytes());
+        if per_layer.is_some_and(|heads| heads.len() < layers) {
+            return None;
+        }
+        let same_for_all = self.integer_at(&named("attention.head_count_kv"));
+        let heads_of = |layer: usize| match per_layer {
+            Some(heads) => heads.get(layer).copied(),
+            None => same_for_all,
+        };
+        let interval = self
+            .integer_at(&named("full_attention_interval"))
+            .and_then(|interval| usize::try_from(interval).ok());
+        let slides = self
+            .integer_at(&named("attention.sliding_window"))
+            .is_some_and(|tokens| tokens > 0);
+        let sliding = self
+            .lists
+            .get(named("attention.sliding_window_pattern").as_bytes());
+        let loops = self.integer_at(&named("loop.count"));
+        let looped = self
+            .integer_at(&named("loop.start"))
+            .zip(self.integer_at(&named("loop.end")));
+        let recurrent = named("ssm.");
+        let has_recurrent_layers = || {
+            let mut keys = self.keys.iter();
+            keys.any(|key| key.starts_with(recurrent.as_bytes()))
+        };
+        let untold = (slides && sliding.is_none_or(|pattern| pattern.len() < layers))
+            // One count for all the layers does not say which are recurrent.
+            || (interval.is_none() && per_layer.is_none() && has_recurrent_layers())
+            || self.keys.contains(named("attention.key_length_mla").as_bytes())
+            || (loops.is_some() && looped.is_none());
+        if untold {
+            return None;
+        }
+        let keeps_all = |layer: &usize| {
+            let attends =
+                interval.is_none_or(|interval| (layer + 1).checked_rem(interval) == Some(0));
+            let slides = slides && sliding.is_some_and(|pattern| pattern.get(*layer) == Some(&1));
+            attends && !slides
+        };
+        // A layer run several times keeps each token once per pass.
+        let passes = |layer: usize| {
+            let looped = looped.is_some_and(|(start, end)| (start..end).contains(&(layer as u64)));
+            loops.filter(|_| looped).unwrap_or(1)
+        };
+        (0..layers)
+            .filter(keeps_all)
+            .try_fold(0, |sum: u64, layer| {
+                let heads = heads_of(layer)?.saturating_mul(passes(layer));
+                Some(sum.saturating_add(heads))
+            })
     }
 
     /// The text stored under `key`, its bytes that are not UTF-8 replaced.
@@ -171,9 +284,9 @@ impl<'prefix> Values<'prefix> {
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::{CandidateForm, HeaderFacts};
+    use libria_domain::{CandidateForm, HeaderFacts, SamplingSetting};
 
-    use crate::test_support::GgufBytes;
+    use crate::test_support::{GgufBytes, value_type};
     use crate::{HeaderReading, read_header};
 
     fn facts(header: &GgufBytes) -> HeaderFacts {
@@ -306,16 +419,70 @@ mod tests {
             .u32("qwen2.attention.head_count_kv", 2)
     }
 
+    fn bytes_per_token(header: &GgufBytes) -> Option<u64> {
+        facts(header).conversation.bytes_per_token
+    }
+
     #[test]
     fn a_token_takes_a_key_and_a_value_of_16_bits_per_layer() {
         // 24 layers of 2 heads of 64 numbers, twice, on 2 bytes each.
-        assert_eq!(facts(&sized()).bytes_per_token, 24 * 2 * 64 * 2 * 2);
+        assert_eq!(bytes_per_token(&sized()), Some(24 * 2 * 64 * 2 * 2));
 
         // Gemma's heads are not a share of the model's width.
         let wide = sized()
             .u32("qwen2.attention.key_length", 256)
             .u32("qwen2.attention.value_length", 128);
-        assert_eq!(facts(&wide).bytes_per_token, 24 * 2 * (256 + 128) * 2);
+        assert_eq!(bytes_per_token(&wide), Some(24 * 2 * (256 + 128) * 2));
+    }
+
+    #[test]
+    fn a_layer_that_keeps_nothing_of_a_token_does_not_count() {
+        // LFM3 gives each layer its own count of heads.
+        let per_layer = sized().u32s("qwen2.attention.head_count_kv", &[0, 0, 4, 0, 4, 0]);
+        let per_layer = per_layer.u32("qwen2.block_count", 6);
+
+        assert_eq!(bytes_per_token(&per_layer), Some((4 + 4) * 64 * 2 * 2));
+    }
+
+    #[test]
+    fn a_layer_that_reads_only_the_last_tokens_does_not_grow_with_the_conversation() {
+        // Gemma 4: five layers of a sliding window, then one that reads all.
+        let pattern = [true, true, true, true, true, false];
+        let heads = [8, 8, 8, 8, 8, 1];
+        let gemma = sized()
+            .u32("qwen2.block_count", 6)
+            .u32("qwen2.attention.sliding_window", 1_024)
+            .bools("qwen2.attention.sliding_window_pattern", &pattern);
+
+        assert_eq!(bytes_per_token(&gemma), Some(2 * 64 * 2 * 2));
+        assert_eq!(
+            bytes_per_token(&gemma.u32s("qwen2.attention.head_count_kv", &heads)),
+            Some(64 * 2 * 2)
+        );
+    }
+
+    #[test]
+    fn a_layer_with_a_memory_of_its_own_size_does_not_grow_with_the_conversation() {
+        // Qwen3.8: one layer of attention out of four.
+        let hybrid = sized().u32("qwen2.full_attention_interval", 4);
+
+        assert_eq!(bytes_per_token(&hybrid), Some(6 * 2 * 64 * 2 * 2));
+    }
+
+    #[test]
+    fn a_layer_run_several_times_keeps_each_token_as_many_times() {
+        // Inkling 2 goes three times through its layers 6 to 17.
+        let looped = sized()
+            .u32("qwen2.loop.count", 3)
+            .u32("qwen2.loop.start", 6)
+            .u32("qwen2.loop.end", 18);
+        let without_its_bounds = sized().u32("qwen2.loop.count", 3);
+
+        assert_eq!(
+            bytes_per_token(&looped),
+            Some((24 + 2 * 12) * 2 * 64 * 2 * 2)
+        );
+        assert_eq!(bytes_per_token(&without_its_bounds), None);
     }
 
     #[test]
@@ -324,22 +491,85 @@ mod tests {
             .text("general.architecture", "mamba")
             .u32("mamba.block_count", 24)
             .u32("mamba.embedding_length", 896);
-        // Some layers of this one keep nothing: one count per layer.
-        let mut counts = 4u32.to_le_bytes().to_vec();
-        counts.extend_from_slice(&2u64.to_le_bytes());
-        counts.extend_from_slice(&[0, 0, 0, 0, 8, 0, 0, 0]);
-        let per_layer = GgufBytes::default()
-            .text("general.architecture", "lfm2")
-            .u32("lfm2.block_count", 2)
-            .u32("lfm2.embedding_length", 1_024)
-            .u32("lfm2.attention.head_count", 16)
-            .value("lfm2.attention.head_count_kv", 9, &counts);
         let no_architecture = GgufBytes::default().u32("qwen2.block_count", 24);
         let absurd = sized().u32("qwen2.attention.head_count", 0);
+        // gpt-oss: which layers slide is written in llama.cpp only.
+        let sliding = sized().u32("qwen2.attention.sliding_window", 128);
+        // DeepSeek keeps a compressed form, which each build lays out as it
+        // likes.
+        let compressed = sized().u32("qwen2.attention.key_length_mla", 64);
+        // Layers with a memory of their own, that it does not number.
+        let recurrent = sized().u32("qwen2.ssm.state_size", 128);
+        let too_few = sized().u32s("qwen2.attention.head_count_kv", &[2, 2]);
 
-        for header in [no_heads, per_layer, no_architecture, absurd] {
-            assert_eq!(facts(&header).bytes_per_token, 0, "{header:?}");
+        for header in [
+            no_heads,
+            no_architecture,
+            absurd,
+            sliding,
+            compressed,
+            recurrent,
+            too_few,
+        ] {
+            assert_eq!(bytes_per_token(&header), None, "{header:?}");
         }
+    }
+
+    #[test]
+    fn a_damaged_count_of_layers_or_heads_costs_nothing_to_read() {
+        let endless = sized().value(
+            "qwen2.block_count",
+            value_type::UINT64,
+            &u64::MAX.to_le_bytes(),
+        );
+        let most = u64::MAX.to_le_bytes();
+        let headed = sized().value("qwen2.attention.head_count_kv", value_type::UINT64, &most);
+
+        assert_eq!(bytes_per_token(&endless), None);
+        assert_eq!(bytes_per_token(&headed), Some(u64::MAX));
+    }
+
+    #[test]
+    fn a_sliding_window_of_nothing_is_none() {
+        let written = sized().u32("qwen2.attention.sliding_window", 0);
+
+        assert_eq!(bytes_per_token(&written), bytes_per_token(&sized()));
+    }
+
+    #[test]
+    fn the_longest_conversation_a_model_was_trained_on_is_read() {
+        let trained = |tokens: u32| {
+            let header = sized().u32("qwen2.context_length", tokens);
+            facts(&header).conversation.trained_context
+        };
+
+        assert_eq!(trained(32_768), Some(32_768));
+        // No model reads nothing.
+        assert_eq!(trained(0), None);
+        assert_eq!(facts(&sized()).conversation.trained_context, None);
+    }
+
+    #[test]
+    fn the_sampling_settings_a_publisher_recommends_are_named() {
+        // Qwen3.8's file, which says nothing of min_p.
+        let qwen = sized()
+            .f32("general.sampling.temp", 1.0)
+            .f32("general.sampling.top_p", 0.95)
+            .u32("general.sampling.top_k", 20);
+
+        assert_eq!(
+            facts(&qwen).recommended_sampling,
+            [
+                SamplingSetting::Temperature,
+                SamplingSetting::TopK,
+                SamplingSetting::TopP
+            ]
+        );
+        assert_eq!(
+            facts(&sized().f32("general.sampling.min_p", 0.0)).recommended_sampling,
+            [SamplingSetting::MinP]
+        );
+        assert_eq!(facts(&sized()).recommended_sampling, []);
     }
 
     #[test]

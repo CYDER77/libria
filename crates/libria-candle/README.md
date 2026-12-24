@@ -25,13 +25,16 @@ first one missing (`InferenceError::Unusable`, for `Reason::MissingFiles`):
 | `tokenizer.json`               | turning text into tokens and back                      |
 | `tokenizer_config.json`        | the chat template, the start and end tokens            |
 | `model.safetensors`, or `model.safetensors.index.json` and every file it lists | the weights |
-| `generation_config.json`       | optional: more tokens that end a reply                 |
+| `generation_config.json`       | optional: more tokens that end a reply, and the sampling its publisher recommends |
 | `chat_template.jinja`          | optional: the chat template, in place of the one above |
 
 Then:
 
-- **Architectures**: a closed list, read from `model_type` and mapped to
-  candle's implementations. Only `qwen2` (Qwen2 and Qwen2.5) for now; any
+- **Architectures**: a closed list, read from `model_type`. Only `qwen2`
+  (Qwen2 and Qwen2.5) for now, with a network of our own (`qwen2.rs`): a
+  workaround, since candle's cannot read a conversation in several blocks in
+  F16 and mixes up the places of the tokens past 2,048
+  ([ADR 0001](../../docs/adr/0001-safetensors-engine.md)); any
   other is refused for `Reason::UnknownArchitecture`, which
   names it. Each new family comes with a real-model test.
 - **Chat template**: the model's own Jinja template, run with
@@ -48,14 +51,25 @@ Then:
   fit is refused for `Reason::TooLarge`, which holds both
   counts, rather than pushing the system into swap. The estimate, from
   the weights' headers and `config.json`: the weights in F16, the
-  largest one once more as stored (it is read, then converted), the keys
-  and values of a full context window, and the attention scores of a
-  conversation that fills it. Qwen2.5-0.5B with a 4096-token window: 2.25
-  GB estimated; measured, 1.05 GB resident after loading, 2.0 GB at the
-  peak, mapped weights file included. The weights files are mapped, not
+  largest one once more as stored (it is read, then converted), and for each
+  token of the window, its keys and values in every layer, the same shared
+  out to every head of one layer, and its scores against the 256 tokens read
+  at once. Qwen2.5-0.5B: 1.16 GiB, and 29.5 KiB per token. Measured with a
+  conversation of some 4,000 tokens: 1.92 GiB at the peak, the mapped weights
+  file (0.92 GiB) included. The weights files are mapped, not
   read into memory: the system may drop their pages, so they are not
   counted. When the system does not say what it has to spare, the model
   loads.
+- **Context window**: the model's `max_position_embeddings` (its
+  `sliding_window` when it uses one), shortened to the memory to spare less a
+  margin of a tenth of the total, 1 GiB at least (`memory_margin`, in the
+  domain). Below 16,384 tokens, or the model's own maximum when shorter, the
+  margin is given up, then the model refused. A conversation takes its memory
+  only while a reply is written, so `held_bytes` counts the weights alone.
+- **Settings**: `settings` gives the window opened, and the temperature,
+  top-k and top-p with where each comes from: what the user chose, else
+  `generation_config.json`, else 0.8, none and 0.95. The other values that
+  file may hold (`repetition_penalty`, `min_p`) are not applied.
 - **Order of a load**: everything that can be checked without the
   weights is checked first (files, architecture, template, tokenizer,
   weights headers, and the memory, counting what the model loaded will
@@ -80,10 +94,10 @@ Then:
 
   Measured on 2026-12-23 (release build, the machine below):
 
-  | Model | Runs in | Load, without the try | Load, with it | Memory estimated |
+  | Model | Runs in | Load, without the try | Load, with it | Memory estimated, with 16,384 tokens |
   |---|---|---|---|---|
-  | Qwen2.5-0.5B-Instruct | F16 | 0.7 s | 1.2 s | 2.1 GiB |
-  | DeepSeek-R1-Distill-Qwen-1.5B | F32 | 2.5 s (F16, no answer) | 4.2 s | 8.8 GiB (4.6 in F16) |
+  | Qwen2.5-0.5B-Instruct | F16 | 0.7 s | 1.2 s | 1.6 GiB |
+  | DeepSeek-R1-Distill-Qwen-1.5B | F32 | 2.5 s (F16, no answer) | 4.2 s | 8.5 GiB (4.5 in F16) |
 - **Reasoning**: told from the answer by the marks `<think>` and
   `</think>`, which are left out, even when they come in pieces or when the
   template opens the first one itself, as DeepSeek-R1's does. A template
@@ -102,7 +116,10 @@ Then:
   context window is refused with `InferenceError::ContextTooLong`.
 - Translates every library error into an `InferenceError`.
 
-Each reply re-reads the whole conversation.
+Each reply re-reads the whole conversation, 256 tokens at a time. Speed
+measured on 2,048 tokens of Qwen2.5-0.5B in F16: 175 tokens/s by blocks of
+512, 170 by 256, 148 by 128, and 141 all at once, whose memory grows with the
+square of the length (15 GiB for 16,384 tokens).
 
 ### Quantization at load
 
@@ -120,7 +137,7 @@ model the engine loads:
 
 | Setting        | Default | Meaning                                                                                   |
 |----------------|---------|-------------------------------------------------------------------------------------------|
-| `context_size` | 4096    | Most tokens for one reply, conversation included; capped at the model's training length. |
+| `context_size` | none    | Most tokens for one reply, conversation included; capped at the model's training length. None: the window that suits the model and the memory. |
 
 ### Threads: set `RAYON_NUM_THREADS`
 
@@ -177,7 +194,9 @@ build was compiled for the ADR, not run: there is no NVIDIA GPU here.
 
 `cargo test -p libria-candle` (or `just test`) needs no model:
 
-- unit tests of each part: the folder checks, `config.json`, the chat
+- unit tests of each part: the folder checks, `config.json`, the Qwen2
+  network (against candle's, by blocks against at once, far places in F16
+  against F32), the recommended sampling, the chat
   template (Qwen2.5's own, copied into `src/testdata`, Apache-2.0), the
   end tokens, the memory estimate,
   the UTF-8 stream, the generation loop with a fake model, the sampler,

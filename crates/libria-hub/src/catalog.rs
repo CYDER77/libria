@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use libria_application::ports::{CatalogError, ModelCatalog, Page, PageCursor, PageRequest};
 use libria_domain::{
-    FileHeader, GitBlobSha1, ModelFile, ModelFormat, RemoteFile, RemoteModel, RepositoryFacts,
-    RepositoryId, Sha256,
+    ConversationMemory, FileHeader, GitBlobSha1, ModelFile, ModelFormat, RemoteFile, RemoteModel,
+    RemotePackage, RepositoryFacts, RepositoryId, Sha256,
 };
 use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, LINK, RANGE, RETRY_AFTER};
@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::client::HubClient;
+use crate::config;
 use crate::facts::RepositoryDetails;
 use crate::failure::{Failure, describe};
 use crate::header::{Start, read_start};
@@ -194,6 +195,15 @@ const FIRST_HEADER_BYTES: u64 = 1024 * 1024;
 /// on 2026-12-23 took 15.8 MB (Gemma 4); most chat models' take 5 to 13.
 const MOST_HEADER_BYTES: u64 = 32 * 1024 * 1024;
 
+/// How much of a GGUF file is read to find the sizes of its model, which
+/// come before its vocabulary: within 10 kB in the files looked at, the
+/// lists of the languages and datasets it names included.
+const SIZES_BYTES: u64 = 64 * 1024;
+
+/// The most read of a safetensors model's configuration, which takes a
+/// kilobyte or two.
+const MOST_CONFIG_BYTES: u64 = 1024 * 1024;
+
 impl ModelCatalog for HubCatalog {
     /// The search is asked of the hub directly, with the same HTTP client
     /// `hf-hub` uses: `hf-hub` 1.0.0 cannot ask for the architecture of a
@@ -238,6 +248,31 @@ impl ModelCatalog for HubCatalog {
     fn facts(&self, repository: &RepositoryId) -> Result<RepositoryFacts, CatalogError> {
         let model = self.client.block_on(self.fetch_details(repository))?;
         Ok(model.details.facts(&model.file_names()))
+    }
+
+    /// Asks for the first [`SIZES_BYTES`] bytes of a GGUF file, or for the
+    /// configuration of a safetensors model.
+    fn conversation_memory(
+        &self,
+        package: &RemotePackage,
+    ) -> Result<ConversationMemory, CatalogError> {
+        let format = package.package.format();
+        let (name, most_bytes) = match format {
+            ModelFormat::Gguf => (package.package.name(), SIZES_BYTES),
+            ModelFormat::Safetensors => (config::FILE, MOST_CONFIG_BYTES),
+        };
+        let Some(file) = package.files().find(|file| file.file.name() == name) else {
+            return Ok(ConversationMemory::default());
+        };
+        let url = file_url(self.client.endpoint(), &file)?;
+        let end = file.file.size_bytes().min(most_bytes);
+        let mut start = Vec::new();
+        self.client
+            .block_on(self.fetch_up_to(&url, &mut start, end))?;
+        Ok(match format {
+            ModelFormat::Gguf => libria_gguf::read_conversation(&start),
+            ModelFormat::Safetensors => config::conversation_memory(&start),
+        })
     }
 
     /// Reads the first mebibyte of the file, then twice as much, and so on

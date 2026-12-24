@@ -104,8 +104,13 @@ impl FakeInstall {
 
     /// The same, with this chat template in its header.
     pub fn model_with_template(&self, name: &str, template: &str) -> ScriptedModel {
+        self.model_saying(name, template, GgufBytes::default())
+    }
+
+    /// The same, whose header says all that `header` does too.
+    pub fn model_saying(&self, name: &str, template: &str, header: GgufBytes) -> ScriptedModel {
         let path = self.model_path(name);
-        let header = GgufBytes::default()
+        let header = header
             .text("general.architecture", "qwen2")
             .text("tokenizer.chat_template", template)
             .tensor("token_embd.weight")

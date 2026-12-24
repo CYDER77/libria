@@ -1,7 +1,7 @@
 //! The [`EngineRegistry`]: one inference engine per model format, behind
 //! the [`InferenceEngine`] port, with one model in memory at a time.
 
-use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat};
+use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat, ModelSettings};
 
 use crate::ports::{InferenceEngine, InferenceError, OnChunk, StopReason, ThinkingControls};
 
@@ -35,6 +35,15 @@ impl EngineRegistry {
             .iter_mut()
             .find(|(registered, _)| *registered == format)
             .map(|(_, engine)| engine)
+    }
+
+    /// The engine that holds the model loaded, if one does.
+    fn holding(&mut self) -> Result<&mut Box<dyn InferenceEngine + Send>, InferenceError> {
+        self.engines
+            .iter_mut()
+            .map(|(_, engine)| engine)
+            .find(|engine| engine.loaded_model().is_some())
+            .ok_or(InferenceError::NoModelLoaded)
     }
 
     /// Frees the model held by an engine of another format than `format`,
@@ -117,18 +126,29 @@ impl InferenceEngine for EngineRegistry {
             .unwrap_or_default()
     }
 
+    /// Those of the engine that holds the model.
+    fn settings(&self) -> Option<ModelSettings> {
+        self.engines
+            .iter()
+            .find(|(_, engine)| engine.loaded_model().is_some())
+            .and_then(|(_, engine)| engine.settings())
+    }
+
+    fn count_tokens(
+        &mut self,
+        messages: &[Message],
+        params: GenerationParams,
+    ) -> Result<u32, InferenceError> {
+        self.holding()?.count_tokens(messages, params)
+    }
+
     fn generate(
         &mut self,
         messages: &[Message],
         params: GenerationParams,
         on_chunk: &mut OnChunk<'_>,
     ) -> Result<StopReason, InferenceError> {
-        let (_, engine) = self
-            .engines
-            .iter_mut()
-            .find(|(_, engine)| engine.loaded_model().is_some())
-            .ok_or(InferenceError::NoModelLoaded)?;
-        engine.generate(messages, params, on_chunk)
+        self.holding()?.generate(messages, params, on_chunk)
     }
 }
 
@@ -136,7 +156,7 @@ impl InferenceEngine for EngineRegistry {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat, Reason};
+    use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat, Reason, Role};
 
     use super::*;
     use crate::contract::inference_engine::EngineBench;
@@ -206,6 +226,18 @@ mod tests {
 
         fn thinking_controls(&self) -> ThinkingControls {
             self.engine.thinking_controls()
+        }
+
+        fn settings(&self) -> Option<ModelSettings> {
+            self.engine.settings()
+        }
+
+        fn count_tokens(
+            &mut self,
+            messages: &[Message],
+            params: GenerationParams,
+        ) -> Result<u32, InferenceError> {
+            self.engine.count_tokens(messages, params)
         }
 
         fn generate(
@@ -287,6 +319,24 @@ mod tests {
 
         assert_eq!(of_the_thinker, controls);
         assert_eq!(registry.thinking_controls(), ThinkingControls::default());
+    }
+
+    #[test]
+    fn the_settings_are_those_of_the_model_loaded_and_its_engine_counts() {
+        let log = Log::default();
+        let small = FakeEngine::default().with_context_window(512);
+        let mut registry = registry_with(&log, small);
+        assert_eq!(registry.settings(), None);
+
+        registry.load_model(&safetensors("qwen")).unwrap();
+        let window = registry.settings().map(|settings| settings.context_tokens);
+        let hello = [Message::new(Role::User, "Hello there").unwrap()];
+        let counted = registry.count_tokens(&hello, GenerationParams::default());
+        registry.load_model(&gguf("mistral")).unwrap();
+
+        assert_eq!(window, Some(512));
+        assert_eq!(counted, Ok(2));
+        assert_eq!(registry.settings(), None);
     }
 
     #[test]

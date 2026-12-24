@@ -1,6 +1,6 @@
 use libria_domain::{
-    Conversation, ConversationId, DomainError, GenerationParams, Interruption, Message,
-    ModelDescriptor, Reply, ReplyPart, Role, Timestamp,
+    ContextUse, Conversation, ConversationId, DomainError, GenerationParams, Interruption, Message,
+    ModelDescriptor, Reply, ReplyChoices, ReplyPart, Role, Timestamp,
 };
 
 use crate::ApplicationError;
@@ -18,7 +18,8 @@ pub struct ReplyJob<L> {
     conversation: ConversationId,
     turn: Turn,
     prompt: Vec<Message>,
-    params: GenerationParams,
+    choices: ReplyChoices,
+    thinking: bool,
     stop: StopSignal,
     end_reasoning: StopSignal,
     listener: L,
@@ -46,13 +47,13 @@ struct Written {
 
 /// Use case, first step of a reply: takes the next reply off `queue`, unless
 /// one is being written or a model is loading, and reads its conversation
-/// for the engine. `params` are those of every reply; whether the model may
-/// think is the conversation's own choice. A conversation that cannot be
+/// for the engine. `choices` are what the user chose for every reply; whether
+/// the model may think is the conversation's own choice. A conversation that cannot be
 /// read is skipped: its listener hears why, and the next one gets its turn.
 pub fn start_next_reply<L: ReplyListener>(
     queue: &mut GenerationQueue<L>,
     repository: &dyn ConversationRepository,
-    params: GenerationParams,
+    choices: ReplyChoices,
 ) -> Option<ReplyJob<L>> {
     while let Some(started) = queue.start_next() {
         match repository.load(started.conversation) {
@@ -61,10 +62,8 @@ pub fn start_next_reply<L: ReplyListener>(
                     conversation: started.conversation,
                     turn: started.turn,
                     prompt: prompt(&conversation, started.turn),
-                    params: GenerationParams {
-                        thinking: conversation.thinking(),
-                        ..params
-                    },
+                    choices,
+                    thinking: conversation.thinking(),
                     stop: started.stop,
                     end_reasoning: started.end_reasoning,
                     listener: started.listener,
@@ -83,7 +82,11 @@ pub fn start_next_reply<L: ReplyListener>(
 /// piece to the job's listener as soon as it exists. Stops after the piece
 /// being handed over once the job's stop signal is raised, and does not
 /// start at all when it was raised before; asked to end its reasoning, the
-/// model answers with what it has thought, if it can. Touches nothing but
+/// model answers with what it has thought, if it can.
+///
+/// The reply is as long as suits the model's context window, unless the user
+/// chose its length. The listener hears how much of that window the
+/// conversation takes, before the reply and after it. Touches nothing but
 /// the engine, so it can run on the engine's own thread.
 pub fn write_reply<L: ReplyListener>(
     engine: &mut dyn InferenceEngine,
@@ -93,11 +96,22 @@ pub fn write_reply<L: ReplyListener>(
         conversation,
         turn,
         prompt,
-        params,
+        choices,
+        thinking,
         stop,
         end_reasoning,
         mut listener,
     } = job;
+    let params = GenerationParams {
+        temperature: choices.temperature,
+        top_p: choices.top_p,
+        max_tokens: match engine.settings() {
+            Some(settings) => settings.reply_tokens(&choices),
+            None => choices.max_tokens.unwrap_or_default(),
+        },
+        seed: choices.seed,
+        thinking,
+    };
     let model = engine.loaded_model().cloned();
     let mut reply = Reply::default();
     // Stopped before it started: not worth having the model read the
@@ -105,6 +119,7 @@ pub fn write_reply<L: ReplyListener>(
     let stopped = if stop.is_raised() {
         Ok(StopReason::Cancelled)
     } else {
+        tell_context(engine, &prompt, params, &mut listener);
         engine.generate(&prompt, params, &mut |part, chunk| {
             reply.add(part, chunk);
             listener.on_chunk(part, chunk);
@@ -119,6 +134,11 @@ pub fn write_reply<L: ReplyListener>(
             }
         })
     };
+    if stopped.is_ok()
+        && let Some(prompt) = next_prompt(prompt, turn, &reply)
+    {
+        tell_context(engine, &prompt, params, &mut listener);
+    }
     let outcome = stopped.map(|reason| match reason {
         StopReason::Finished => None,
         StopReason::Cancelled => Some(Interruption::Stopped),
@@ -135,6 +155,50 @@ pub fn write_reply<L: ReplyListener>(
         },
         listener,
     }
+}
+
+/// Tells `listener` how much of the context window the model reads
+/// `messages` in, when the engine can say. A failure to count is no failure
+/// of the reply: the user only misses a warning.
+fn tell_context<L: ReplyListener>(
+    engine: &mut dyn InferenceEngine,
+    messages: &[Message],
+    params: GenerationParams,
+    listener: &mut L,
+) {
+    let Some(settings) = engine.settings() else {
+        return;
+    };
+    if let Ok(tokens) = engine.count_tokens(messages, params) {
+        listener.on_context(ContextUse {
+            tokens,
+            window: settings.context_tokens,
+            longest_reply: params.max_tokens,
+        });
+    }
+}
+
+/// What the model would read if the user wrote again after `reply`, the
+/// answer to `prompt`; `None` when there is no answer to read.
+///
+/// Counted with a next message, however short, because many chat templates
+/// then drop the reasoning of the replies before it.
+fn next_prompt(mut prompt: Vec<Message>, turn: Turn, reply: &Reply) -> Option<Vec<Message>> {
+    if reply.answer.trim().is_empty() {
+        return None;
+    }
+    let mut whole = Reply::default();
+    if turn == Turn::Continuation
+        && let Some(cut) = prompt.pop()
+    {
+        whole.add(ReplyPart::Reasoning, cut.reasoning().unwrap_or_default());
+        whole.add(ReplyPart::Answer, cut.text());
+    }
+    whole.add(ReplyPart::Reasoning, &reply.reasoning);
+    whole.add(ReplyPart::Answer, &reply.answer);
+    prompt.push(Message::reply(whole, None).ok()?);
+    prompt.push(Message::new(Role::User, "…").ok()?);
+    Some(prompt)
 }
 
 /// Use case, last step of a reply: frees `queue` for the next one, appends
@@ -345,11 +409,11 @@ mod tests {
         }
 
         fn start(&mut self) -> ReplyJob<FakeReplyListener> {
-            self.start_with(GenerationParams::default())
+            self.start_with(ReplyChoices::default())
         }
 
-        fn start_with(&mut self, params: GenerationParams) -> ReplyJob<FakeReplyListener> {
-            start_next_reply(&mut self.queue, &self.repository, params).expect("a reply to start")
+        fn start_with(&mut self, choices: ReplyChoices) -> ReplyJob<FakeReplyListener> {
+            start_next_reply(&mut self.queue, &self.repository, choices).expect("a reply to start")
         }
 
         fn write(&mut self, job: ReplyJob<FakeReplyListener>) -> WrittenReply<FakeReplyListener> {
@@ -407,6 +471,10 @@ mod tests {
             if self.heard.chunks().len() == self.after {
                 self.stop_button.get().expect("a wired stop button").raise();
             }
+        }
+
+        fn on_context(&mut self, context: ContextUse) {
+            self.heard.on_context(context);
         }
 
         fn on_end(self, outcome: Result<(), ApplicationError>) {
@@ -482,14 +550,14 @@ mod tests {
         let conversation =
             Conversation::with_system_prompt(some_id(), "Be brief.", at(1_000)).unwrap();
         let mut setup = Setup::holding(conversation, FakeEngine::replying(&["Hi"]));
-        let params = GenerationParams {
+        let choices = ReplyChoices {
             temperature: Some(Temperature::new(0.2).unwrap()),
             ..Default::default()
         };
         setup.send("Hello");
 
         setup.submit("Again");
-        let job = setup.start_with(params);
+        let job = setup.start_with(choices);
         setup.write(job);
 
         let second_call = &setup.engine.generate_calls()[1];
@@ -502,7 +570,13 @@ mod tests {
                 user("Again"),
             ]
         );
-        assert_eq!(second_call.params, params);
+        assert_eq!(
+            second_call.params,
+            GenerationParams {
+                temperature: choices.temperature,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
@@ -541,7 +615,8 @@ mod tests {
             conversation: some_id(),
             turn: Turn::Reply,
             prompt: vec![user("Tell me a story")],
-            params: GenerationParams::default(),
+            choices: ReplyChoices::default(),
+            thinking: true,
             stop,
             end_reasoning: StopSignal::default(),
             listener,
@@ -574,7 +649,7 @@ mod tests {
             listener,
         );
 
-        let job = start_next_reply(&mut queue, &repository, GenerationParams::default()).unwrap();
+        let job = start_next_reply(&mut queue, &repository, ReplyChoices::default()).unwrap();
         stop_button.set(job.stop.clone()).unwrap();
         let reply = write_reply(&mut engine, job);
         finish_reply(&mut queue, &mut repository, &clock, reply);
@@ -665,7 +740,8 @@ mod tests {
             conversation: job.conversation,
             turn: job.turn,
             prompt: job.prompt,
-            params: job.params,
+            choices: job.choices,
+            thinking: job.thinking,
             stop: job.stop,
             end_reasoning: job.end_reasoning,
             listener: Crashing,
@@ -692,6 +768,8 @@ mod tests {
         fn on_chunk(&mut self, _part: ReplyPart, _chunk: &str) {
             panic!("the app stops here")
         }
+
+        fn on_context(&mut self, _context: ContextUse) {}
 
         fn on_end(self, _outcome: Result<(), ApplicationError>) {}
     }
@@ -850,25 +928,25 @@ mod tests {
 
     /// Settings that cut a reply after `max_tokens` chunks of the fake
     /// engine.
-    fn at_most(max_tokens: u32) -> GenerationParams {
-        GenerationParams {
-            max_tokens: MaxTokens::new(max_tokens).unwrap(),
+    fn at_most(max_tokens: u32) -> ReplyChoices {
+        ReplyChoices {
+            max_tokens: Some(MaxTokens::new(max_tokens).unwrap()),
             ..Default::default()
         }
     }
 
     impl Setup {
         /// Submits `text` and has a reply of at most `max_tokens` written.
-        fn send_with(&mut self, text: &str, params: GenerationParams) -> FakeReplyListener {
+        fn send_with(&mut self, text: &str, choices: ReplyChoices) -> FakeReplyListener {
             let listener = self.submit(text);
-            let job = self.start_with(params);
+            let job = self.start_with(choices);
             let reply = self.write(job);
             self.finish(reply);
             listener
         }
 
         /// Asks the model to go on with its last reply, and has it written.
-        fn go_on(&mut self, params: GenerationParams) -> FakeReplyListener {
+        fn go_on(&mut self, choices: ReplyChoices) -> FakeReplyListener {
             let listener = FakeReplyListener::default();
             continue_reply(
                 &mut self.queue,
@@ -876,7 +954,7 @@ mod tests {
                 some_id(),
                 listener.clone(),
             );
-            let job = self.start_with(params);
+            let job = self.start_with(choices);
             let reply = self.write(job);
             self.finish(reply);
             listener
@@ -892,7 +970,7 @@ mod tests {
                 some_id(),
                 listener.clone(),
             );
-            let job = self.start_with(GenerationParams::default());
+            let job = self.start_with(ReplyChoices::default());
             let reply = self.write(job);
             self.finish(reply);
             listener
@@ -918,7 +996,7 @@ mod tests {
         let engine = FakeEngine::replying(&["Once", " upon", " a time"]).with_context_window(6);
         let mut setup = Setup::new(engine);
 
-        let listener = setup.send("Tell me a story");
+        let listener = setup.send_with("Tell me a story", at_most(10));
 
         assert_eq!(listener.end(), Some(Ok(())));
         assert_eq!(
@@ -933,7 +1011,7 @@ mod tests {
         setup.send_with("Tell me a story", at_most(1));
 
         setup.engine = FakeEngine::replying(&[" upon", " a time."]);
-        let listener = setup.go_on(GenerationParams::default());
+        let listener = setup.go_on(ReplyChoices::default());
 
         assert_eq!(listener.chunks(), [" upon", " a time."]);
         assert_eq!(listener.end(), Some(Ok(())));
@@ -954,7 +1032,7 @@ mod tests {
         setup.send_with("Capital of France?", at_most(1));
 
         setup.engine = FakeEngine::replying(&["Paris."]);
-        setup.go_on(GenerationParams::default());
+        setup.go_on(ReplyChoices::default());
 
         assert_eq!(
             setup.engine.generate_calls()[0].messages[1].reasoning(),
@@ -974,7 +1052,7 @@ mod tests {
         let crash = InferenceError::EngineCrashed("signal: 11".to_owned());
 
         setup.engine = FakeEngine::default().then_failing(crash.clone());
-        let listener = setup.go_on(GenerationParams::default());
+        let listener = setup.go_on(ReplyChoices::default());
 
         assert_eq!(
             listener.end(),
@@ -1049,5 +1127,114 @@ mod tests {
 
         assert_eq!(listener.end(), Some(Err(ApplicationError::EmptyReply)));
         assert_eq!(setup.stored().messages(), [user("Hello")]);
+    }
+
+    #[test]
+    fn a_reply_is_as_long_as_suits_the_window_unless_the_user_chose_its_length() {
+        let engine = || FakeEngine::replying(&["Hi"]).with_context_window(16_384);
+        let longest = |choices| {
+            let mut setup = Setup::new(engine());
+            setup.send_with("Hello", choices);
+            setup.engine.generate_calls()[0].params.max_tokens.value()
+        };
+
+        assert_eq!(longest(ReplyChoices::default()), 4_096);
+        assert_eq!(longest(at_most(300)), 300);
+    }
+
+    #[test]
+    fn a_model_that_reasons_gets_more_room_for_its_reply() {
+        let mut setup = Setup::new(thinker().with_context_window(16_384));
+
+        setup.send("Capital of France?");
+
+        let params = setup.engine.generate_calls()[0].params;
+        assert_eq!(params.max_tokens.value(), 8_192);
+    }
+
+    /// The tokens and the state of each use of the window heard.
+    fn contexts(listener: &FakeReplyListener) -> Vec<(u32, bool)> {
+        let told = listener.contexts();
+        told.iter()
+            .map(|context| (context.tokens, context.is_nearly_full()))
+            .collect()
+    }
+
+    #[test]
+    fn the_use_of_the_window_is_told_before_the_reply_and_once_it_is_written() {
+        let engine = FakeEngine::replying(&["Once ", "upon ", "a ", "time."]);
+        let mut setup = Setup::new(engine.with_context_window(20));
+
+        let listener = setup.send_with("Tell me a story", at_most(10));
+
+        // 4 words, then 4 more and the next message, counted as one.
+        assert_eq!(contexts(&listener), [(4, false), (9, false)]);
+        assert_eq!(listener.contexts()[0].window, 20);
+        assert_eq!(listener.contexts()[0].longest_reply.value(), 10);
+    }
+
+    #[test]
+    fn the_user_is_warned_while_a_next_message_still_fits() {
+        let engine = FakeEngine::replying(&["Once ", "upon ", "a ", "time."]);
+        let mut setup = Setup::new(engine.with_context_window(18));
+
+        let first = setup.send_with("Tell me a story", at_most(10));
+        let second = setup.send_with("Go on", at_most(4));
+
+        assert_eq!(contexts(&first), [(4, false), (9, true)]);
+        assert_eq!(second.end(), Some(Ok(())));
+    }
+
+    #[test]
+    fn a_reply_that_goes_on_counts_whole_in_the_window() {
+        let mut setup =
+            Setup::new(FakeEngine::replying(&["Once ", "upon "]).with_context_window(50));
+        setup.send_with("Tell me a story", at_most(1));
+
+        setup.engine = FakeEngine::replying(&["upon ", "a time."]).with_context_window(50);
+        let listener = setup.go_on(at_most(10));
+
+        assert_eq!(contexts(&listener), [(5, false), (9, false)]);
+    }
+
+    #[test]
+    fn a_conversation_too_long_to_be_answered_is_told_before_it_is_refused() {
+        let mut setup = Setup::new(FakeEngine::replying(&["Hi"]).with_context_window(3));
+
+        let listener = setup.send_with("Tell me a story", at_most(1));
+
+        assert_eq!(contexts(&listener), [(4, true)]);
+        assert_eq!(
+            listener.end(),
+            Some(Err(ApplicationError::Inference(
+                InferenceError::ContextTooLong
+            )))
+        );
+    }
+
+    #[test]
+    fn an_engine_that_cannot_count_still_replies() {
+        let failure = InferenceError::EngineFailure("no such endpoint".to_owned());
+        let engine = FakeEngine::replying(&["Hi"]).with_context_window(50);
+        let mut setup = Setup::new(engine.failing_to_count(failure));
+
+        let listener = setup.send("Hello");
+
+        assert!(listener.contexts().is_empty());
+        assert_eq!(listener.end(), Some(Ok(())));
+        assert_eq!(setup.stored().messages()[1], assistant("Hi"));
+    }
+
+    #[test]
+    fn a_reply_stopped_before_it_starts_counts_nothing() {
+        let mut setup = Setup::new(FakeEngine::replying(&["Hi"]).with_context_window(50));
+        let listener = setup.submit("Hello");
+        let job = setup.start();
+
+        setup.queue.cancel(some_id());
+        let reply = setup.write(job);
+        setup.finish(reply);
+
+        assert!(listener.contexts().is_empty());
     }
 }

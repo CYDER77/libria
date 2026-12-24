@@ -3,7 +3,7 @@
 use std::io::{self, BufReader};
 use std::time::Duration;
 
-use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ureq::http::Response;
@@ -113,15 +113,15 @@ impl Client {
         Ok(applied.prompt)
     }
 
-    /// How many tokens `prompt` makes, its special ones included.
-    pub(crate) fn count_tokens(&self, prompt: &str) -> io::Result<usize> {
+    /// How many tokens the model reads for a request, laid out by its chat
+    /// template as for a reply.
+    pub(crate) fn count_tokens(&self, request: &impl Serialize) -> io::Result<u32> {
         #[derive(Deserialize)]
-        struct Tokenized {
-            tokens: Vec<IgnoredAny>,
+        struct Counted {
+            input_tokens: u32,
         }
-        let request = json!({ "content": prompt, "parse_special": true });
-        let tokenized: Tokenized = self.question("/tokenize", &request)?;
-        Ok(tokenized.tokens.len())
+        let counted: Counted = self.question("/v1/chat/completions/input_tokens", request)?;
+        Ok(counted.input_tokens)
     }
 
     /// What the server says of itself and of its model.

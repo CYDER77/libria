@@ -18,9 +18,12 @@ use std::path::PathBuf;
 
 use libria_application::contract::inference_engine::{CONTEXT_WINDOW_TOKENS, EngineBench};
 use libria_application::fakes::FakeSystemMemory;
-use libria_application::ports::{InferenceEngine, InferenceError};
+use libria_application::ports::{InferenceEngine, InferenceError, NextStep};
 use libria_candle::{CandleEngine, CandleSettings};
-use libria_domain::{MemoryShortage, ModelDescriptor, ModelFormat, Reason};
+use libria_domain::{
+    GenerationParams, MaxTokens, MemoryShortage, Message, ModelDescriptor, ModelFormat, Reason,
+    Role, Temperature,
+};
 use support::{Writes, safetensors_model, write_tiny_model};
 use tempfile::TempDir;
 
@@ -53,7 +56,7 @@ impl EngineBench for CandleBench {
 
     fn engine(&mut self) -> CandleEngine {
         let settings = CandleSettings {
-            context_size: NonZeroU32::new(CONTEXT_WINDOW_TOKENS).unwrap(),
+            context_size: NonZeroU32::new(CONTEXT_WINDOW_TOKENS),
         };
         CandleEngine::new(
             settings,
@@ -96,8 +99,8 @@ libria_application::inference_engine_contract!(
 
 /// The memory a real model needs is estimated from its weights in F16,
 /// before any is read: Qwen2.5-0.5B-Instruct, the suggested model, holds
-/// 494 million weights (988 MB in BF16), so it needs about 1 GB with the
-/// default 4096-token window, and less than 3 GB.
+/// 494 million weights (988 MB in BF16), so it needs about 1.8 GB with the
+/// shortest window, 16,384 tokens, and less than 3 GB.
 #[test]
 #[ignore = "needs a real model: set LIBRIA_TEST_SAFETENSORS_MODEL, then run `just test-safetensors`"]
 fn the_memory_a_real_model_needs_is_about_its_weights_in_f16() {
@@ -122,4 +125,42 @@ fn the_memory_a_real_model_needs_is_about_its_weights_in_f16() {
         (weights_in_f16..3_000_000_000).contains(&needed_bytes),
         "needs {needed_bytes} bytes for {weights_in_f16} bytes of weights"
     );
+}
+
+/// Reading a conversation in blocks, each token in its own place: past
+/// 2,048 tokens, candle's own network loses that place in F16.
+#[test]
+#[ignore = "needs a real model: set LIBRIA_TEST_SAFETENSORS_MODEL, then run `just test-safetensors`"]
+fn a_real_model_finds_a_word_said_thousands_of_tokens_earlier() {
+    let mut engine = CandleEngine::new(
+        CandleSettings::default(),
+        Box::new(FakeSystemMemory::with_available(u64::MAX)),
+    );
+    engine
+        .load_model(&safetensors_model(chat_model_folder()))
+        .unwrap();
+    let rows: String = (1..=350)
+        .map(|row| format!("Room {row} is painted {}.\n", ["grey", "white"][row % 2]))
+        .collect();
+    let question = format!(
+        "The secret word is \"marmalade\".\n{rows}\nWhat is the secret word? Answer with that word only."
+    );
+    let messages = [Message::new(Role::User, question).unwrap()];
+    let params = GenerationParams {
+        temperature: Some(Temperature::new(0.0).unwrap()),
+        max_tokens: MaxTokens::new(12).unwrap(),
+        ..GenerationParams::default()
+    };
+    let tokens = engine.count_tokens(&messages, params).unwrap();
+    assert!((3_000..6_000).contains(&tokens), "{tokens} tokens");
+
+    let mut reply = String::new();
+    engine
+        .generate(&messages, params, &mut |_, chunk| {
+            reply.push_str(chunk);
+            NextStep::GoOn
+        })
+        .unwrap();
+
+    assert!(reply.to_lowercase().contains("marmalade"), "{reply:?}");
 }

@@ -13,6 +13,7 @@
 
 mod catalog;
 mod client;
+mod config;
 mod downloader;
 mod facts;
 mod failure;

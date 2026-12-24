@@ -10,6 +10,7 @@
 mod common;
 
 use std::io::{BufRead, BufReader};
+use std::num::NonZeroU32;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
@@ -21,7 +22,7 @@ use libria_application::ports::{
 };
 use libria_domain::{
     GenerationParams, Interruption, MaxTokens, Message, ModelDescriptor, ModelFormat, Reason,
-    Reply, ReplyPart, Role, Temperature,
+    Reply, ReplyPart, Role, SamplingSetting, SettingSource, Temperature,
 };
 use libria_gguf::test_support::GgufBytes;
 use libria_llama_server::{LlamaServerEngine, LlamaServerSettings};
@@ -253,11 +254,20 @@ fn a_model_larger_than_all_the_memory_there_is_is_refused_with_both_sizes() {
 
 #[test]
 fn the_memory_of_the_graphics_cards_counts() {
-    let card = "  Vulkan0: Some card (some driver) (8192 MiB, 1 MiB free)\n";
+    let card = "ggml_vulkan: 0 = Some card (some driver) | uma: 0 | fp16: 1\n  \
+                Vulkan0: Some card (some driver) (8192 MiB, 1 MiB free)\n";
     let full = "  Vulkan0: Some card (some driver) (8192 MiB, 0 MiB free)\n";
 
     assert_eq!(checked_with(100, Some(card)), Ok(()));
     assert!(checked_with(100, Some(full)).is_err());
+}
+
+#[test]
+fn a_graphics_chip_that_shares_the_memory_adds_none() {
+    let chip = "ggml_vulkan: 0 = Some chip (some driver) | uma: 1 | fp16: 1\n  \
+                Vulkan0: Some chip (some driver) (8192 MiB, 4096 MiB free)\n";
+
+    assert!(checked_with(100, Some(chip)).is_err());
 }
 
 #[test]
@@ -539,6 +549,230 @@ fn a_reply_the_user_stops_is_stopped_in_the_server_too() {
     assert!(ask(&mut engine).0.is_ok());
 }
 
+// ----- The context window and the settings ------------------------------
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// The argument of the option `name` in each start of `model`'s server.
+fn options(model: &ScriptedModel, name: &str) -> Vec<Option<String>> {
+    let of = |start: &Value| {
+        let arguments = start["arguments"].as_array().unwrap();
+        let option = arguments.iter().position(|argument| argument == name)?;
+        Some(arguments[option + 1].as_str().unwrap().to_owned())
+    };
+    model.starts().iter().map(of).collect()
+}
+
+/// A model whose header says that a token takes 64 KiB, and that it was
+/// trained on `trained` tokens.
+fn trained_on(install: &FakeInstall, trained: u32) -> ScriptedModel {
+    let header = GgufBytes::default()
+        .u32("qwen2.context_length", trained)
+        .u32("qwen2.block_count", 1)
+        .u32("qwen2.attention.head_count_kv", 128)
+        .u32("qwen2.attention.key_length", 128)
+        .u32("qwen2.attention.value_length", 128);
+    install.model_saying("sized.gguf", "{{ messages }}", header)
+}
+
+#[test]
+fn the_server_chooses_the_window_and_leaves_the_margin_free() {
+    let install = FakeInstall::new();
+    let model = trained_on(&install, 262_144).following(&json!({ "fitting_context": 100_096 }));
+    // 60 GiB in all, 40 free: 20 are taken, and 6 are the margin. The
+    // server, which compares with all the memory there is, must leave those
+    // 26, and the 2 for the conversations it sets aside.
+    let memory = FakeSystemMemory::with_available(40 * GIB).out_of(60 * GIB);
+    let mut engine = install.engine_with_memory(LlamaServerSettings::default(), memory);
+
+    engine.load_model(&model.descriptor()).unwrap();
+
+    let option = |name: &str| options(&model, name).remove(0).unwrap();
+    assert_eq!(option("--ctx-size"), "0");
+    assert_eq!(option("--fit"), "on");
+    assert_eq!(option("--fit-target"), (28 * 1_024).to_string());
+    assert_eq!(option("--fit-ctx"), "16384");
+    let settings = engine.settings().unwrap();
+    assert_eq!(settings.context_tokens, 100_096);
+    assert_eq!(settings.trained_tokens, Some(262_144));
+    let conversation = 100_096 * 64 * 1_024;
+    assert!(
+        engine.held_bytes() > conversation,
+        "it counts in the memory"
+    );
+}
+
+#[test]
+fn a_model_trained_on_a_short_window_is_not_asked_for_more() {
+    let install = FakeInstall::new();
+    let model = trained_on(&install, 8_192);
+    let mut engine = install.engine(LlamaServerSettings::default());
+
+    engine.load_model(&model.descriptor()).unwrap();
+
+    assert_eq!(options(&model, "--fit-ctx"), [Some("8192".to_owned())]);
+    assert_eq!(engine.settings().unwrap().context_tokens, 8_192);
+}
+
+#[test]
+fn a_window_chosen_in_the_settings_is_the_one_asked_for() {
+    let install = FakeInstall::new();
+    let model = install.model();
+    let mut engine = install.engine(LlamaServerSettings {
+        context_size: NonZeroU32::new(2_048),
+        ..LlamaServerSettings::default()
+    });
+
+    engine.load_model(&model.descriptor()).unwrap();
+
+    assert_eq!(options(&model, "--ctx-size"), [Some("2048".to_owned())]);
+    assert_eq!(options(&model, "--fit-ctx"), [None]);
+    assert_eq!(engine.settings().unwrap().context_tokens, 2_048);
+}
+
+#[test]
+fn a_model_without_the_memory_for_a_useful_window_is_refused() {
+    let install = FakeInstall::new();
+    let model = trained_on(&install, 262_144);
+    // 1 GiB for 16,384 tokens, beside a file of a few bytes.
+    let memory = FakeSystemMemory::with_available(GIB);
+    let engine = install.engine_with_memory(LlamaServerSettings::default(), memory);
+
+    let refused = engine.check_model(&model.descriptor(), 0);
+
+    assert!(
+        matches!(
+            refused,
+            Err(InferenceError::Unusable {
+                reason: Reason::TooLarge(Some(_)),
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn a_window_the_machine_cannot_hold_is_tried_again_at_its_shortest() {
+    // What the graphics driver says of memory is not always so: Inkling 2
+    // crashes with the longest window that seems to fit.
+    let out_of_memory = "0.00.001.000 E ggml_vulkan: Device memory allocation failed: \
+                         ErrorOutOfDeviceMemory";
+    for failure in [
+        json!(["crash"]),
+        json!([{ "log": out_of_memory }, { "exit": 1 }]),
+    ] {
+        let install = FakeInstall::new();
+        let model = install.model_with(&json!({ "loading_fitted": failure }));
+        let mut engine = install.engine(LlamaServerSettings::default());
+
+        engine.load_model(&model.descriptor()).unwrap();
+
+        let asked = ["0", "16384"].map(|size| Some(size.to_owned()));
+        assert_eq!(options(&model, "--ctx-size"), asked);
+        assert_eq!(engine.settings().unwrap().context_tokens, 16_384);
+        assert!(ask(&mut engine).0.is_ok());
+    }
+}
+
+#[test]
+fn a_failure_that_has_nothing_to_do_with_the_window_is_not_tried_again() {
+    let install = FakeInstall::new();
+    let model = install.model_with(&json!({ "loading": [{ "exit": 1 }] }));
+    let mut engine = install.engine(LlamaServerSettings::default());
+
+    assert!(engine.load_model(&model.descriptor()).is_err());
+
+    assert_eq!(model.starts().len(), 1);
+}
+
+#[test]
+fn each_sampling_value_says_whether_the_model_recommends_it() {
+    use SamplingSetting::{MinP, Temperature, TopK, TopP};
+    use SettingSource::{Default, Model};
+
+    // Qwen3.8's file, which says nothing of min_p.
+    let install = FakeInstall::new();
+    let header = GgufBytes::default()
+        .f32("general.sampling.temp", 1.0)
+        .f32("general.sampling.top_p", 0.95)
+        .u32("general.sampling.top_k", 20);
+    let used = json!({ "temperature": 1.0, "top_k": 20, "top_p": 0.949999988079071, "min_p": 0.0 });
+    let recommending = install
+        .model_saying("qwen.gguf", "{{ messages }}", header)
+        .following(&json!({ "sampling": used }));
+    let mut engine = install.engine(LlamaServerSettings::default());
+    let mut sampling_of = |model: &ScriptedModel| {
+        engine.load_model(&model.descriptor()).unwrap();
+        let sampling = engine.settings().unwrap().sampling;
+        sampling
+            .iter()
+            .map(|shown| (shown.setting, shown.value, shown.source))
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        sampling_of(&recommending),
+        [
+            (Temperature, 1.0, Model),
+            (TopK, 20.0, Model),
+            (TopP, 0.95, Model),
+            (MinP, 0.0, Default),
+        ]
+    );
+    assert_eq!(
+        sampling_of(&install.model()),
+        [
+            (Temperature, 0.8, Default),
+            (TopK, 40.0, Default),
+            (TopP, 0.95, Default),
+            (MinP, 0.05, Default),
+        ]
+    );
+}
+
+#[test]
+fn a_model_that_reasons_is_told_from_one_that_does_not() {
+    let install = FakeInstall::new();
+    let mut engine = install.engine(LlamaServerSettings::default());
+    let mut reasons = |model: &ScriptedModel| {
+        engine.load_model(&model.descriptor()).unwrap();
+        engine.settings().unwrap().reasons
+    };
+
+    let thinker = install.model_with_template("thinker.gguf", "{{ messages }}<think>");
+    assert!(reasons(&thinker));
+    assert!(!reasons(&install.model()));
+}
+
+#[test]
+fn a_conversation_is_counted_as_the_model_will_read_it() {
+    let install = FakeInstall::new();
+    let (mut engine, model) = thinker(&install, json!({ "rereads_reasoning": true }));
+    let params = GenerationParams::default();
+
+    let counted = engine.count_tokens(&second_turn(), params);
+    let body = request_for((&mut engine, &model), &second_turn(), params);
+
+    // Three, two of reasoning, one, two.
+    assert_eq!(counted, Ok(8));
+    let measured = model.requests_to("/v1/chat/completions/input_tokens");
+    assert_eq!(measured.last().unwrap()["messages"], body["messages"]);
+}
+
+#[test]
+fn a_conversation_that_cannot_be_counted_says_why() {
+    let install = FakeInstall::new();
+    let (mut engine, _) = thinker(&install, json!({ "refuses_apply_template": true }));
+
+    let counted = engine.count_tokens(&question("Hi"), GenerationParams::default());
+
+    assert!(
+        matches!(&counted, Err(InferenceError::EngineFailure(why)) if why.contains("refuses")),
+        "{counted:?}"
+    );
+}
+
 // ----- Reasoning --------------------------------------------------------
 
 /// A reply that thought `reasoning` before it answered.
@@ -603,7 +837,7 @@ fn an_earlier_reasoning_goes_back_only_to_a_template_that_reads_it() {
 fn an_earlier_reasoning_is_left_out_when_the_reply_would_lack_room() {
     let install = FakeInstall::new();
     let (mut engine, model) = thinker(&install, json!({ "rereads_reasoning": true }));
-    // Eight words with the reasoning, in a window of 4,096.
+    // Eight words with the reasoning, in a window of 16,384.
     let at_most = |max_tokens: u32| GenerationParams {
         max_tokens: MaxTokens::new(max_tokens).unwrap(),
         ..GenerationParams::default()
@@ -614,8 +848,8 @@ fn an_earlier_reasoning_is_left_out_when_the_reply_would_lack_room() {
         body["messages"][1]["reasoning_content"].clone()
     };
 
-    assert_eq!(reasoning_sent(4_088), json!("Easy enough."));
-    assert_eq!(reasoning_sent(4_089), Value::Null);
+    assert_eq!(reasoning_sent(16_376), json!("Easy enough."));
+    assert_eq!(reasoning_sent(16_377), Value::Null);
 }
 
 #[test]
@@ -684,35 +918,23 @@ fn a_model_asked_to_end_its_reasoning_is_asked_once_and_answers() {
 }
 
 #[test]
-fn the_reasoning_has_a_budget_so_that_the_answer_keeps_room() {
+fn the_reasoning_gets_half_the_reply_so_that_the_answer_keeps_room() {
     let install = FakeInstall::new();
-    let model = install.model();
-    let mut engine = install.engine(LlamaServerSettings::default());
+    let (mut engine, model) = thinker(&install, json!({}));
+    let at_most = |max_tokens: u32| GenerationParams {
+        max_tokens: MaxTokens::new(max_tokens).unwrap(),
+        ..GenerationParams::default()
+    };
 
-    engine.load_model(&model.descriptor()).unwrap();
+    for (max_tokens, budget) in [(8_192, 4_096), (300, 150), (1, 0)] {
+        let params = at_most(max_tokens);
+        let body = request_for((&mut engine, &model), &question("Hi"), params);
 
-    let arguments = model.starts()[0]["arguments"].clone();
-    let arguments = arguments.as_array().unwrap();
-    let budget = arguments.windows(2).find(|a| a[0] == "--reasoning-budget");
-    assert_eq!(budget.unwrap()[1], "1024");
-}
-
-#[test]
-fn a_model_whose_reasoning_is_cut_short_is_told_to_answer() {
-    // Without a word on it, it may go on thinking in its answer.
-    let install = FakeInstall::new();
-    let model = install.model();
-    let mut engine = install.engine(LlamaServerSettings::default());
-
-    engine.load_model(&model.descriptor()).unwrap();
-
-    let arguments = model.starts()[0]["arguments"].clone();
-    let arguments = arguments.as_array().unwrap();
-    let message = arguments
-        .windows(2)
-        .find(|a| a[0] == "--reasoning-budget-message");
-    let message = message.unwrap()[1].as_str().unwrap();
-    assert!(message.contains("answer"), "{message:?}");
+        assert_eq!(body["reasoning_budget_tokens"], budget);
+        // Without a word on it, the model may go on thinking in its answer.
+        let message = body["reasoning_budget_message"].as_str().unwrap();
+        assert!(message.contains("answer"), "{message:?}");
+    }
 }
 
 #[test]
@@ -734,9 +956,10 @@ fn a_model_of_the_harmony_format_is_never_cut_short_in_its_reasoning() {
 
     assert_eq!(engine.thinking_controls(), ThinkingControls::default());
     assert_eq!(outcome, Ok(StopReason::Finished));
-    let arguments = model.starts()[0]["arguments"].to_string();
-    assert!(!arguments.contains("--reasoning-budget"), "{arguments}");
-    assert_eq!(model.requests()[0].get("reasoning_control"), None);
+    let request = &model.requests()[0];
+    assert_eq!(request.get("reasoning_budget_tokens"), None);
+    assert_eq!(request.get("reasoning_budget_message"), None);
+    assert_eq!(request.get("reasoning_control"), None);
     assert!(model.requests_to("/v1/chat/completions/control").is_empty());
 }
 

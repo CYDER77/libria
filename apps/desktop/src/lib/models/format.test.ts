@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest'
 
-import { formatBytes, formatCount, formatDuration, formatPercent, formatSpeed } from './format'
+import {
+  formatBytes,
+  formatCount,
+  formatDuration,
+  formatNumber,
+  formatPercent,
+  formatSpeed,
+} from './format'
 
 /** The text with its no-break spaces, which French puts before units, made plain. */
 const plain = (text: string) => text.replace(/\s/g, ' ')
@@ -34,6 +41,16 @@ describe('formatDuration', () => {
     expect(plain(formatDuration(120, 'en'))).toBe('2 min')
     expect(plain(formatDuration(3_900, 'fr'))).toBe('1 h 5 min')
     expect(plain(formatDuration(7_200, 'fr'))).toBe('2 h')
+  })
+})
+
+describe('formatNumber', () => {
+  it('writes a number as the language does, with two decimals at most', () => {
+    expect(plain(formatNumber(16_384, 'en'))).toBe('16,384')
+    expect(plain(formatNumber(16_384, 'fr'))).toBe('16 384')
+    // 0.95 as a 32-bit number gives it.
+    expect(plain(formatNumber(0.949999988079071, 'fr'))).toBe('0,95')
+    expect(plain(formatNumber(1, 'en'))).toBe('1')
   })
 })
 

@@ -13,8 +13,9 @@ use libria_application::contract::model_catalog::{CatalogContent, CatalogReposit
 use libria_application::contract::model_downloader::ServedFile;
 use libria_application::ports::{CatalogError, ModelCatalog, PageCursor, PageRequest};
 use libria_domain::{
-    CandidateForm, ChatTemplate, FileHeader, FormatFacts, GitBlobSha1, HeaderFacts, ModelFile,
-    ModelFormat, RemoteFile, RemoteModel, RepositoryFacts, RepositoryId, Sha256,
+    CandidateForm, ChatTemplate, ConversationMemory, FileHeader, FormatFacts, GitBlobSha1,
+    HeaderFacts, ModelFile, ModelFormat, ModelPackage, RemoteFile, RemoteModel, RemotePackage,
+    RepositoryFacts, RepositoryId, Sha256,
 };
 use libria_gguf::test_support::GgufBytes;
 use libria_hub::{HubCatalog, HubClient, HubOptions};
@@ -415,7 +416,8 @@ fn header_facts() -> HeaderFacts {
         holds_layers: true,
         tensor_types: vec![142],
         least_file_bytes: 0,
-        bytes_per_token: 0,
+        conversation: ConversationMemory::default(),
+        recommended_sampling: Vec::new(),
         chat_template: Some(ChatTemplate::new("{{ messages }}")),
     }
 }
@@ -546,6 +548,109 @@ fn a_hub_ignoring_ranges_is_not_read_past_the_bytes_asked() {
     assert!(tensor_types(header).contains(&142));
     // The fake hub takes more than a second to send the whole file.
     assert!(asked.elapsed() < Duration::from_secs(1));
+}
+
+/// The one model that `files`, served by the hub, make.
+fn package_of(files: &[ServedFile]) -> RemotePackage {
+    let listed: Vec<ModelFile> = files
+        .iter()
+        .map(|served| served.file.file.clone())
+        .collect();
+    RemotePackage {
+        repository: files[0].file.repository.clone(),
+        package: ModelPackage::in_repository(&listed).remove(0),
+    }
+}
+
+#[test]
+fn what_a_conversation_takes_is_read_in_the_first_bytes_of_a_gguf_file() {
+    let sizes = GgufBytes::default()
+        .text("general.architecture", "qwen2")
+        .u32("qwen2.context_length", 32_768)
+        .u32("qwen2.block_count", 24)
+        .u32("qwen2.attention.head_count_kv", 2)
+        .u32("qwen2.attention.key_length", 64)
+        .u32("qwen2.attention.value_length", 64)
+        .text("tokenizer.ggml.vocabulary", &"x".repeat(3 * MIB));
+    let served = [served(sizes.build())];
+    let hub = FakeHub::start().serving(&served);
+
+    let memory = catalog_of(&hub).conversation_memory(&package_of(&served));
+
+    assert_eq!(
+        memory,
+        Ok(ConversationMemory {
+            bytes_per_token: Some(12 * 1_024),
+            trained_context: Some(32_768),
+        })
+    );
+    assert_eq!(ranges(&hub), ["bytes=0-65535"]);
+}
+
+/// The files of a safetensors model whose configuration is `config`.
+fn safetensors_model(config: &str) -> Vec<ServedFile> {
+    let repository = RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct").unwrap();
+    let file = |name: &str, content: &str| ServedFile {
+        file: RemoteFile {
+            repository: repository.clone(),
+            file: ModelFile::new(
+                name,
+                content.len() as u64,
+                Sha256::from_hex(SHA256).unwrap(),
+            )
+            .unwrap(),
+        },
+        content: content.as_bytes().to_vec(),
+        connection_drops_at: None,
+    };
+    vec![
+        file("config.json", config),
+        file("model.safetensors", "weights"),
+        file("tokenizer.json", "{}"),
+        file("tokenizer_config.json", "{}"),
+    ]
+}
+
+#[test]
+fn what_a_conversation_takes_is_read_in_the_configuration_of_a_safetensors_model() {
+    let memory_with = |config: &str| {
+        let served = safetensors_model(config);
+        let hub = FakeHub::start().serving(&served);
+        let memory = catalog_of(&hub).conversation_memory(&package_of(&served));
+        let paths: Vec<String> = hub.requests().into_iter().map(|asked| asked.path).collect();
+        assert_eq!(
+            paths,
+            ["/Qwen/Qwen2.5-0.5B-Instruct/resolve/main/config.json"]
+        );
+        memory.unwrap()
+    };
+
+    assert_eq!(
+        memory_with(
+            r#"{"num_hidden_layers": 24, "num_attention_heads": 14, "num_key_value_heads": 2,
+                "hidden_size": 896, "max_position_embeddings": 32768}"#
+        ),
+        ConversationMemory {
+            // In half precision, as the engine runs it.
+            bytes_per_token: Some(12 * 1_024),
+            trained_context: Some(32_768),
+        }
+    );
+    // One key and value per head unless it says, heads of their own size.
+    assert_eq!(
+        memory_with(r#"{"num_hidden_layers": 2, "num_attention_heads": 4, "head_dim": 128}"#),
+        ConversationMemory {
+            bytes_per_token: Some(2 * 4 * 128 * 2 * 2),
+            trained_context: None,
+        }
+    );
+    for unreadable in ["not JSON", "{}", r#"{"num_hidden_layers": "many"}"#] {
+        assert_eq!(
+            memory_with(unreadable),
+            ConversationMemory::default(),
+            "{unreadable}"
+        );
+    }
 }
 
 #[test]

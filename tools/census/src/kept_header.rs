@@ -3,7 +3,7 @@
 //! are those of the libria-gguf of that day: after a change of what it
 //! reads, `--refresh` asks for the headers again.
 
-use libria_domain::{CandidateForm, ChatTemplate, FileHeader, HeaderFacts};
+use libria_domain::{CandidateForm, ChatTemplate, ConversationMemory, FileHeader, HeaderFacts};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CensusError;
@@ -26,8 +26,17 @@ struct KeptFacts {
     holds_layers: bool,
     tensor_types: Vec<u32>,
     least_file_bytes: u64,
-    bytes_per_token: u64,
+    /// Left out of the caches written before 2026-12-24.
+    #[serde(default)]
+    conversation: KeptConversation,
     chat_template: Option<KeptTemplate>,
+}
+
+/// [`ConversationMemory`], as kept.
+#[derive(Default, Serialize, Deserialize)]
+struct KeptConversation {
+    bytes_per_token: Option<u64>,
+    trained_context: Option<u32>,
 }
 
 /// [`CandidateForm`], as kept.
@@ -63,7 +72,10 @@ pub(crate) fn encode(header: &FileHeader) -> Result<String, CensusError> {
             holds_layers: facts.holds_layers,
             tensor_types: facts.tensor_types.clone(),
             least_file_bytes: facts.least_file_bytes,
-            bytes_per_token: facts.bytes_per_token,
+            conversation: KeptConversation {
+                bytes_per_token: facts.conversation.bytes_per_token,
+                trained_context: facts.conversation.trained_context,
+            },
             chat_template: facts.chat_template.as_ref().map(|template| KeptTemplate {
                 source: template.source().to_owned(),
                 bos_token: template.bos_token().map(str::to_owned),
@@ -93,7 +105,12 @@ pub(crate) fn decode(text: &str) -> Result<FileHeader, CensusError> {
         holds_layers: facts.holds_layers,
         tensor_types: facts.tensor_types,
         least_file_bytes: facts.least_file_bytes,
-        bytes_per_token: facts.bytes_per_token,
+        conversation: ConversationMemory {
+            bytes_per_token: facts.conversation.bytes_per_token,
+            trained_context: facts.conversation.trained_context,
+        },
+        // Not kept: no verdict depends on it.
+        recommended_sampling: Vec::new(),
         chat_template: facts.chat_template.map(|template| {
             ChatTemplate::new(template.source)
                 .with_special_tokens(template.bos_token.as_deref(), template.eos_token.as_deref())
@@ -119,7 +136,11 @@ mod tests {
                 holds_layers: true,
                 tensor_types: vec![0, 12, 142],
                 least_file_bytes: 7_912_178_944,
-                bytes_per_token: 65_536,
+                conversation: ConversationMemory {
+                    bytes_per_token: Some(65_536),
+                    trained_context: Some(262_144),
+                },
+                recommended_sampling: Vec::new(),
                 chat_template: Some(
                     ChatTemplate::new("{{ \"messages\" }}\n")
                         .with_special_tokens(None, Some("<|im_end|>")),
@@ -138,13 +159,29 @@ mod tests {
             holds_layers: false,
             tensor_types: Vec::new(),
             least_file_bytes: 0,
-            bytes_per_token: 0,
+            conversation: ConversationMemory::default(),
+            recommended_sampling: Vec::new(),
             chat_template: None,
         });
 
         for header in [bare, FileHeader::Damaged] {
             assert_eq!(decode(&encode(&header).unwrap()).unwrap(), header);
         }
+    }
+
+    #[test]
+    fn a_header_kept_before_conversations_were_measured_is_read_all_the_same() {
+        let kept = r#"{"read": {"form": "model", "architecture": "llama", "holds_layers": true,
+            "tensor_types": [1], "least_file_bytes": 7, "bytes_per_token": 65536,
+            "chat_template": null}}"#;
+
+        let FileHeader::Read(facts) = decode(kept).unwrap() else {
+            panic!("a header read");
+        };
+
+        assert_eq!(facts.architecture.as_deref(), Some("llama"));
+        // The estimate of that day left out much: better unknown.
+        assert_eq!(facts.conversation, ConversationMemory::default());
     }
 
     #[test]

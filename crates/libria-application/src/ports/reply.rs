@@ -1,4 +1,4 @@
-use libria_domain::ReplyPart;
+use libria_domain::{ContextUse, ReplyPart};
 
 use crate::ApplicationError;
 
@@ -14,6 +14,11 @@ pub trait ReplyListener {
     /// The next piece of the reply, and the part it belongs to: the model's
     /// reasoning, if it thinks, then its answer.
     fn on_chunk(&mut self, part: ReplyPart, chunk: &str);
+
+    /// How much of the context window the conversation takes: told before the
+    /// reply is written, then once it is, as the next message will find it.
+    /// Not told when the engine cannot count.
+    fn on_context(&mut self, context: ContextUse);
 
     /// How the request ended. `Ok` when the reply was recorded, finished,
     /// cut by a limit or stopped (the message says which), and when the

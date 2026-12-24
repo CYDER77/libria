@@ -21,9 +21,9 @@ use crate::startup::StartupReport;
 use crate::views::{parse_id, parse_key};
 use crate::{
     Catalogue, ChatWorker, ChunkView, ConversationSummaryView, ConversationView,
-    DownloadRequestView, DownloadView, ErrorCode, FormatView, LoadFailureView, LocalModelView,
-    ModelFailureView, RepositoryFilesView, SearchPageView, StartupProblemView,
-    ThinkingControlsView, VerdictView,
+    DownloadRequestView, DownloadView, ErrorCode, FormatView, LoadFailureView, LoadedModelView,
+    LocalModelView, ModelFailureView, RepositoryFilesView, SearchPageView, StartupProblemView,
+    VerdictView,
 };
 
 /// Resolves with why the app opened without its conversations, or `null`
@@ -49,13 +49,13 @@ pub async fn import_model(
 
 /// Loads the model of the library whose file or folder is at `path` in
 /// place of the current model. Resolves once the model is loaded, with what
-/// can be asked of its thinking; the failure says whether the current one
-/// stays loaded.
+/// can be asked of its thinking and what it runs with; the failure says
+/// whether the current one stays loaded.
 #[tauri::command]
 pub async fn load_model(
     path: PathBuf,
     worker: State<'_, ChatWorker>,
-) -> Result<ThinkingControlsView, LoadFailureView> {
+) -> Result<LoadedModelView, LoadFailureView> {
     let worker = worker.inner().clone();
     in_blocking_pool(move || worker.load_model(path)).await
 }

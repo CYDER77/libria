@@ -5,6 +5,7 @@ use std::fmt;
 use std::path::Path;
 use std::process::Command;
 
+use crate::window::Window;
 use crate::{LlamaServerSettings, ServerProgram};
 
 /// How often the server says it is alive while it reads a conversation:
@@ -39,17 +40,9 @@ impl fmt::Debug for ApiKey {
     }
 }
 
-/// What the server adds to a reasoning it ends before the model does, for
-/// want of budget or because the user asked. Without it, a model may go on
-/// thinking in its answer, end mark included (Qwen3.8-27B in 1 bit: 2
-/// replies of 12, none of 8 with it), or answer at random. In English, the
-/// language most models reason in; Qwen advises such a sentence.
-const END_OF_REASONING: &str = "\n\nConsidering the limited time given by the user, I have to \
-    answer directly now, from what I have thought so far.\n";
-
-/// Starts the server on `port` of this machine, with the model at `model`,
-/// whose reasoning it ends once its budget is spent if `with_budget`.
-/// `inherited` is the environment of the app.
+/// Starts the server on `port` of this machine, with the model at `model`
+/// and the context window `window`. `inherited` is the environment of the
+/// app.
 pub(crate) fn serve(
     program: &ServerProgram,
     inherited: impl Iterator<Item = (OsString, OsString)>,
@@ -57,7 +50,7 @@ pub(crate) fn serve(
     port: u16,
     key: &ApiKey,
     settings: &LlamaServerSettings,
-    with_budget: bool,
+    window: &Window,
 ) -> Command {
     let mut command = base(program, inherited);
     command
@@ -68,17 +61,29 @@ pub(crate) fn serve(
         .args(["--port", &port.to_string()])
         .arg("--no-ui")
         .arg("--offline")
-        .args(["--ctx-size", &settings.context_size.to_string()])
         // One reply at a time, as the port asks: by default the server
         // shares the context between four.
         .args(["--parallel", "1"])
         .args(["--cache-ram", &settings.prompt_cache_mib.to_string()])
         .args(["--sse-ping-interval", SIGN_OF_LIFE_SECONDS])
         .env("LLAMA_API_KEY", &key.0);
-    if with_budget {
-        command
-            .args(["--reasoning-budget", &settings.reasoning_budget.to_string()])
-            .args(["--reasoning-budget-message", END_OF_REASONING]);
+    match window {
+        Window::Exactly(tokens) => {
+            command.args(["--ctx-size", &tokens.to_string()]);
+        }
+        Window::Fitted {
+            shortest,
+            margins_mib,
+        } => {
+            let margins: Vec<String> = margins_mib.iter().map(u64::to_string).collect();
+            command
+                // All the model was trained for...
+                .args(["--ctx-size", "0"])
+                // ... shortened to what fits, within these bounds.
+                .args(["--fit", "on"])
+                .args(["--fit-ctx", &shortest.to_string()])
+                .args(["--fit-target", &margins.join(",")]);
+        }
     }
     command
 }
@@ -97,13 +102,15 @@ pub(crate) fn judge_template(
     command
 }
 
-/// Has the server list the graphics cards it would use, then exit.
+/// Has the server list the graphics cards it would use, then exit. What it
+/// finds of each one, whether its memory is its own among others, is in its
+/// log for developers.
 pub(crate) fn list_devices(
     program: &ServerProgram,
     inherited: impl Iterator<Item = (OsString, OsString)>,
 ) -> Command {
     let mut command = base(program, inherited);
-    command.arg("--list-devices");
+    command.args(["--log-verbosity", "5", "--list-devices"]);
     command
 }
 
@@ -147,6 +154,7 @@ fn own_libraries_first(program: &ServerProgram, folders: &OsStr) -> OsString {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
     use std::path::PathBuf;
 
     use super::*;
@@ -159,6 +167,10 @@ mod tests {
     }
 
     fn served(inherited: &[(&str, &str)]) -> Command {
+        served_with(inherited, &Window::Exactly(NonZeroU32::MIN))
+    }
+
+    fn served_with(inherited: &[(&str, &str)], window: &Window) -> Command {
         let inherited = inherited
             .iter()
             .map(|(name, value)| (OsString::from(name), OsString::from(value)));
@@ -169,7 +181,7 @@ mod tests {
             4321,
             &ApiKey("secret".to_owned()),
             &LlamaServerSettings::default(),
-            true,
+            window,
         )
     }
 
@@ -201,18 +213,44 @@ mod tests {
         assert!(arguments.contains(&"--offline".to_owned()));
     }
 
-    #[test]
-    fn the_memory_is_chosen_never_left_to_the_server() {
-        let arguments = arguments(&served(&[]));
-
-        for pair in [
-            ["--model", "/models/a model.gguf"],
-            ["--ctx-size", "4096"],
-            ["--parallel", "1"],
-            ["--cache-ram", "2048"],
-        ] {
+    fn assert_given(command: &Command, pairs: &[[&str; 2]]) {
+        let arguments = arguments(command);
+        for pair in pairs {
             assert!(arguments.windows(2).any(|given| given == pair), "{pair:?}");
         }
+    }
+
+    #[test]
+    fn a_window_chosen_is_asked_for_as_it_is() {
+        let window = Window::Exactly(NonZeroU32::new(4_096).unwrap());
+
+        assert_given(
+            &served_with(&[], &window),
+            &[
+                ["--model", "/models/a model.gguf"],
+                ["--ctx-size", "4096"],
+                ["--parallel", "1"],
+                ["--cache-ram", "2048"],
+            ],
+        );
+    }
+
+    #[test]
+    fn a_window_left_to_the_server_has_bounds() {
+        let window = Window::Fitted {
+            shortest: NonZeroU32::new(16_384).unwrap(),
+            margins_mib: vec![6_357, 1_024],
+        };
+
+        assert_given(
+            &served_with(&[], &window),
+            &[
+                ["--ctx-size", "0"],
+                ["--fit", "on"],
+                ["--fit-ctx", "16384"],
+                ["--fit-target", "6357,1024"],
+            ],
+        );
     }
 
     #[test]

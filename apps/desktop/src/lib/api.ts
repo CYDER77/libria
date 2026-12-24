@@ -365,6 +365,52 @@ export interface ThinkingControls {
   canBeEnded: boolean
 }
 
+/** A model just loaded: what can be asked of it, and what it runs with. Mirrors `LoadedModelView`. */
+export interface LoadedModel {
+  thinking: ThinkingControls
+  /** Null when the engine does not say. */
+  settings: ModelSettings | null
+}
+
+/** What a loaded model runs with. Mirrors `ModelSettingsView`. */
+export interface ModelSettings {
+  /** The context window opened for it, in tokens. */
+  contextTokens: number
+  /** The longest conversation it was trained to read, when it says. */
+  trainedTokens: number | null
+  /** The longest reply it may write, its reasoning included. */
+  replyTokens: number
+  /** How it picks its words, in the order to show it. */
+  sampling: SamplingValue[]
+}
+
+/** The value of one sampling setting, and who chose it. Mirrors `SamplingValueView`. */
+export interface SamplingValue {
+  setting: SamplingSetting
+  value: number
+  source: SettingSource
+}
+
+/** A sampling setting. Mirrors `SamplingSettingView`. */
+export type SamplingSetting = 'temperature' | 'top_k' | 'top_p' | 'min_p'
+
+/**
+ * Who chose the value of a setting: the user, the model's publisher in its
+ * files, or no one (the engine's usual value). Mirrors `SettingSourceView`.
+ */
+export type SettingSource = 'user' | 'model' | 'default'
+
+/** How much of the model's window a conversation takes. Mirrors `ContextUseView`. */
+export interface ContextUse {
+  conversationId: string
+  /** What the model reads of it for its next reply. */
+  tokens: number
+  /** The size of the window. */
+  window: number
+  /** Whether to warn the user: the next reply may be cut. */
+  nearlyFull: boolean
+}
+
 /**
  * Where a conversation stands with the model: no reply asked for, a reply
  * waiting behind other conversations, or a reply being written. Mirrors
@@ -482,9 +528,10 @@ export function importModel(path: string): Promise<LocalModelView> {
 
 /**
  * Loads the model of the library at `path`; resolves once it is loaded,
- * with what can be asked of its thinking, or rejects with a `LoadFailure`.
+ * with what can be asked of its thinking and what it runs with, or rejects
+ * with a `LoadFailure`.
  */
-export function loadModel(path: string): Promise<ThinkingControls> {
+export function loadModel(path: string): Promise<LoadedModel> {
   return invoke('load_model', { path })
 }
 
@@ -647,6 +694,15 @@ export function onGenerationStateChange(
 }
 
 /**
+ * Calls `handler` with how much of the model's window a conversation takes,
+ * before each reply and after it. Resolves with the function that stops
+ * listening. The event's name mirrors `CONTEXT_USE_EVENT` in views.rs.
+ */
+export function onContextUse(handler: (used: ContextUse) => void): Promise<UnlistenFn> {
+  return listen<ContextUse>('context-use', (event) => handler(event.payload))
+}
+
+/**
  * Calls `handler` with every download not ended yet, each time one starts,
  * moves on, stops or ends. Resolves with the function that stops
  * listening. The event's name mirrors `DOWNLOADS_EVENT` in views.rs.
@@ -714,6 +770,7 @@ export const tauriBackend: Backend = {
   stopGeneration,
   openConversation,
   onGenerationStateChange,
+  onContextUse,
   // The opener plugin only lets http and https through
   // (src-tauri/capabilities/default.json).
   openLink: (url) => openUrl(url),

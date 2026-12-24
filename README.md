@@ -140,11 +140,19 @@ are a good balance between size and quality.
 
 Version 0.4.0 is deliberately small. In particular:
 
-- **A full context window ends a conversation.** The model reads at
-  most 4096 tokens (the whole conversation plus its reply). Once the
-  conversation reaches that size, every new message is refused with "The
-  conversation is too long for this model". Start a new conversation to
+- **A full context window ends a conversation.** A model reads a limited
+  number of tokens at once, the whole conversation plus its reply: as many
+  as it was trained for, or fewer if the memory lacks. **My models** shows
+  the number for the model in use. LibrIA warns above the message field once
+  a full reply may no longer fit; once it is full, new messages are refused with
+  "The conversation is too long for this model". Start a new conversation to
   go on.
+- **A long context window takes its memory at once.** A GGUF model takes the
+  memory of its whole window as it loads, even for a short conversation: 16
+  GiB for Qwen3.8-27B's 262,144 tokens. LibrIA leaves a tenth of the
+  computer's memory free (1 GiB at least), but the window cannot be made
+  shorter by hand yet. A model without the memory for 16,384 tokens is
+  refused.
 - **The model is not reloaded at start.** The conversation open last is
   shown again, but a model must be chosen before writing: click **Use**
   beside it in **My models**.
@@ -164,9 +172,9 @@ Version 0.4.0 is deliberately small. In particular:
   while the model still reads a long conversation, before its first
   word. There is no "ask again" button: send a message again, and the
   model gets both.
-- **A full conversation cannot go on.** A reply cut at 2048 tokens says so
-  and continues with a button, but one that fills the context window (4096
-  tokens) only offers a new conversation.
+- **A full conversation cannot go on.** A reply cut by its length says so
+  and continues with a button, but one that fills the context window only
+  offers a new conversation.
 - **Safetensors models: Qwen2 and Qwen2.5 only.** Discover greys the
   models of other architectures, and they are refused when
   they load. Safetensors weights are not quantized: a 7-billion-weight
@@ -180,11 +188,9 @@ Version 0.4.0 is deliberately small. In particular:
   in place. But a failure met later (a file cut in its very last weights,
   for example) comes once the model before is gone: choose it again with
   **Use**.
-- **The memory check of GGUF models is lenient on a computer whose graphics
-  chip shares the memory:** LibrIA adds the chip's free memory to the
-  computer's, and here they are partly the same. A model that does not fit
-  may then be tried and fail, and the message shows more free memory than
-  there is.
+- **Some graphics drivers crash on a very long context window**, even one
+  they said would fit. LibrIA then loads the model again with the shortest
+  one, so the load takes longer; the screen may freeze for a moment.
 - **Some recent model families are refused.** LibrIA runs one pinned
   build of llama.cpp (`b13368`), which knows 153 architectures of chat
   models. A model of a newer family is greyed in Discover and refused
@@ -196,8 +202,8 @@ Version 0.4.0 is deliberately small. In particular:
   to work, which LibrIA then finds in the first megabytes of its
   download.
 - **A model's reasoning counts in the length of the reply.** It is folded
-  above the answer and, with most GGUF models, stops at 1024 tokens so that
-  the answer keeps room; with gpt-oss and with safetensors models nothing
+  above the answer and, with most GGUF models, stops at half the longest
+  reply so that the answer keeps room; with gpt-oss and with safetensors models nothing
   stops it early.
 - **Some safetensors models need twice the memory announced.** The numbers
   of a few, such as DeepSeek-R1-Distill-Qwen-1.5B, outgrow the 16-bit format
@@ -207,9 +213,11 @@ Version 0.4.0 is deliberately small. In particular:
 - **Safetensors models run on the CPU only.** `libria-candle` can use a
   GPU (its `cuda` and `metal` features), but the desktop app does not
   enable them yet.
-- **Fixed settings.** A reply takes at most 2048 tokens; the temperature
-  and top_p are those a GGUF model's file recommends, or defaults (0.8 and
-  0.95). They cannot be changed yet.
+- **Settings cannot be changed yet.** The temperature, top-k, top-p and
+  min-p are those the model's files recommend, or usual values; the longest
+  reply is a quarter of the context window (8,192 tokens at most), half for
+  a model that thinks (16,384 at most). **My models** shows them for the
+  model in use, with where each comes from.
 
 What is planned to lift these limits is listed in [ROADMAP.md](ROADMAP.md).
 
@@ -220,7 +228,9 @@ It goes online only when you ask it to, and only to Hugging Face:
 
 - **Nothing is sent at start-up.** The models screen opens on **My
   models**; an unfinished download comes back paused. Opening
-  **Discover**, searching, opening a repository, choosing a file to
+  **Discover**, searching, opening a repository (the first 64 KiB of one of
+  its GGUF files, or its `config.json`, tell the memory a conversation
+  takes), choosing a file to
   download (its first megabytes may be read to check it), and downloading
   or resuming it are the only actions that reach the network.
 - **What Hugging Face receives**: your search text, the repositories you

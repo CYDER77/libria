@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use libria_domain::ReplyPart;
+use libria_domain::{ContextUse, ReplyPart};
 
 use crate::ApplicationError;
 use crate::ports::ReplyListener;
@@ -20,6 +20,7 @@ pub struct FakeReplyListener {
 struct Heard {
     reasoning: Vec<String>,
     chunks: Vec<String>,
+    contexts: Vec<ContextUse>,
     end: Option<Result<(), ApplicationError>>,
 }
 
@@ -32,6 +33,11 @@ impl FakeReplyListener {
     /// Every piece of the answer heard, oldest first.
     pub fn chunks(&self) -> Vec<String> {
         self.heard.borrow().chunks.clone()
+    }
+
+    /// Every use of the context window heard, oldest first.
+    pub fn contexts(&self) -> Vec<ContextUse> {
+        self.heard.borrow().contexts.clone()
     }
 
     /// How the request ended, or `None` while it has not.
@@ -48,6 +54,10 @@ impl ReplyListener for FakeReplyListener {
             ReplyPart::Answer => &mut heard.chunks,
         };
         chunks.push(chunk.to_owned());
+    }
+
+    fn on_context(&mut self, context: ContextUse) {
+        self.heard.borrow_mut().contexts.push(context);
     }
 
     fn on_end(self, outcome: Result<(), ApplicationError>) {

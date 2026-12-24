@@ -98,6 +98,25 @@ fn continuation(reply: &Message) -> Continuation {
     }
 }
 
+/// What the server adds to a reasoning it ends before the model does, for
+/// want of budget or because the user asked. Without it, a model may go on
+/// thinking in its answer, end mark included (Qwen3.8-27B in 1 bit: 2
+/// replies of 12, none of 8 with it), or answer at random. In English, the
+/// language most models reason in; Qwen advises such a sentence.
+const END_OF_REASONING: &str = "\n\nConsidering the limited time given by the user, I have to \
+    answer directly now, from what I have thought so far.\n";
+
+/// How the server ends the reasoning before the model does.
+#[derive(Debug, Serialize)]
+struct ReasoningEnd {
+    /// Lets it be ended while the reply is written.
+    reasoning_control: bool,
+    /// The most tokens the model may think for: its reasoning counts in the
+    /// length of the reply, which could leave no room for an answer.
+    reasoning_budget_tokens: u32,
+    reasoning_budget_message: &'static str,
+}
+
 /// The request, with only what LibrIA has a value for: the server fills in
 /// what is left out with what the model's file recommends.
 #[derive(Debug, Serialize)]
@@ -112,17 +131,17 @@ struct ChatRequest<'conversation> {
     top_p: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     seed: Option<u32>,
-    /// Lets the reasoning be ended while the reply is written.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    reasoning_control: bool,
+    #[serde(flatten)]
+    reasoning_end: Option<ReasoningEnd>,
 }
 
-/// The body that asks for the reply that follows `prompt`, streamed, whose
-/// reasoning can be ended if `reasoning_control`.
+/// The body that asks for the reply that follows `prompt`, streamed. If
+/// `ends_reasoning`, its reasoning can be ended, and is once it takes half
+/// the longest reply: the other half is for the answer.
 pub(crate) fn chat_request(
     prompt: Prompt<'_>,
     params: GenerationParams,
-    reasoning_control: bool,
+    ends_reasoning: bool,
 ) -> serde_json::Result<String> {
     serde_json::to_string(&ChatRequest {
         prompt,
@@ -131,7 +150,11 @@ pub(crate) fn chat_request(
         temperature: params.temperature.map(Temperature::value),
         top_p: params.top_p.map(TopP::value),
         seed: params.seed.value(),
-        reasoning_control,
+        reasoning_end: ends_reasoning.then(|| ReasoningEnd {
+            reasoning_control: true,
+            reasoning_budget_tokens: params.max_tokens.value() / 2,
+            reasoning_budget_message: END_OF_REASONING,
+        }),
     })
 }
 

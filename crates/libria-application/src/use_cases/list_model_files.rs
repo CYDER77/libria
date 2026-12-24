@@ -1,6 +1,6 @@
 use libria_domain::{
-    Candidate, CandidateForm, Judgement, MemoryFit, ModelFormat, ModelPackage, RemotePackage,
-    RepositoryId, Verdict, estimate_memory_fit, estimate_memory_needed,
+    Candidate, CandidateForm, ConversationMemory, Judgement, MemoryFit, ModelFormat, ModelPackage,
+    RemotePackage, RepositoryId, Verdict, estimate_memory_fit, estimate_memory_needed,
 };
 
 use super::download::bytes_on_disk;
@@ -51,9 +51,13 @@ pub struct FileChoice {
 /// can be loaded from it, smallest first: each GGUF file, and the
 /// safetensors model with the files it needs, the others left out (see
 /// [`ModelPackage::in_repository`]). Each comes with whether it is likely
-/// to fit in the memory the computer has to spare now (see
-/// [`estimate_memory_fit`]), counting its weights only, and the bytes
-/// earlier downloads left.
+/// to fit in the memory the computer has to spare now, with a useful context
+/// window (see [`estimate_memory_fit`]), and the bytes earlier downloads
+/// left.
+///
+/// What a conversation takes is read once per format, from the smallest
+/// model: quantizations of one model share it, and in a repository of
+/// several models the smallest cannot make a larger one look too large.
 ///
 /// Each comes too with whether LibrIA can run it (see
 /// [`judge_repository`]), from what the catalogue says, without reading any
@@ -72,23 +76,37 @@ pub fn list_model_files(
     let available_memory = memory.available_bytes();
     let listed = catalog.list_files(repository)?;
     let facts = catalog.facts(repository).unwrap_or_default();
+    let packages = ModelPackage::in_repository(&listed);
+    let gguf = conversation_memory(catalog, repository, &packages, ModelFormat::Gguf);
+    let safetensors = conversation_memory(catalog, repository, &packages, ModelFormat::Safetensors);
+    let conversation_in = |format: ModelFormat| match format {
+        ModelFormat::Gguf => gguf,
+        ModelFormat::Safetensors => safetensors,
+    };
     let (models, mut set_aside): (Vec<Judgement>, Vec<Judgement>) =
         [ModelFormat::Gguf, ModelFormat::Safetensors]
             .into_iter()
-            .flat_map(|format| judge_repository(engines.of(format), memory, &listed, &facts))
+            .flat_map(|format| {
+                let conversation = conversation_in(format);
+                judge_repository(engines.of(format), memory, &listed, &facts, conversation)
+            })
             .partition(|judgement| judgement.candidate.form() == CandidateForm::Model);
-    let mut files: Vec<FileChoice> = ModelPackage::in_repository(&listed)
+    let mut files: Vec<FileChoice> = packages
         .into_iter()
         .map(|package| {
+            let conversation = conversation_in(package.format());
+            let weights = package.weights_bytes();
             let remote = RemotePackage {
                 repository: repository.clone(),
                 package,
             };
             FileChoice {
                 verdict: verdict_on(&remote.package, &models),
-                memory_fit: available_memory
-                    .map(|memory| estimate_memory_fit(remote.package.weights_bytes(), memory)),
-                memory_needed: estimate_memory_needed(remote.package.weights_bytes()),
+                memory_fit: available_memory.map(|available| {
+                    let total = memory.total_bytes().unwrap_or(available);
+                    estimate_memory_fit(weights, &conversation, available, total)
+                }),
+                memory_needed: estimate_memory_needed(weights, &conversation),
                 partial_bytes: bytes_on_disk(downloader, &remote),
                 package: remote.package,
             }
@@ -101,6 +119,29 @@ pub fn list_model_files(
         files,
         set_aside,
     })
+}
+
+/// What a conversation takes in the models of `packages` in `format`, asked
+/// of the smallest; not known when there is none, or when the catalogue does
+/// not say.
+fn conversation_memory(
+    catalog: &dyn ModelCatalog,
+    repository: &RepositoryId,
+    packages: &[ModelPackage],
+    format: ModelFormat,
+) -> ConversationMemory {
+    packages
+        .iter()
+        .filter(|package| package.format() == format)
+        .min_by_key(|package| package.weights_bytes())
+        .and_then(|smallest| {
+            let package = RemotePackage {
+                repository: repository.clone(),
+                package: smallest.clone(),
+            };
+            catalog.conversation_memory(&package).ok()
+        })
+        .unwrap_or_default()
 }
 
 /// The verdict on `package` among `judgements`, those of its repository's
@@ -207,10 +248,11 @@ mod tests {
     fn each_file_says_whether_it_fits_in_the_memory_to_spare() {
         let catalog = catalog_with(vec![
             file("small-q4_k_m.gguf", 4 * GIB),
-            file("medium-q8_0.gguf", 9 * GIB),
+            file("medium-q8_0.gguf", 8 * GIB),
             file("large-f16.gguf", 15 * GIB),
         ]);
 
+        // 8 GiB need 9.6: less than the margin is left.
         let listed = list(
             &catalog,
             FakeSystemMemory::with_available(10 * GIB),
@@ -365,18 +407,111 @@ mod tests {
             small("tokenizer_config.json", 7_000),
         ]);
 
-        // 8 GiB of weights and a fifth more fit in 10 GiB; with the
-        // tokenizer counted, 10 GiB alone would not leave that fifth.
+        // 8 GiB of weights, a fifth more and the margin fit in 11 GiB; with
+        // the tokenizer counted, they would not.
         let listed = list(
             &catalog,
-            FakeSystemMemory::with_available(10 * GIB),
+            FakeSystemMemory::with_available(11 * GIB),
             &FakeModelDownloader::default(),
         );
 
         assert_eq!(listed.files[0].memory_fit, Some(MemoryFit::Fits));
         assert_eq!(
             listed.files[0].memory_needed,
-            estimate_memory_needed(8 * GIB)
+            estimate_memory_needed(8 * GIB, &ConversationMemory::default())
+        );
+    }
+
+    /// A conversation that takes 1 GiB at its shortest.
+    fn hungry() -> ConversationMemory {
+        ConversationMemory {
+            bytes_per_token: Some(64 * 1_024),
+            trained_context: Some(131_072),
+        }
+    }
+
+    #[test]
+    fn what_a_conversation_takes_is_read_once_per_format_in_the_smallest_model() {
+        let catalog = catalog_with(mixed_repository())
+            .with_conversation_memory("qwen2.5-7b-instruct-q4_k_m.gguf", hungry());
+
+        let listed = list(
+            &catalog,
+            FakeSystemMemory::with_available(60 * GIB),
+            &FakeModelDownloader::default(),
+        );
+
+        let needed: Vec<u64> = listed
+            .files
+            .iter()
+            .map(|choice| choice.memory_needed)
+            .collect();
+        let unknown = ConversationMemory::default();
+        assert_eq!(
+            needed,
+            [
+                estimate_memory_needed(4 * GIB, &hungry()),
+                estimate_memory_needed(8 * GIB, &hungry()),
+                estimate_memory_needed(15 * GIB, &unknown),
+            ]
+        );
+        assert_eq!(
+            catalog.memories_read(),
+            [
+                "qwen2.5-7b-instruct-q4_k_m.gguf",
+                "model.safetensors.index.json"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_said_to_fit_has_room_for_a_useful_conversation() {
+        let files = vec![file("qwen2.5-7b-instruct-q4_k_m.gguf", 4 * GIB)];
+        let catalog = catalog_with(files)
+            .with_facts(repository(), qwen2())
+            .with_conversation_memory("qwen2.5-7b-instruct-q4_k_m.gguf", hungry());
+        let on = |memory: u64| {
+            let listed = list(
+                &catalog,
+                FakeSystemMemory::with_available(memory),
+                &FakeModelDownloader::default(),
+            );
+            (listed.files[0].memory_fit, listed.files[0].verdict.clone())
+        };
+
+        // 4 GiB, 1 for the conversation, half of one for the buffers, and a
+        // margin of 1.
+        assert_eq!(on(13 * GIB / 2), (Some(MemoryFit::Fits), Verdict::Usable));
+        assert_eq!(
+            on(6 * GIB),
+            (
+                Some(MemoryFit::Tight),
+                Verdict::UsableWithWarnings(vec![Warning::TightMemory])
+            )
+        );
+        assert!(matches!(
+            on(9 * GIB / 2),
+            (
+                Some(MemoryFit::TooLarge),
+                Verdict::Unusable(Reason::TooLarge(Some(_)))
+            )
+        ));
+    }
+
+    #[test]
+    fn a_catalogue_that_does_not_give_the_memory_leaves_a_plain_estimate() {
+        let catalog = catalog_with(vec![file("small-q4_k_m.gguf", 4 * GIB)])
+            .without_conversation_memory(CatalogError::TimedOut);
+
+        let listed = list(
+            &catalog,
+            FakeSystemMemory::with_available(60 * GIB),
+            &FakeModelDownloader::default(),
+        );
+
+        assert_eq!(
+            listed.files[0].memory_needed,
+            estimate_memory_needed(4 * GIB, &ConversationMemory::default())
         );
     }
 

@@ -12,9 +12,10 @@ use libria_application::ports::{
 use libria_application::queue::{GenerationState, StateChange};
 use libria_application::use_cases::{FileChoice, FoundModels, RepositoryFiles};
 use libria_domain::{
-    Checksum, Conversation, ConversationId, GitBlobSha1, Interruption, Judgement, LocalModel,
-    MemoryFit, MemoryShortage, Message, ModelFile, ModelFormat, ModelOrigin, ModelPackage, Reason,
-    RemoteModel, RemotePackage, ReplyPart, RepositoryId, Role, Sha256, Verdict, Warning,
+    Checksum, ContextUse, Conversation, ConversationId, GitBlobSha1, Interruption, Judgement,
+    LocalModel, MemoryFit, MemoryShortage, Message, ModelFile, ModelFormat, ModelOrigin,
+    ModelPackage, ModelSettings, Reason, RemoteModel, RemotePackage, ReplyChoices, ReplyPart,
+    RepositoryId, Role, SamplingSetting, SamplingValue, SettingSource, Sha256, Verdict, Warning,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -26,6 +27,11 @@ use crate::error_code::code_of;
 /// [`GenerationState`]; its payload is a [`StateChangeView`]. Mirrored in
 /// src/lib/api.ts.
 pub const GENERATION_STATE_EVENT: &str = "generation-state";
+
+/// The name of the event that tells the frontend how much of the model's
+/// context window a conversation takes, before and after each reply; its
+/// payload is a [`ContextUseView`]. Mirrored in src/lib/api.ts.
+pub const CONTEXT_USE_EVENT: &str = "context-use";
 
 /// The name of the event that gives the frontend the list of downloads
 /// each time one changes; its payload is a list of [`DownloadView`].
@@ -546,6 +552,82 @@ pub enum GenerationStateView {
     Generating,
 }
 
+/// A model just loaded: what can be asked of it, and what it runs with.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadedModelView {
+    /// What can be asked of its thinking.
+    pub thinking: ThinkingControlsView,
+    /// What it runs with; `None` when the engine does not say.
+    pub settings: Option<ModelSettingsView>,
+}
+
+/// What a loaded model runs with, for its details.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSettingsView {
+    /// The context window opened for it, in tokens.
+    pub context_tokens: u32,
+    /// The longest conversation it was trained to read, when it says.
+    pub trained_tokens: Option<u32>,
+    /// The longest reply it may write, its reasoning included.
+    pub reply_tokens: u32,
+    /// How it picks its words, in the order to show it.
+    pub sampling: Vec<SamplingValueView>,
+}
+
+/// The value of one sampling setting, and where it comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct SamplingValueView {
+    /// The setting.
+    pub setting: SamplingSettingView,
+    /// Its value.
+    pub value: f32,
+    /// Who chose it.
+    pub source: SettingSourceView,
+}
+
+/// A sampling setting ([`SamplingSetting`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SamplingSettingView {
+    /// How random the pick of each word is.
+    Temperature,
+    /// How many of the likeliest words it picks from.
+    TopK,
+    /// The share of probability it picks from.
+    TopP,
+    /// The least probable word it may pick.
+    MinP,
+}
+
+/// Who chose the value of a setting ([`SettingSource`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingSourceView {
+    /// The user.
+    User,
+    /// The model's publisher, in its files.
+    Model,
+    /// No one: the engine's usual value.
+    Default,
+}
+
+/// The payload of the [`CONTEXT_USE_EVENT`]: how much of the model's
+/// context window a conversation takes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextUseView {
+    /// The conversation's id, a UUID in text form.
+    pub conversation_id: String,
+    /// What the model reads of it for its next reply, in tokens.
+    pub tokens: u32,
+    /// The size of the window, in tokens.
+    pub window: u32,
+    /// Whether to warn the user: the next reply may be cut.
+    pub nearly_full: bool,
+}
+
 /// The payload of the [`GENERATION_STATE_EVENT`]: a conversation that
 /// changed state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1052,6 +1134,55 @@ impl From<GenerationState> for GenerationStateView {
     }
 }
 
+impl ModelSettingsView {
+    /// The view of `settings`, where what the user chose, in `choices`,
+    /// replaces what the model recommends.
+    pub fn new(settings: &ModelSettings, choices: &ReplyChoices) -> Self {
+        let settings = settings.clone().chosen_with(choices);
+        Self {
+            context_tokens: settings.context_tokens,
+            trained_tokens: settings.trained_tokens,
+            reply_tokens: settings.reply_tokens(choices).value(),
+            sampling: settings
+                .sampling
+                .into_iter()
+                .map(SamplingValueView::from)
+                .collect(),
+        }
+    }
+}
+
+impl From<SamplingValue> for SamplingValueView {
+    fn from(shown: SamplingValue) -> Self {
+        Self {
+            setting: match shown.setting {
+                SamplingSetting::Temperature => SamplingSettingView::Temperature,
+                SamplingSetting::TopK => SamplingSettingView::TopK,
+                SamplingSetting::TopP => SamplingSettingView::TopP,
+                SamplingSetting::MinP => SamplingSettingView::MinP,
+            },
+            value: shown.value,
+            source: match shown.source {
+                SettingSource::User => SettingSourceView::User,
+                SettingSource::Model => SettingSourceView::Model,
+                SettingSource::Default => SettingSourceView::Default,
+            },
+        }
+    }
+}
+
+impl ContextUseView {
+    /// The view of what `conversation` takes.
+    pub fn new(conversation: ConversationId, used: ContextUse) -> Self {
+        Self {
+            conversation_id: id_text(conversation),
+            tokens: used.tokens,
+            window: used.window,
+            nearly_full: used.is_nearly_full(),
+        }
+    }
+}
+
 impl From<StateChange> for StateChangeView {
     fn from(change: StateChange) -> Self {
         Self {
@@ -1090,10 +1221,10 @@ mod tests {
         self, FileChoice, FileJudge, FoundModels, RepositoryFiles,
     };
     use libria_domain::{
-        Candidate, FileHeader, GitBlobSha1, HeaderFacts, Judgement, LocalModel, MemoryFit,
-        MemoryShortage, MissingFact, ModelFile, ModelFormat, ModelPackage, Reason, RemoteFile,
-        RemoteModel, RemotePackage, Reply, RepositoryFacts, RepositoryId, Sha256, Timestamp, Title,
-        Warning,
+        Candidate, FileHeader, GitBlobSha1, HeaderFacts, Judgement, LocalModel, MaxTokens,
+        MemoryFit, MemoryShortage, MissingFact, ModelFile, ModelFormat, ModelPackage, Reason,
+        RemoteFile, RemoteModel, RemotePackage, Reply, RepositoryFacts, RepositoryId, Sha256,
+        Timestamp, Title, Warning,
     };
 
     use super::*;
@@ -2089,6 +2220,62 @@ mod tests {
     }
 
     #[test]
+    fn what_a_loaded_model_runs_with_crosses_with_where_each_value_comes_from() {
+        let value = |setting, value, source| SamplingValue {
+            setting,
+            value,
+            source,
+        };
+        let settings = ModelSettings {
+            context_tokens: 32_768,
+            trained_tokens: Some(262_144),
+            reasons: false,
+            sampling: vec![
+                value(SamplingSetting::Temperature, 0.5, SettingSource::User),
+                value(SamplingSetting::TopK, 20.0, SettingSource::Model),
+                value(SamplingSetting::TopP, 0.75, SettingSource::Default),
+                value(SamplingSetting::MinP, 0.0, SettingSource::Default),
+            ],
+        };
+
+        let view = ModelSettingsView::new(&settings, &ReplyChoices::default());
+
+        assert_eq!(
+            serde_json::to_value(view).unwrap(),
+            serde_json::json!({
+                "contextTokens": 32_768,
+                "trainedTokens": 262_144,
+                "replyTokens": 8_192,
+                "sampling": [
+                    { "setting": "temperature", "value": 0.5, "source": "user" },
+                    { "setting": "top_k", "value": 20.0, "source": "model" },
+                    { "setting": "top_p", "value": 0.75, "source": "default" },
+                    { "setting": "min_p", "value": 0.0, "source": "default" },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn the_room_a_conversation_takes_crosses_with_whether_to_warn() {
+        let used = ContextUse {
+            tokens: 13_000,
+            window: 16_384,
+            longest_reply: MaxTokens::new(4_096).unwrap(),
+        };
+
+        assert_eq!(
+            serde_json::to_value(ContextUseView::new(some_id(), used)).unwrap(),
+            serde_json::json!({
+                "conversationId": "67e55044-10b1-426f-9247-bb680e5fe0c8",
+                "tokens": 13_000,
+                "window": 16_384,
+                "nearlyFull": true
+            })
+        );
+    }
+
+    #[test]
     fn an_id_sent_to_the_frontend_comes_back_as_the_same_id() {
         assert_eq!(parse_id(&id_text(some_id())), Ok(some_id()));
     }
@@ -2126,13 +2313,15 @@ mod tests {
     }
 
     #[test]
-    fn the_frontend_listens_to_the_event_under_the_same_name() {
+    fn the_frontend_listens_to_the_events_of_a_conversation_under_the_same_names() {
         // Read at compile time, so this test is rebuilt when api.ts changes.
         let api = include_str!("../../src/lib/api.ts");
 
-        assert!(
-            api.contains(&format!("'{GENERATION_STATE_EVENT}'")),
-            "src/lib/api.ts must listen to '{GENERATION_STATE_EVENT}'"
-        );
+        for event in [GENERATION_STATE_EVENT, CONTEXT_USE_EVENT] {
+            assert!(
+                api.contains(&format!("'{event}'")),
+                "src/lib/api.ts must listen to '{event}'"
+            );
+        }
     }
 }

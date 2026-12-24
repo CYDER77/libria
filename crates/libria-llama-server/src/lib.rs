@@ -46,6 +46,7 @@ mod engine;
 mod log;
 mod model_file;
 mod program;
+mod properties;
 mod refusal;
 mod request;
 mod server;
@@ -53,6 +54,7 @@ mod settings;
 mod sse;
 mod template;
 mod tied_child;
+mod window;
 
 pub use description::LlamaServerDescription;
 pub use engine::LlamaServerEngine;

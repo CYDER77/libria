@@ -199,7 +199,7 @@ of the model's main file in it.
 |-----------------------|-------------------------------------------------------|---------------------------------|
 | `startup_problem`     | none                                                  | `null`, or why the app opened without its conversations |
 | `import_model`        | `path`: string, a file or folder chosen by the user   | a model of the library          |
-| `load_model`          | `path`: string, of a model of the library             | what can be asked of its thinking, once loaded |
+| `load_model`          | `path`: string, of a model of the library             | what can be asked of its thinking, and its settings, once loaded |
 | `list_models`         | none                                                  | the models of the library       |
 | `remove_model`        | `path`: string, of a model of the library             | nothing                         |
 | `search_models`       | `text`: string, `format`: `gguf`, `safetensors` or null, `after`: the previous page's `next` | a page of repositories |
@@ -228,7 +228,10 @@ not think, and `interruption` is null, `{ kind: "stopped" }`, or `{ kind,
 tokens }` with `kind` `max_tokens` or `full_context` for the limit that cut
 the reply. `onChunk` receives `{ part, text }`, `part` being `reasoning` or
 `answer`. What can be asked of a model's thinking is `{ canBeTurnedOff,
-canBeEnded }`. A summary is `{ id, title, updatedAt, state }`, where
+canBeEnded }`; `load_model` gives it as `thinking`, beside `settings`: `{
+contextTokens, trainedTokens, replyTokens, sampling: [{ setting, value,
+source }] }`, `setting` being `temperature`, `top_k`, `top_p` or `min_p`, and
+`source` `user`, `model` or `default`. A summary is `{ id, title, updatedAt, state }`, where
 `title` is null until there is one, `updatedAt` counts milliseconds since
 the Unix epoch, and `state` is `idle`, `queued` or `generating`. A
 model of the library is `{ path, name, format, sizeBytes, addedAt,
@@ -266,8 +269,10 @@ types.
 each time a conversation's state changes; `downloads`, with every
 download not ended, each time one starts, moves on, stops or ends;
 `library`, with no payload, each time a download adds a model to the
-library. `onGenerationStateChange`, `onDownloadsChange` and
-`onLibraryChange` in `src/lib/api.ts` listen to them.
+library; `context-use`, with `{ conversationId, tokens, window, nearlyFull }`,
+before the model reads a conversation and after its reply, `nearlyFull` once a
+full reply may no longer fit. `onGenerationStateChange`, `onDownloadsChange`,
+`onLibraryChange` and `onContextUse` in `src/lib/api.ts` listen to them.
 
 ### Errors
 

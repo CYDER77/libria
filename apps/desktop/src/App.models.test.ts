@@ -1001,6 +1001,47 @@ describe('My models', () => {
     expect(button(en.models.removeNamed('a.gguf')).hasAttribute('disabled')).toBe(true)
   })
 
+  it('shows what the model in use runs with, and where each value comes from', async () => {
+    backend.library = [
+      importedModel('/home/user/models/qwen.gguf'),
+      importedModel('/home/user/models/other.gguf'),
+    ]
+    backend.modelSettings = {
+      contextTokens: 16_384,
+      trainedTokens: 262_144,
+      replyTokens: 8_192,
+      sampling: [
+        { setting: 'temperature', value: 0.5, source: 'user' },
+        { setting: 'top_k', value: 20, source: 'model' },
+        // As a 32-bit number crosses.
+        { setting: 'top_p', value: 0.949999988079071, source: 'default' },
+      ],
+    }
+    renderApp()
+    await userEvent.click(screen.getByRole('button', { name: en.model.choose }))
+    await userEvent.click(
+      await screen.findByRole('button', { name: en.models.useNamed('qwen.gguf') }),
+    )
+    backend.finishLoading()
+    await screen.findByText(en.model.ready)
+
+    await userEvent.click(screen.getByRole('button', { name: en.models.open }))
+
+    const details = await screen.findAllByRole('group', { name: en.models.runsWith })
+    expect(details).toHaveLength(1)
+    const shown = within(details[0])
+    const valueOf = (name: string) => shown.getByText(name).nextElementSibling?.textContent.trim()
+    const { settings, sources } = en.models
+    expect(valueOf(en.models.contextWindow)).toBe(
+      `${en.models.tokens('16,384')} · ${en.models.shortened('262,144')}`,
+    )
+    expect(valueOf(en.models.longestReply)).toBe(en.models.tokens('8,192'))
+    expect(valueOf(settings.temperature)).toBe(`0.5 · ${sources.user}`)
+    expect(valueOf(settings.top_k)).toBe(`20 · ${sources.model}`)
+    expect(valueOf(settings.top_p)).toBe(`0.95 · ${sources.default}`)
+    expect(shown.queryByText(settings.min_p)).toBeNull()
+  })
+
   it('says a model whose file is gone cannot be used', async () => {
     backend.library = [{ ...importedModel('/home/user/models/a.gguf'), missing: true }]
     renderApp()

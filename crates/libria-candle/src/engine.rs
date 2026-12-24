@@ -1,5 +1,4 @@
 use std::fmt;
-use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use candle_core::safetensors::MmapedSafetensors;
@@ -8,7 +7,7 @@ use candle_nn::VarBuilder;
 use libria_application::ports::{
     InferenceEngine, InferenceError, OnChunk, StopReason, SystemMemory, ThinkingControls,
 };
-use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat, Role};
+use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat, ModelSettings, Role};
 use tokenizers::Tokenizer;
 
 use crate::architecture::{Architecture, Model};
@@ -18,9 +17,10 @@ use crate::folder::{
     CHAT_TEMPLATE, CONFIG, GENERATION_CONFIG, ModelFolder, TOKENIZER, TOKENIZER_CONFIG,
 };
 use crate::limits::ReplyBudget;
-use crate::memory::{WeightsSize, check_fits, count, needed_bytes};
+use crate::memory::{Needs, Room, WeightsSize, count};
 use crate::prompt::Prompt;
 use crate::reasoning::{ReasoningSplitter, ReplyStart};
+use crate::recommended::Recommended;
 use crate::stop_tokens::stop_tokens;
 use crate::{CandleSettings, device, generation, limits, sampling};
 
@@ -73,22 +73,12 @@ impl CandleEngine {
         }
         let files = ModelFiles::read(model.path())?;
         let to_be_freed = self.held_bytes().saturating_add(freed_bytes);
-        let available = self.memory.available_bytes();
+        let room = Room::in_memory(self.memory.as_ref()).with(to_be_freed);
         // Only the weights could tell that this model needs a wider type.
-        let dtype = files.architecture.dtype();
-        check_fits(
-            files.needed_bytes(self.context_size(&files), dtype),
-            available.map(|bytes| bytes.saturating_add(to_be_freed)),
-        )?;
+        files
+            .needs(files.architecture.dtype())
+            .window(self.settings.context_size, room)?;
         Ok(files)
-    }
-
-    /// The context window the model of `files` is given.
-    fn context_size(&self, files: &ModelFiles) -> NonZeroU32 {
-        limits::context_size(
-            self.settings.context_size,
-            files.architecture.trained_context(),
-        )
     }
 }
 
@@ -107,9 +97,10 @@ impl InferenceEngine for CandleEngine {
         self.checked(model, freed_bytes).map(drop)
     }
 
-    /// What was estimated when the model loaded.
+    /// The model's weights: a conversation takes memory only while a reply
+    /// is written.
     fn held_bytes(&self) -> u64 {
-        self.loaded.as_ref().map_or(0, |loaded| loaded.needed_bytes)
+        self.loaded.as_ref().map_or(0, |loaded| loaded.held_bytes)
     }
 
     /// Loads the model in the folder `model` names. Everything that can be
@@ -120,15 +111,10 @@ impl InferenceEngine for CandleEngine {
     /// F16: if any of this fails, no model is loaded afterwards.
     fn load_model(&mut self, model: &ModelDescriptor) -> Result<(), InferenceError> {
         let files = self.checked(model, 0)?;
-        let context_size = self.context_size(&files);
         // The memory the current model takes is given back first, so that
         // it counts as memory to spare.
         self.loaded = None;
-        check_fits(
-            files.needed_bytes(context_size, files.architecture.dtype()),
-            self.memory.available_bytes(),
-        )?;
-        self.loaded = Some(files.load(model, context_size, self.memory.as_ref())?);
+        self.loaded = Some(files.load(model, self.settings, self.memory.as_ref())?);
         Ok(())
     }
 
@@ -153,6 +139,21 @@ impl InferenceEngine for CandleEngine {
         }
     }
 
+    fn settings(&self) -> Option<ModelSettings> {
+        self.loaded.as_ref().map(LoadedModel::settings)
+    }
+
+    fn count_tokens(
+        &mut self,
+        messages: &[Message],
+        params: GenerationParams,
+    ) -> Result<u32, InferenceError> {
+        self.loaded
+            .as_ref()
+            .ok_or(InferenceError::NoModelLoaded)?
+            .count_tokens(messages, params)
+    }
+
     fn generate(
         &mut self,
         messages: &[Message],
@@ -173,6 +174,7 @@ struct ModelFiles {
     template: ChatTemplate,
     tokenizer: Tokenizer,
     stop_tokens: Vec<u32>,
+    recommended: Recommended,
     weights: MmapedSafetensors,
 }
 
@@ -200,29 +202,29 @@ impl ModelFiles {
             template,
             tokenizer,
             stop_tokens,
+            recommended: Recommended::read(generation_config.as_deref())?,
             weights,
         })
     }
 
-    /// The memory the model needs to load, its weights converted to `dtype`,
-    /// and to write a reply that fills a window of `context_size` tokens.
-    fn needed_bytes(&self, context_size: NonZeroU32, dtype: DType) -> u64 {
+    /// The memory the model needs, its weights converted to `dtype`.
+    fn needs(&self, dtype: DType) -> Needs {
         let mut weights = WeightsSize::default();
         for (_, tensor) in self.weights.tensors() {
             let elements = tensor.shape().iter().copied().map(count).product();
             weights.add_tensor(elements, count(tensor.data().len()));
         }
-        needed_bytes(
+        Needs::new(
             weights,
             count(dtype.size_in_bytes()),
             self.architecture.attention(),
-            u64::from(context_size.get()),
+            self.architecture.trained_context(),
         )
     }
 
     /// What the model reads when it is first tried: the start of a
     /// conversation, laid out by its own template.
-    fn sample_prompt(&self, context_size: NonZeroU32) -> Result<Vec<u32>, InferenceError> {
+    fn sample_prompt(&self) -> Result<Vec<u32>, InferenceError> {
         let hello = Message::new(Role::User, "Hello")
             .map_err(|error| failure("the sample conversation cannot be written", error))?;
         let rendering = Rendering {
@@ -231,23 +233,27 @@ impl ModelFiles {
         };
         let prompt = Prompt::new(&self.template, &[hello], rendering)?;
         let mut tokens = tokens_of(&self.tokenizer, prompt.text)?;
-        tokens.truncate(usize::try_from(context_size.get()).unwrap_or(usize::MAX));
+        // candle's networks cannot place a token further on.
+        tokens.truncate(self.architecture.trained_context());
         Ok(tokens)
     }
 
     /// Loads the weights, converted to the architecture's type, on the
     /// device that runs the model, and tries it. When its numbers outgrow
-    /// that type, loads them again in [`WIDE`], if `memory` has room.
+    /// that type, loads them again in [`WIDE`]. Each time, the window is the
+    /// one `settings` ask for or that `memory` has room for now.
     fn load(
         self,
         descriptor: &ModelDescriptor,
-        context_size: NonZeroU32,
+        settings: CandleSettings,
         memory: &dyn SystemMemory,
     ) -> Result<LoadedModel, InferenceError> {
         let dtype = self.architecture.dtype();
-        let mut needed_bytes = self.needed_bytes(context_size, dtype);
-        let wide_bytes = self.needed_bytes(context_size, WIDE);
-        let sample = self.sample_prompt(context_size)?;
+        let wide_needs = self.needs(WIDE);
+        let mut needs = self.needs(dtype);
+        let window = |needs: &Needs| needs.window(settings.context_size, Room::in_memory(memory));
+        let mut context_tokens = window(&needs)?;
+        let sample = self.sample_prompt()?;
         let device = device::device();
         let weights = VarBuilder::from_backend(Box::new(self.weights), dtype, device.clone());
         let build = |weights| {
@@ -260,19 +266,21 @@ impl ModelFiles {
             tracing::info!("the model's numbers outgrow {dtype:?}: loading it in {WIDE:?}");
             // Freed first: there may not be room for both.
             drop(model);
-            needed_bytes = wide_bytes;
-            check_fits(needed_bytes, memory.available_bytes())?;
+            needs = wide_needs;
+            context_tokens = window(&needs)?;
             model = build(weights.set_dtype(WIDE))?;
         }
         Ok(LoadedModel {
             descriptor: descriptor.clone(),
-            needed_bytes,
+            held_bytes: needs.weights_bytes,
             model,
             device,
             template: self.template,
             tokenizer: self.tokenizer,
             stop_tokens: self.stop_tokens,
-            context_size,
+            recommended: self.recommended,
+            context_tokens,
+            trained_tokens: needs.conversation.trained_context,
         })
     }
 }
@@ -284,24 +292,9 @@ fn keeps_to_its_type(
     prompt: &[u32],
     device: &Device,
 ) -> Result<bool, InferenceError> {
-    let finite = device.with_context(|| all_finite(&scores_after(model, prompt, 0, device)?));
+    let finite = device.with_context(|| all_finite(&model.next_token_scores(prompt, 0, device)?));
     model.forget();
     finite.map_err(from_candle("the model failed when first tried"))
-}
-
-/// The model's score for each token to come after `input`, whose first
-/// token sits at `position`.
-fn scores_after(
-    model: &mut Model,
-    input: &[u32],
-    position: usize,
-    device: &Device,
-) -> candle_core::Result<Tensor> {
-    let input = Tensor::new(input, device)?.unsqueeze(0)?;
-    model
-        .next_token_scores(&input, position)?
-        .squeeze(0)?
-        .squeeze(0)
 }
 
 /// Whether `scores` holds neither NaN nor an infinity: a sum keeps both.
@@ -347,38 +340,61 @@ fn map_weights(files: &[PathBuf]) -> Result<MmapedSafetensors, InferenceError> {
 /// description it was loaded from.
 struct LoadedModel {
     descriptor: ModelDescriptor,
-    /// The memory it was estimated to need.
-    needed_bytes: u64,
+    /// The memory its weights take.
+    held_bytes: u64,
     model: Model,
     device: Device,
     template: ChatTemplate,
     tokenizer: Tokenizer,
     stop_tokens: Vec<u32>,
-    context_size: NonZeroU32,
+    recommended: Recommended,
+    /// The size of its context window.
+    context_tokens: u32,
+    trained_tokens: Option<u32>,
 }
 
 impl LoadedModel {
+    fn settings(&self) -> ModelSettings {
+        ModelSettings {
+            context_tokens: self.context_tokens,
+            trained_tokens: self.trained_tokens,
+            reasons: self.template.writes_reasoning(),
+            sampling: self.recommended.values(),
+        }
+    }
+
+    fn count_tokens(
+        &self,
+        messages: &[Message],
+        params: GenerationParams,
+    ) -> Result<u32, InferenceError> {
+        let (prompt, _) = self.prompt(messages, params)?;
+        Ok(u32::try_from(prompt.len()).unwrap_or(u32::MAX))
+    }
+
     fn generate(
         &mut self,
         messages: &[Message],
         params: GenerationParams,
         on_chunk: &mut OnChunk<'_>,
     ) -> Result<StopReason, InferenceError> {
-        let (prompt, budget, start) = self.prompt(messages, params)?;
+        let (prompt, start) = self.prompt(messages, params)?;
+        let budget = self.reply_budget(&prompt, params)?;
         let Self {
             model,
             device,
             tokenizer,
             stop_tokens,
+            recommended,
             ..
         } = self;
-        let mut sampler = sampling::sampler(params);
+        let mut sampler = sampling::sampler(params, recommended);
         let mut next_token = |input: &[u32], position: usize| {
             // candle runs the model's work on its own pool of threads, one
             // per physical core, once inside this context.
             device
                 .with_context(|| {
-                    let scores = scores_after(model, input, position, device)?;
+                    let scores = model.next_token_scores(input, position, device)?;
                     // Sampled all the same, they would give token 0, "!"
                     // for many models, again and again.
                     if !all_finite(&scores)? {
@@ -408,30 +424,38 @@ impl LoadedModel {
         written
     }
 
-    /// The tokens the model reads for `messages`, how long its reply may
-    /// be, and where it starts. The reasoning of earlier replies is left
-    /// out when the reply would then lack room: a few long ones fill the
-    /// context window.
+    /// The tokens the model reads for `messages`, and where its reply
+    /// starts. The reasoning of earlier replies is left out when the reply
+    /// would then lack room: a few long ones fill the context window.
     fn prompt(
         &self,
         messages: &[Message],
         params: GenerationParams,
-    ) -> Result<(Vec<u32>, ReplyBudget, ReplyStart), InferenceError> {
+    ) -> Result<(Vec<u32>, ReplyStart), InferenceError> {
         let read = |with_reasoning: bool| {
             let rendering = Rendering {
                 thinking: params.thinking,
                 with_reasoning,
             };
             let prompt = Prompt::new(&self.template, messages, rendering)?;
-            let tokens = tokens_of(&self.tokenizer, prompt.text)?;
-            let budget = limits::reply_budget(tokens.len(), self.context_size, params.max_tokens)?;
-            Ok((tokens, budget, prompt.start))
+            Ok((tokens_of(&self.tokenizer, prompt.text)?, prompt.start))
         };
-        match read(true) {
-            Ok(whole) if whole.1.spent == StopReason::MaxTokens => Ok(whole),
-            Ok(_) | Err(InferenceError::ContextTooLong) => read(false),
-            Err(other) => Err(other),
+        let whole = read(true)?;
+        let budget = self.reply_budget(&whole.0, params);
+        if budget.is_ok_and(|budget| budget.spent == StopReason::MaxTokens) {
+            Ok(whole)
+        } else {
+            read(false)
         }
+    }
+
+    /// How long the reply to `prompt` may be.
+    fn reply_budget(
+        &self,
+        prompt: &[u32],
+        params: GenerationParams,
+    ) -> Result<ReplyBudget, InferenceError> {
+        limits::reply_budget(prompt.len(), self.context_tokens, params.max_tokens)
     }
 }
 

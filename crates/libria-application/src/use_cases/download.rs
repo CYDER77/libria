@@ -315,8 +315,8 @@ pub fn cancel_download(
 #[cfg(test)]
 mod tests {
     use libria_domain::{
-        FileHeader, GitBlobSha1, HeaderFacts, ModelFile, ModelFormat, ModelPackage, RepositoryId,
-        Sha256, Timestamp,
+        ConversationMemory, FileHeader, GitBlobSha1, HeaderFacts, ModelFile, ModelFormat,
+        ModelPackage, RepositoryId, Sha256, Timestamp,
     };
 
     use super::*;
@@ -1229,7 +1229,10 @@ mod tests {
     fn a_model_larger_than_the_machine_s_memory_is_stopped_at_its_header() {
         // 4,000 bytes of weights fit in 10,000, not with a conversation.
         let hungry = HeaderFacts {
-            bytes_per_token: 100,
+            conversation: ConversationMemory {
+                bytes_per_token: Some(100),
+                trained_context: None,
+            },
             ..gguf_chat_header()
         };
         let mut downloader = downloader().serving_header(&gguf_file(), FileHeader::Read(hungry));

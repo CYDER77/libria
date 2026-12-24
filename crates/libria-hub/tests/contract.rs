@@ -18,8 +18,8 @@ use libria_application::ports::{
     Page, PageRequest,
 };
 use libria_domain::{
-    FileHeader, ModelFile, ModelFormat, RemoteFile, RemoteModel, RepositoryFacts, RepositoryId,
-    Timestamp,
+    ConversationMemory, FileHeader, ModelFile, ModelFormat, RemoteFile, RemoteModel, RemotePackage,
+    RepositoryFacts, RepositoryId, Timestamp,
 };
 use libria_hub::{HubCatalog, HubClient, HubDownloader};
 use support::FakeHub;
@@ -57,6 +57,13 @@ impl ModelCatalog for ServedCatalog {
 
     fn facts(&self, repository: &RepositoryId) -> Result<RepositoryFacts, CatalogError> {
         self.catalog.facts(repository)
+    }
+
+    fn conversation_memory(
+        &self,
+        package: &RemotePackage,
+    ) -> Result<ConversationMemory, CatalogError> {
+        self.catalog.conversation_memory(package)
     }
 
     fn read_header(&self, file: &RemoteFile) -> Result<Option<FileHeader>, CatalogError> {

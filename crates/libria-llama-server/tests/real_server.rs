@@ -21,7 +21,9 @@ use libria_application::contract::engine_description as rules;
 use libria_application::contract::inference_engine::{CONTEXT_WINDOW_TOKENS, EngineBench};
 use libria_application::fakes::FakeSystemMemory;
 use libria_application::ports::{EngineDescription, InferenceEngine, InferenceError};
-use libria_domain::{ChatTemplate, MemoryShortage, ModelDescriptor, ModelFormat, Reason};
+use libria_domain::{
+    ChatTemplate, MemoryShortage, ModelDescriptor, ModelFormat, Reason, SHORTEST_CONTEXT,
+};
 use libria_llama_server::{
     LlamaServerDescription, LlamaServerEngine, LlamaServerSettings, ServerProgram,
 };
@@ -75,7 +77,7 @@ impl EngineBench for RealBench {
 
     fn engine(&mut self) -> LlamaServerEngine {
         let settings = LlamaServerSettings {
-            context_size: NonZeroU32::new(CONTEXT_WINDOW_TOKENS).unwrap(),
+            context_size: NonZeroU32::new(CONTEXT_WINDOW_TOKENS),
             ..LlamaServerSettings::default()
         };
         engine_with_memory(settings, FakeSystemMemory::with_available(u64::MAX))
@@ -240,7 +242,7 @@ fn a_model_the_computer_s_memory_cannot_hold_may_fit_in_its_graphics_card_s() {
     let checked = engine_with_memory(settings, memory()).check_model(&model, 0);
 
     match checked {
-        // This machine has a graphics card with room for the model.
+        // This machine has a graphics card of its own memory, with room.
         Ok(()) => {}
         // It has none, or one that is full: its memory was counted.
         Err(InferenceError::Unusable {
@@ -253,6 +255,28 @@ fn a_model_the_computer_s_memory_cannot_hold_may_fit_in_its_graphics_card_s() {
         }) => assert!((1..needed_bytes).contains(&available_bytes)),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+#[ignore = "needs a real model: set LIBRIA_TEST_MODEL, then run `just test-model`"]
+fn the_window_left_to_the_server_is_all_the_model_was_trained_for_when_it_fits() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let plenty = FakeSystemMemory::with_available(12 * GIB).out_of(16 * GIB);
+    // Nothing left beside the margin and the conversations set aside.
+    let little = FakeSystemMemory::with_available(3 * GIB).out_of(16 * GIB);
+    let window_with = |memory: FakeSystemMemory| {
+        let mut engine = engine_with_memory(LlamaServerSettings::default(), memory);
+        engine.load_model(&gguf(model_path())).unwrap();
+        engine.settings().unwrap()
+    };
+
+    let longest = window_with(plenty);
+    let shortest = window_with(little);
+
+    assert_eq!(Some(longest.context_tokens), longest.trained_tokens);
+    assert_eq!(longest.sampling.len(), 4, "{longest:?}");
+    // How much a small model lacks depends on this machine's own cards.
+    assert!((SHORTEST_CONTEXT..=longest.context_tokens).contains(&shortest.context_tokens));
 }
 
 /// Where `text` first is in the header of the file at `path`.

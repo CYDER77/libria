@@ -16,6 +16,7 @@
   import { ChatSession } from './lib/chat/session.svelte'
   import Composer from './lib/components/Composer.svelte'
   import ConfirmDialog from './lib/components/ConfirmDialog.svelte'
+  import ContextNotice from './lib/components/ContextNotice.svelte'
   import ErrorBanner from './lib/components/ErrorBanner.svelte'
   import LicenceDialog from './lib/components/LicenceDialog.svelte'
   import MessageList from './lib/components/MessageList.svelte'
@@ -264,8 +265,13 @@
           </main>
 
           <footer class="footer">
+            {#if session.contextWarning !== null}
+              <div class="above">
+                <ContextNotice used={session.contextWarning} onNewConversation={newConversation} />
+              </div>
+            {/if}
             {#if session.failure !== null}
-              <div class="error">
+              <div class="above">
                 <ErrorBanner
                   failure={session.failure}
                   thinkingOff={session.thinking === false}
@@ -385,7 +391,7 @@
     color: var(--text-muted);
   }
 
-  .error {
+  .above {
     padding: 0.75rem 1.5rem 0;
   }
 </style>

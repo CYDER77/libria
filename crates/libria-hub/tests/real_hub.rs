@@ -16,8 +16,8 @@ use libria_application::ports::{
     DownloadError, DownloadOutcome, ModelCatalog, ModelDownloader, PageRequest,
 };
 use libria_domain::{
-    CatalogTemplate, Checksum, DownloadProgress, FileHeader, ModelFile, ModelFormat, RemoteFile,
-    RepositoryId, Sha256,
+    CatalogTemplate, Checksum, ConversationMemory, DownloadProgress, FileHeader, ModelFile,
+    ModelFormat, ModelPackage, RemoteFile, RemotePackage, RepositoryId, Sha256,
 };
 use libria_hub::{HubCatalog, HubClient, HubDownloader, HubOptions};
 use tempfile::TempDir;
@@ -261,4 +261,36 @@ fn a_file_the_hub_does_not_have_is_not_found() {
     });
 
     assert_eq!(result, Err(DownloadError::NotFound));
+}
+
+#[test]
+#[ignore = "needs the network: run with `just test-hub`"]
+fn what_a_conversation_takes_is_read_without_downloading_the_model() {
+    let catalog = HubCatalog::new(client());
+    let memory_of = |repository: &str, file: &str| {
+        let repository = RepositoryId::new(repository).unwrap();
+        let files = catalog.list_files(&repository).unwrap();
+        let mut packages = ModelPackage::in_repository(&files).into_iter();
+        let package = packages.find(|package| package.name() == file).unwrap();
+        catalog
+            .conversation_memory(&RemotePackage {
+                repository,
+                package,
+            })
+            .unwrap()
+    };
+
+    let safetensors = memory_of(SAFETENSORS_REPOSITORY, "model.safetensors");
+    let gguf = memory_of(
+        "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+        "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+    );
+
+    // The same model in both formats: 24 layers of 2 heads of 64 numbers.
+    let expected = ConversationMemory {
+        bytes_per_token: Some(12 * 1_024),
+        trained_context: Some(32_768),
+    };
+    assert_eq!(safetensors, expected);
+    assert_eq!(gguf, expected);
 }

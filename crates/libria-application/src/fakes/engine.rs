@@ -1,7 +1,10 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
-use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat, ReplyPart, Role};
+use libria_domain::{
+    GenerationParams, Message, ModelDescriptor, ModelFormat, ModelSettings, ReplyPart, Role,
+    SamplingValue,
+};
 
 use crate::ports::{
     InferenceEngine, InferenceError, NextStep, OnChunk, StopReason, ThinkingControls,
@@ -24,6 +27,8 @@ pub struct FakeEngine {
     refused_paths: Vec<(PathBuf, InferenceError)>,
     format: Option<ModelFormat>,
     context_window: Option<usize>,
+    sampling: Vec<SamplingValue>,
+    counting_failure: Option<InferenceError>,
     requires_loaded_model: bool,
     loaded_model: Option<ModelDescriptor>,
     model_bytes: u64,
@@ -135,6 +140,20 @@ impl FakeEngine {
         }
     }
 
+    /// The same engine, whose models run with these sampling settings when the
+    /// user chose none.
+    pub fn sampling_with(self, sampling: Vec<SamplingValue>) -> Self {
+        Self { sampling, ..self }
+    }
+
+    /// The same engine, but it fails to count tokens, with `error`.
+    pub fn failing_to_count(self, error: InferenceError) -> Self {
+        Self {
+            counting_failure: Some(error),
+            ..self
+        }
+    }
+
     /// The same engine, whose loaded model takes `bytes` of memory.
     pub fn holding(self, bytes: u64) -> Self {
         Self {
@@ -172,13 +191,23 @@ impl FakeEngine {
             .map(|(_, error)| error.clone())
     }
 
+    /// Whether it misses the model it needs to reply.
+    fn lacks_a_model(&self) -> bool {
+        self.requires_loaded_model && self.loaded_model.is_none()
+    }
+
+    /// The words of `messages`, each of which counts as a token.
+    fn words_of(messages: &[Message]) -> usize {
+        messages
+            .iter()
+            .map(|message| message.text().split_whitespace().count())
+            .sum()
+    }
+
     /// How many chunks fit in the context window after `messages`; `None`
     /// when they do not fit themselves.
     fn room_after(&self, messages: &[Message]) -> Option<usize> {
-        let words: usize = messages
-            .iter()
-            .map(|message| message.text().split_whitespace().count())
-            .sum();
+        let words = Self::words_of(messages);
         self.context_window
             .map_or(Some(usize::MAX), |window| window.checked_sub(words))
     }
@@ -248,6 +277,31 @@ impl InferenceEngine for FakeEngine {
         self.thinking_controls
     }
 
+    /// Those of its context window; none without one.
+    fn settings(&self) -> Option<ModelSettings> {
+        let window = self.context_window.filter(|_| !self.lacks_a_model())?;
+        Some(ModelSettings {
+            context_tokens: u32::try_from(window).unwrap_or(u32::MAX),
+            trained_tokens: None,
+            reasons: !self.reasoning.is_empty(),
+            sampling: self.sampling.clone(),
+        })
+    }
+
+    fn count_tokens(
+        &mut self,
+        messages: &[Message],
+        _params: GenerationParams,
+    ) -> Result<u32, InferenceError> {
+        if self.lacks_a_model() {
+            return Err(InferenceError::NoModelLoaded);
+        }
+        match &self.counting_failure {
+            Some(error) => Err(error.clone()),
+            None => Ok(u32::try_from(Self::words_of(messages)).unwrap_or(u32::MAX)),
+        }
+    }
+
     fn generate(
         &mut self,
         messages: &[Message],
@@ -258,7 +312,7 @@ impl InferenceEngine for FakeEngine {
             messages: messages.to_vec(),
             params,
         });
-        if self.requires_loaded_model && self.loaded_model.is_none() {
+        if self.lacks_a_model() {
             return Err(InferenceError::NoModelLoaded);
         }
         let room = self

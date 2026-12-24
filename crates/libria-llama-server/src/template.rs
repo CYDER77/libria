@@ -5,7 +5,7 @@
 use std::io;
 
 use libria_domain::ChatTemplate;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::client::Client;
 
@@ -66,13 +66,4 @@ const HARMONY: &str = "<|channel|>";
 /// gpt-oss (ADR 0002). To be tried again with each new build.
 pub(crate) fn reasoning_can_be_ended(template: Option<&ChatTemplate>) -> bool {
     !template.is_some_and(|template| template.source().contains(HARMONY))
-}
-
-/// The size of the context window, in the server's properties.
-pub(crate) fn context_size_in(properties: &Value) -> Option<u32> {
-    let size = properties
-        .get("default_generation_settings")?
-        .get("n_ctx")?
-        .as_u64()?;
-    u32::try_from(size).ok()
 }

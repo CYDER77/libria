@@ -48,6 +48,12 @@ repository's page, where the user reads its licence.
   are not asked again, and nothing is written to disk. The longest header
   seen on the hub on 2026-12-23 took 15.8 MB; most chat models' take 5 to
   13 MB.
+- **What a conversation takes** (`conversation_memory`) is one small request:
+  the first 64 KiB of a GGUF file, where the sizes of its attention come
+  before its vocabulary, or a safetensors model's `config.json` (1 MiB at
+  most), its keys and values counted on 2 bytes each. A size not found there
+  is not known, never guessed. 64 KiB were enough for the ten files tried on
+  2026-12-24.
 - **Listing a repository's files** gives every file, folders included,
   with its size and its checksum: the SHA-256 the hub publishes for a
   file stored with Git LFS (model weights), the Git blob id for a small

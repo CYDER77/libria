@@ -1,4 +1,6 @@
-use libria_domain::{CandidateForm, ChatTemplate, EngineAbilities, HeaderFacts, ModelFormat};
+use libria_domain::{
+    CandidateForm, ChatTemplate, ConversationMemory, EngineAbilities, HeaderFacts, ModelFormat,
+};
 
 use crate::ports::EngineDescription;
 
@@ -26,7 +28,8 @@ pub fn gguf_chat_header() -> HeaderFacts {
         holds_layers: true,
         tensor_types: Vec::new(),
         least_file_bytes: 0,
-        bytes_per_token: 0,
+        conversation: ConversationMemory::default(),
+        recommended_sampling: Vec::new(),
         chat_template: Some(ChatTemplate::new("{{ messages }}")),
     }
 }

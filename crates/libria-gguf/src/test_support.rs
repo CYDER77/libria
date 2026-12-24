@@ -95,6 +95,29 @@ impl GgufBytes {
         self.value(key, value_type::ARRAY, &bytes)
     }
 
+    /// Adds a list of unsigned 32-bit integers, such as one count per layer.
+    pub fn u32s(self, key: &str, values: &[u32]) -> Self {
+        let mut bytes = value_type::UINT32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&(values.len() as u64).to_le_bytes());
+        for value in values {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        self.value(key, value_type::ARRAY, &bytes)
+    }
+
+    /// Adds a list of booleans, such as one answer per layer.
+    pub fn bools(self, key: &str, values: &[bool]) -> Self {
+        let mut bytes = value_type::BOOL.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&(values.len() as u64).to_le_bytes());
+        bytes.extend(values.iter().map(|value| u8::from(*value)));
+        self.value(key, value_type::ARRAY, &bytes)
+    }
+
+    /// Adds a 32-bit float.
+    pub fn f32(self, key: &str, value: f32) -> Self {
+        self.value(key, value_type::FLOAT32, &value.to_le_bytes())
+    }
+
     /// Adds a value of any type, given as the bytes that follow its type.
     pub fn value(mut self, key: &str, value_type: u32, bytes: &[u8]) -> Self {
         push_string(&mut self.metadata, key);

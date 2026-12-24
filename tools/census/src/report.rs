@@ -381,8 +381,9 @@ fn method(deep: bool) -> Vec<String> {
     lines.extend([
         "- Chat templates are tried as each engine tries them when a model loads:",
         "  llama-server's own engine for GGUF models, minijinja for candle.",
-        "- Memory: the weights against the memory above, with a fifth more for the",
-        "  working memory, as the app estimates it (`estimate_memory_fit`).",
+        "- Memory: the weights against the memory above, as the app estimates it",
+        "  (`estimate_memory_fit`): with a conversation of the shortest window when a",
+        "  header read says what it takes, else with a fifth more.",
     ]);
     lines.into_iter().map(str::to_owned).collect()
 }

@@ -24,7 +24,7 @@ impl EngineBench for FakeInstall {
         FakeInstall::engine(
             self,
             LlamaServerSettings {
-                context_size: NonZeroU32::new(CONTEXT_WINDOW_TOKENS).unwrap(),
+                context_size: NonZeroU32::new(CONTEXT_WINDOW_TOKENS),
                 ..LlamaServerSettings::default()
             },
         )
@@ -63,8 +63,8 @@ mod description {
 
     use libria_application::ports::EngineDescription;
     use libria_domain::{
-        Candidate, ChatTemplate, EngineAbilities, ModelFacts, ModelFile, Reason, Sha256,
-        TemplateFact, Verdict, judge,
+        Candidate, ChatTemplate, ConversationMemory, EngineAbilities, ModelFacts, ModelFile,
+        Reason, Sha256, TemplateFact, Verdict, judge,
     };
 
     use super::*;
@@ -126,6 +126,7 @@ mod description {
                 tensor_types: None,
                 quantization_method: None,
                 gated: false,
+                conversation: ConversationMemory::default(),
                 total_memory: None,
                 available_memory: None,
             };

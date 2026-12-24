@@ -1,7 +1,8 @@
 use std::sync::{Mutex, PoisonError};
 
 use libria_domain::{
-    FileHeader, ModelFile, ModelFormat, RemoteFile, RemoteModel, RepositoryFacts, RepositoryId,
+    ConversationMemory, FileHeader, ModelFile, ModelFormat, RemoteFile, RemoteModel, RemotePackage,
+    RepositoryFacts, RepositoryId,
 };
 
 use crate::ports::{CatalogError, ModelCatalog, Page, PageCursor, PageRequest};
@@ -20,6 +21,9 @@ pub struct FakeModelCatalog {
     // A `Mutex` lets a method that only borrows the catalogue note the
     // call, whatever thread it comes from.
     headers_read: Mutex<Vec<RemoteFile>>,
+    conversations: Vec<(String, ConversationMemory)>,
+    memories_read: Mutex<Vec<String>>,
+    memory_failure: Option<CatalogError>,
     failure: Option<CatalogError>,
 }
 
@@ -58,6 +62,28 @@ impl FakeModelCatalog {
     pub fn with_header(mut self, file: &RemoteFile, header: Option<FileHeader>) -> Self {
         self.headers.push((file.clone(), header));
         self
+    }
+
+    /// The same catalogue, where a conversation takes `memory` in the models
+    /// whose main file is `name`. In the others, it is not known.
+    pub fn with_conversation_memory(mut self, name: &str, memory: ConversationMemory) -> Self {
+        self.conversations.push((name.to_owned(), memory));
+        self
+    }
+
+    /// The same catalogue, which fails with `error` when asked what a
+    /// conversation takes in a model.
+    pub fn without_conversation_memory(mut self, error: CatalogError) -> Self {
+        self.memory_failure = Some(error);
+        self
+    }
+
+    /// The main file of each model whose memory was asked for, oldest first.
+    pub fn memories_read(&self) -> Vec<String> {
+        self.memories_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The files whose header was asked for, oldest first.
@@ -138,6 +164,27 @@ impl ModelCatalog for FakeModelCatalog {
             (None, None) if listed => Ok(RepositoryFacts::default()),
             (None, None) => Err(CatalogError::RepositoryNotFound),
         }
+    }
+
+    fn conversation_memory(
+        &self,
+        package: &RemotePackage,
+    ) -> Result<ConversationMemory, CatalogError> {
+        self.check_reachable()?;
+        if let Some(error) = &self.memory_failure {
+            return Err(error.clone());
+        }
+        let name = package.package.name();
+        let listed = self.files.iter().find(|(id, _)| *id == package.repository);
+        if !listed.is_some_and(|(_, files)| files.iter().any(|file| file.name() == name)) {
+            return Err(CatalogError::RepositoryNotFound);
+        }
+        self.memories_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(name.to_owned());
+        let known = self.conversations.iter().find(|(known, _)| known == name);
+        Ok(known.map(|(_, memory)| *memory).unwrap_or_default())
     }
 
     fn read_header(&self, file: &RemoteFile) -> Result<Option<FileHeader>, CatalogError> {

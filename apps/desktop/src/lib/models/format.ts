@@ -56,6 +56,11 @@ export function formatDuration(seconds: number, locale: Locale): string {
   return rest === 0 ? hours : `${hours} ${inUnit(rest, 'minute', 0, locale)}`
 }
 
+/** A number as it is, with at most two decimals: "16,384", "0.95". */
+export function formatNumber(value: number, locale: Locale): string {
+  return new Intl.NumberFormat(locale, { maximumFractionDigits: 2 }).format(value)
+}
+
 /** A count of downloads, short: "1.2M". */
 export function formatCount(count: number, locale: Locale): string {
   return new Intl.NumberFormat(locale, { notation: 'compact' }).format(count)

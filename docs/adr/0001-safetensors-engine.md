@@ -280,3 +280,23 @@ numbers, rather than running every model in F32 for twice the memory.
 The price: the load reads the weights twice for those models, and every
 estimate made before it (the catalogue's, the first check of a load) is
 F16's, too low for them.
+
+## A Qwen2 network of our own, for long windows (2026-12-24, task 4b.8)
+
+The decision above runs `candle-transformers`' implementations. For `qwen2`,
+the adapter now has its own (`qwen2.rs`), after candle's, because
+candle-transformers 0.11.1 is wrong or unusable past a few thousand tokens in
+F16:
+
+- **It cannot read a conversation in blocks**: its mask is F32 on the second
+  block, and joining it to the F16 one fails. Reading everything at once
+  takes memory that grows with the square of the length: 15 GiB for 16,384
+  tokens of Qwen2.5-0.5B.
+- **It places the tokens in F16**, which holds whole numbers up to 2,048
+  only: further on, neighbours get the same place. At 2,048 tokens the best
+  score is 11.664 with candle and 11.500 with ours, against 11.510 in F32.
+
+Reading by blocks of 256 tokens costs no speed (170 tokens/s, against 141 at
+once). **A workaround**, to drop once candle does both; a test compares the
+two networks in F32, where candle's is right. Each family added will need the
+same check past 2,048 tokens.

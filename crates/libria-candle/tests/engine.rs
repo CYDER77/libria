@@ -2,7 +2,7 @@
 //! tiny models the tests write: no model file is needed.
 
 // This whole file is tests, where failing loudly is the point.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod support;
 
@@ -17,8 +17,9 @@ use libria_application::ports::{
 };
 use libria_candle::{CandleEngine, CandleSettings};
 use libria_domain::{
-    GenerationParams, Interruption, MaxTokens, MemoryShortage, Message, ModelDescriptor, Reason,
-    Reply, ReplyPart, Role, Seed, Temperature,
+    GenerationParams, Interruption, MaxTokens, MemoryShortage, Message, ModelDescriptor,
+    ModelSettings, Reason, Reply, ReplyPart, Role, SamplingSetting, Seed, SettingSource,
+    Temperature,
 };
 use support::{
     OutgrowsF16, TRAINED_CONTEXT, Writes, write_tiny_model, write_tiny_model_outgrowing_f16,
@@ -132,8 +133,7 @@ fn the_context_window_is_capped_at_the_length_the_model_was_trained_on() {
     let mut engine = engine();
     engine.load_model(&model).unwrap();
     // One token per byte: with the template's markers, more than the 64
-    // tokens the model was trained on, though far less than the 4096 of
-    // the engine's settings.
+    // tokens the model was trained on.
     let long = [Message::new(Role::User, "x".repeat(TRAINED_CONTEXT)).unwrap()];
 
     let (outcome, chunks) = generate(&mut engine, &long, deterministic(5), usize::MAX);
@@ -161,7 +161,7 @@ fn a_reply_stops_when_the_context_window_is_full() {
 fn a_smaller_context_window_than_the_model_s_is_kept() {
     let (_folder, model) = tiny_model(Writes::Letter('a'));
     let settings = CandleSettings {
-        context_size: NonZeroU32::new(40).unwrap(),
+        context_size: NonZeroU32::new(40),
     };
     let mut engine = CandleEngine::new(settings, Box::new(FakeSystemMemory::unknown()));
     engine.load_model(&model).unwrap();
@@ -400,7 +400,9 @@ fn the_memory_to_spare_is_measured_once_the_model_loaded_is_freed() {
     let (_folder, model) = tiny_model(Writes::Letter('a'));
     let mut engine = engine_with_memory(SharedMemory(Arc::clone(&available)));
     engine.load_model(&model).unwrap();
-    available.store(1_000, Ordering::SeqCst);
+    // Enough with the memory the model loaded is thought to give back.
+    let given_back = engine.held_bytes();
+    available.store(least_memory_for(&model) - given_back, Ordering::SeqCst);
 
     let refused = engine.load_model(&model);
 
@@ -439,8 +441,11 @@ fn a_model_clearly_too_large_is_refused_before_the_one_loaded_is_freed() {
     assert_eq!(beside_another, Ok(()));
     available.store(u64::MAX, Ordering::SeqCst);
     engine.load_model(&model).unwrap();
-    available.store(0, Ordering::SeqCst);
+    let lacking = least_memory_for(&model) - engine.held_bytes();
+    available.store(lacking, Ordering::SeqCst);
     assert_eq!(engine.check_model(&model, 0), Ok(()));
+    available.store(lacking - 1, Ordering::SeqCst);
+    assert!(engine.check_model(&model, 0).is_err());
 }
 
 #[test]
@@ -457,6 +462,159 @@ fn bytes_in_f16() -> u64 {
     let mut engine = engine();
     engine.load_model(&model).unwrap();
     engine.held_bytes()
+}
+
+/// The least memory in which `model` is accepted, before its weights load.
+fn least_memory_for(model: &ModelDescriptor) -> u64 {
+    let refused = engine_with_memory(FakeSystemMemory::with_available(1)).check_model(model, 0);
+    let Err(InferenceError::Unusable {
+        reason: Reason::TooLarge(Some(shortage)),
+        ..
+    }) = refused
+    else {
+        panic!("{refused:?}");
+    };
+    shortage.needed_bytes
+}
+
+#[test]
+fn between_two_replies_a_model_holds_its_weights_alone() {
+    let (_folder, model) = tiny_model(Writes::Letter('a'));
+
+    // What it needs counts a conversation too: 64 tokens of 4 kB each.
+    assert!(least_memory_for(&model) > bytes_in_f16() + 200_000);
+}
+
+/// A tiny model trained on conversations of 100,000 tokens.
+fn long_reader(when: Option<OutgrowsF16>) -> (TempDir, ModelDescriptor) {
+    let (folder, model) = match when {
+        None => tiny_model(Writes::Letter('a')),
+        Some(when) => tiny_model_outgrowing_f16(when),
+    };
+    let long = r#""max_position_embeddings": 100000"#;
+    let config = support::CONFIG.replace(r#""max_position_embeddings": 64"#, long);
+    fs::write(model.path().join("config.json"), config).unwrap();
+    (folder, model)
+}
+
+/// The settings `model` loads with, on this computer.
+fn settings_with(memory: FakeSystemMemory, model: &ModelDescriptor) -> ModelSettings {
+    let mut engine = engine_with_memory(memory);
+    engine.load_model(model).unwrap();
+    engine.settings().unwrap()
+}
+
+#[test]
+fn each_model_gets_the_longest_window_that_suits_it_and_the_computer() {
+    let (_folder, model) = long_reader(None);
+    let least = least_memory_for(&model);
+    let window = |available: u64| {
+        let memory = FakeSystemMemory::with_available(available).out_of(1 << 30);
+        let settings = settings_with(memory, &model);
+        assert_eq!(settings.trained_tokens, Some(100_000));
+        settings.context_tokens
+    };
+
+    assert_eq!(window(u64::MAX), 100_000);
+    // Room for the shortest window without a margin, then with it, then for
+    // twice as long a conversation.
+    assert_eq!(window(least), 16_384);
+    assert_eq!(window(least + (1 << 30)), 16_384);
+    let longer = window(least * 2 + (1 << 30));
+    assert!((32_768..100_000).contains(&longer), "{longer}");
+}
+
+#[test]
+fn a_model_that_needs_f32_gets_a_shorter_window_in_the_same_memory() {
+    let (_folder, model) = long_reader(None);
+    let (_other, wide) = long_reader(Some(OutgrowsF16::Always));
+    let available = least_memory_for(&model) * 4 + (1 << 30);
+    let window = |model| {
+        let memory = FakeSystemMemory::with_available(available).out_of(1 << 30);
+        settings_with(memory, model).context_tokens
+    };
+
+    let (in_f16, in_f32) = (window(&model), window(&wide));
+
+    assert!(
+        in_f32 * 19 / 10 < in_f16 && in_f16 < in_f32 * 21 / 10,
+        "{in_f16}, {in_f32}"
+    );
+}
+
+#[test]
+fn a_conversation_of_several_blocks_is_read_whole() {
+    let (_folder, model) = long_reader(None);
+    let mut engine = engine();
+    engine.load_model(&model).unwrap();
+    let long = [Message::new(Role::User, "x".repeat(1_000)).unwrap()];
+
+    let (outcome, chunks) = generate(&mut engine, &long, deterministic(3), usize::MAX);
+
+    assert_eq!(outcome, Ok(StopReason::MaxTokens));
+    assert_eq!(chunks, ["a", "a", "a"]);
+}
+
+#[test]
+fn a_conversation_is_counted_as_the_model_reads_it_even_past_the_window() {
+    let (_folder, model) = tiny_model(Writes::Letter('a'));
+    let mut engine = engine();
+    engine.load_model(&model).unwrap();
+    let mut count = |length: usize| {
+        let messages = [Message::new(Role::User, "y".repeat(length)).unwrap()];
+        engine.count_tokens(&messages, deterministic(5))
+    };
+
+    // The template's marks take 19 tokens, a byte of the message one each.
+    assert_eq!(count(20), Ok(39));
+    assert_eq!(count(500), Ok(519));
+}
+
+#[test]
+fn an_earlier_reasoning_counts_only_when_the_model_will_read_it() {
+    let (_folder, mut engine) = engine_with_template(THINKER);
+    let earlier = Reply {
+        reasoning: "r".repeat(40),
+        answer: "Hi".to_owned(),
+    };
+    let messages = [
+        hello().to_vec(),
+        vec![Message::reply(earlier, None).unwrap()],
+        hello().to_vec(),
+    ]
+    .concat();
+
+    assert_eq!(engine.count_tokens(&messages, deterministic(4)), Ok(60));
+    assert_eq!(engine.count_tokens(&messages, deterministic(5)), Ok(20));
+}
+
+#[test]
+fn the_settings_of_a_model_say_where_each_one_comes_from() {
+    let (_folder, model) = tiny_model(Writes::Letter('a'));
+    fs::write(
+        model.path().join("generation_config.json"),
+        r#"{"eos_token_id": 257, "temperature": 0.7, "top_k": 20}"#,
+    )
+    .unwrap();
+
+    let settings = settings_with(FakeSystemMemory::unknown(), &model);
+
+    let shown: Vec<_> = settings
+        .sampling
+        .iter()
+        .map(|shown| (shown.setting, shown.source))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (SamplingSetting::Temperature, SettingSource::Model),
+            (SamplingSetting::TopK, SettingSource::Model),
+            (SamplingSetting::TopP, SettingSource::Default),
+        ]
+    );
+    assert!(!settings.reasons);
+    let (_other, thinker) = engine_with_template(THINKER);
+    assert!(thinker.settings().unwrap().reasons);
 }
 
 fn tiny_model_outgrowing_f16(when: OutgrowsF16) -> (TempDir, ModelDescriptor) {
@@ -487,7 +645,7 @@ fn a_model_whose_numbers_outgrow_f16_runs_in_f32_and_counts_its_memory() {
 #[test]
 fn a_model_that_needs_f32_is_refused_when_only_f16_would_fit() {
     let (_folder, model) = tiny_model_outgrowing_f16(OutgrowsF16::Always);
-    let in_f16 = bytes_in_f16();
+    let in_f16 = least_memory_for(&model);
     let mut engine = engine_with_memory(FakeSystemMemory::with_available(in_f16));
 
     let refused = engine.load_model(&model);

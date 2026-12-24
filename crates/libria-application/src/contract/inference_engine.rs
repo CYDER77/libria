@@ -16,6 +16,8 @@
 // treats `#[test]` functions as tests; here too, failing loudly is the point.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::HashSet;
+
 use libria_domain::{
     GenerationParams, MaxTokens, Message, ModelDescriptor, ReplyPart, Role, Seed, Temperature,
 };
@@ -85,6 +87,7 @@ macro_rules! inference_engine_contract {
         $crate::inference_engine_contract!(@rules $new_bench; [];
             a_new_engine_has_no_model_loaded,
             a_reply_asked_before_any_load_is_refused,
+            without_a_model_there_are_no_settings_and_nothing_to_count,
             checking_a_missing_model_is_refused_as_not_found,
             loading_a_missing_model_is_refused_as_not_found,
             loading_a_damaged_model_fails_and_leaves_no_model,
@@ -99,6 +102,8 @@ macro_rules! inference_engine_contract {
             a_reply_that_fills_the_context_window_says_so,
             a_reply_cut_short_goes_on_where_it_stopped,
             a_conversation_longer_than_the_context_window_is_refused,
+            the_settings_of_the_model_loaded_give_its_window,
+            counting_a_conversation_tells_whether_it_fits_in_the_window,
             checking_a_model_changes_nothing,
             loading_a_missing_model_keeps_the_model_loaded,
             loading_a_model_replaces_the_one_loaded_before,
@@ -201,6 +206,18 @@ pub fn a_reply_asked_before_any_load_is_refused(mut bench: impl EngineBench) {
 
     assert_eq!(outcome, Err(InferenceError::NoModelLoaded));
     assert_eq!(chunks, Vec::<String>::new());
+}
+
+/// Before any model is loaded there are no settings, and no words to count
+/// tokens with.
+pub fn without_a_model_there_are_no_settings_and_nothing_to_count(mut bench: impl EngineBench) {
+    let mut engine = bench.engine();
+
+    assert_eq!(engine.settings(), None);
+    assert_eq!(
+        engine.count_tokens(&short_question(), deterministic(16)),
+        Err(InferenceError::NoModelLoaded)
+    );
 }
 
 /// A model where nothing is on disk is refused with
@@ -385,6 +402,45 @@ pub fn a_conversation_longer_than_the_context_window_is_refused(mut bench: impl 
 
     assert_eq!(outcome, Err(InferenceError::ContextTooLong));
     assert_eq!(chunks, Vec::<String>::new());
+}
+
+/// The settings are those of the model loaded: the window opened for it, and
+/// one value for each sampling setting shown.
+pub fn the_settings_of_the_model_loaded_give_its_window(mut bench: impl EngineBench) {
+    let mut engine = engine_with_chat_model(&mut bench);
+
+    let settings = engine.settings().unwrap();
+    engine.unload_model();
+
+    assert_eq!(settings.context_tokens, CONTEXT_WINDOW_TOKENS);
+    assert!(!settings.reasons, "this model does not think");
+    let shown: HashSet<_> = settings
+        .sampling
+        .iter()
+        .map(|shown| shown.setting)
+        .collect();
+    assert_eq!(shown.len(), settings.sampling.len(), "{settings:?}");
+    assert_eq!(engine.settings(), None);
+}
+
+/// The count grows with the conversation, and says before the reply what
+/// the engine will find: one that leaves no room is refused. Counting writes
+/// nothing: the model still replies.
+pub fn counting_a_conversation_tells_whether_it_fits_in_the_window(mut bench: impl EngineBench) {
+    let mut engine = engine_with_chat_model(&mut bench);
+    let params = deterministic(5);
+    let too_long = [user(&"This sentence is far too long. ".repeat(200))];
+
+    let short = engine.count_tokens(&long_story(), params).unwrap();
+    let longer = engine.count_tokens(&short_question(), params).unwrap();
+    let past_the_window = engine.count_tokens(&too_long, params).unwrap();
+
+    assert!(short > 0);
+    assert!(longer > short, "{longer} tokens after {short}");
+    assert!(longer < CONTEXT_WINDOW_TOKENS, "{longer} tokens");
+    assert!(past_the_window > CONTEXT_WINDOW_TOKENS);
+    let (outcome, _) = generate(&mut engine, &long_story(), params, |_| true);
+    assert_eq!(outcome, Ok(StopReason::MaxTokens));
 }
 
 /// A check loads nothing and lets nothing go, whatever it finds: the model

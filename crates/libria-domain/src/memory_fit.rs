@@ -1,51 +1,65 @@
-/// Whether a model file is likely to fit in an amount of memory, as
+use crate::{ConversationMemory, memory_margin};
+
+/// Whether a model is likely to fit in an amount of memory, as
 /// [`estimate_memory_fit`] guesses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryFit {
-    /// The weights and the working memory around them fit.
+    /// The model fits with the shortest context window worth having, and
+    /// leaves the other programs their margin.
     Fits,
-    /// The weights fit, but with too little room left for the working
-    /// memory: the model may load and then be slow, or fail on a long
-    /// conversation.
+    /// It fits only by taking that margin: it loads, with the shortest
+    /// window, and the computer may slow down.
     Tight,
-    /// The weights alone are larger than the memory.
+    /// It does not fit, even with the shortest window.
     TooLarge,
 }
 
-/// Estimates whether a model file of `file_size_bytes` bytes fits in
-/// `memory_bytes` bytes of memory: the free RAM, or the free video memory
-/// for a model run on the GPU.
+/// What a model takes beside its weights and the conversation, in bytes:
+/// the buffers of the computation. llama.cpp's own estimate says 0.3 to
+/// 0.8 GiB for models of 3 to 30 billion parameters (b13368).
+const WORKING_MEMORY: u64 = 512 * 1024 * 1024;
+
+/// Estimates whether a model whose weights take `weights_bytes` bytes, and
+/// its conversations what `conversation` says, fits in the
+/// `available_bytes` a computer of `total_bytes` of memory has to spare.
 ///
-/// This is an estimate, not a promise. It counts the weights as the size
-/// of the file, since a GGUF file holds them as they are loaded, plus a
-/// fifth of that for the working memory: the context's key-value cache
-/// and the buffers of the computation. A fifth is about what a 0.5B to 8B
-/// model needs with a context of a few thousand tokens. It does not know:
-/// - the context length actually used: the cache grows with it, so a very
-///   long context needs more;
-/// - the model's architecture, which changes the size of the cache per
-///   token several times over;
-/// - how llama.cpp loads the file: it maps it into memory, so a model
-///   said to be too large may still load, then run very slowly as the
-///   system reads it back from disk;
-/// - a model split between the GPU and the CPU;
+/// By the rules a load follows, so that a model said to fit loads with a
+/// useful window: the shortest one worth having
+/// ([`ConversationMemory::shortest_context`]) counts as needed, and
+/// [`memory_margin`] must be left free.
+///
+/// This is an estimate, not a promise. It does not know:
+/// - a graphics card with memory of its own, which would hold a part;
 /// - what other programs will take or give back once it is loaded.
-pub fn estimate_memory_fit(file_size_bytes: u64, memory_bytes: u64) -> MemoryFit {
-    let working_memory = file_size_bytes / 5;
-    // `checked_sub` gives `None` when the weights alone are larger. Comparing
-    // with what is left, rather than adding, cannot overflow.
-    match memory_bytes.checked_sub(file_size_bytes) {
+pub fn estimate_memory_fit(
+    weights_bytes: u64,
+    conversation: &ConversationMemory,
+    available_bytes: u64,
+    total_bytes: u64,
+) -> MemoryFit {
+    let needed = estimate_memory_needed(weights_bytes, conversation);
+    // `checked_sub` gives `None` when the model needs more. Comparing with
+    // what is left, rather than adding, cannot overflow.
+    match available_bytes.checked_sub(needed) {
         None => MemoryFit::TooLarge,
-        Some(left) if left < working_memory => MemoryFit::Tight,
+        Some(left) if left < memory_margin(total_bytes) => MemoryFit::Tight,
         Some(_) => MemoryFit::Fits,
     }
 }
 
-/// The memory a model of `file_size_bytes` bytes of weights likely needs,
-/// as [`estimate_memory_fit`] counts it: its weights and a fifth more, to
-/// tell the user how far it is from the memory they have.
-pub fn estimate_memory_needed(file_size_bytes: u64) -> u64 {
-    file_size_bytes.saturating_add(file_size_bytes / 5)
+/// The memory a model likely needs to run with the shortest context window
+/// worth having, as [`estimate_memory_fit`] counts it, to tell the user how
+/// far it is from the memory they have.
+///
+/// When what a token takes is not known, a fifth of the weights stands for
+/// the conversation and the buffers.
+pub fn estimate_memory_needed(weights_bytes: u64, conversation: &ConversationMemory) -> u64 {
+    let beside = conversation
+        .shortest_bytes()
+        .map_or(weights_bytes / 5, |bytes| {
+            bytes.saturating_add(WORKING_MEMORY)
+        });
+    weights_bytes.saturating_add(beside)
 }
 
 /// How far a model is from the memory there is for it.
@@ -65,51 +79,62 @@ mod tests {
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
-    #[test]
-    fn a_file_with_room_for_its_working_memory_fits() {
-        assert_eq!(estimate_memory_fit(4 * GIB, 16 * GIB), MemoryFit::Fits);
-    }
+    /// A model whose shortest conversation takes 1 GiB.
+    const KNOWN: ConversationMemory = ConversationMemory {
+        bytes_per_token: Some(64 * 1024),
+        trained_context: Some(262_144),
+    };
 
     #[test]
-    fn a_file_with_exactly_its_working_memory_fits() {
-        // 10 GiB of weights and a fifth more, 2 GiB, for the working memory.
-        assert_eq!(estimate_memory_fit(10 * GIB, 12 * GIB), MemoryFit::Fits);
-    }
-
-    #[test]
-    fn a_file_whose_weights_fit_without_their_working_memory_is_tight() {
+    fn a_model_needs_its_weights_its_buffers_and_the_shortest_conversation() {
         assert_eq!(
-            estimate_memory_fit(10 * GIB, 12 * GIB - 1),
+            estimate_memory_needed(6 * GIB, &KNOWN),
+            7 * GIB + WORKING_MEMORY
+        );
+        assert_eq!(estimate_memory_needed(u64::MAX, &KNOWN), u64::MAX);
+    }
+
+    #[test]
+    fn a_fifth_of_the_weights_stands_for_a_conversation_not_known() {
+        let unknown = ConversationMemory::default();
+
+        assert_eq!(estimate_memory_needed(10 * GIB, &unknown), 12 * GIB);
+        assert_eq!(estimate_memory_needed(u64::MAX, &unknown), u64::MAX);
+    }
+
+    #[test]
+    fn a_model_fits_when_it_leaves_the_margin_free_to_the_byte() {
+        let needed = estimate_memory_needed(6 * GIB, &KNOWN);
+        let margin = 3 * GIB;
+        let fit = |available| estimate_memory_fit(6 * GIB, &KNOWN, available, 30 * GIB);
+
+        assert_eq!(fit(30 * GIB), MemoryFit::Fits);
+        assert_eq!(fit(needed + margin), MemoryFit::Fits);
+        assert_eq!(fit(needed + margin - 1), MemoryFit::Tight);
+        assert_eq!(fit(needed), MemoryFit::Tight);
+        assert_eq!(fit(needed - 1), MemoryFit::TooLarge);
+        assert_eq!(fit(0), MemoryFit::TooLarge);
+    }
+
+    #[test]
+    fn a_model_said_to_fit_gets_a_window_beside_the_margin() {
+        // What a load would find, for every memory the estimate accepts.
+        for available in (0..40).map(|gibibytes| gibibytes * GIB) {
+            let fit = estimate_memory_fit(6 * GIB, &KNOWN, available, 40 * GIB);
+            let window = KNOWN.window_within(6 * GIB, available, 4 * GIB);
+
+            if fit == MemoryFit::Fits {
+                assert!(window.is_ok_and(|tokens| tokens >= 16_384), "{available}");
+                assert!(available >= 6 * GIB + 4 * GIB + GIB, "{available}");
+            }
+        }
+    }
+
+    #[test]
+    fn enormous_sizes_do_not_overflow_the_estimate() {
+        assert_eq!(
+            estimate_memory_fit(u64::MAX, &KNOWN, u64::MAX, u64::MAX),
             MemoryFit::Tight
         );
-        assert_eq!(estimate_memory_fit(10 * GIB, 10 * GIB), MemoryFit::Tight);
-    }
-
-    #[test]
-    fn a_file_larger_than_the_memory_is_too_large() {
-        assert_eq!(
-            estimate_memory_fit(10 * GIB, 10 * GIB - 1),
-            MemoryFit::TooLarge
-        );
-        assert_eq!(estimate_memory_fit(10 * GIB, 0), MemoryFit::TooLarge);
-    }
-
-    #[test]
-    fn an_enormous_file_does_not_overflow_the_estimate() {
-        assert_eq!(estimate_memory_fit(u64::MAX, u64::MAX), MemoryFit::Tight);
-    }
-
-    #[test]
-    fn the_memory_needed_is_the_weights_and_a_fifth_more() {
-        assert_eq!(estimate_memory_needed(10 * GIB), 12 * GIB);
-        assert_eq!(estimate_memory_needed(u64::MAX), u64::MAX);
-    }
-
-    #[test]
-    fn exactly_the_memory_needed_fits_and_less_does_not() {
-        let needed = estimate_memory_needed(10 * GIB);
-
-        assert_eq!(estimate_memory_fit(10 * GIB, needed), MemoryFit::Fits);
-        assert_eq!(estimate_memory_fit(10 * GIB, needed - 1), MemoryFit::Tight);
     }
 }

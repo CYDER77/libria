@@ -39,8 +39,22 @@ against someone who can change both the folder and the app.
 - **A clean environment:** the variables that configure llama.cpp
   (`LLAMA_…`, `AIP_…`, `GGML_BACKEND_PATH`) are not passed on, and the
   engine's libraries come before those of `LD_LIBRARY_PATH`.
-- **The memory is LibrIA's choice** (`LlamaServerSettings`): the context
-  window, one reply at a time, at most 2 GiB of conversations set aside.
+- **The context window** suits the model and the machine, unless
+  `LlamaServerSettings::context_size` sets one: all the model was trained on
+  (`--ctx-size 0`), shortened by the server to what fits (`--fit on`), never
+  under the shortest worth having (`--fit-ctx`: 16,384 tokens, or the model's
+  own maximum when shorter). `--fit-target` tells it what to leave free, card
+  by card (`window.rs`): a tenth of the memory, 1 GiB at least, and what it
+  does not count itself, namely what the other programs hold of a memory the
+  card shares with the computer, and the conversations set aside.
+  When a load with such a window crashes or lacks memory, it is tried once
+  more with exactly the shortest one: some graphics drivers fail on a window
+  they said would fit. **That second try was only tested with the fake
+  server.**
+- **What the server chose** is read back from `/props`: the window, and the
+  sampling it uses by itself (temperature, top-k, top-p, min-p). The model's
+  header tells which of these its file recommends, `/props` does not.
+- One reply at a time, at most 2 GiB of conversations set aside.
 - **Ready** when `/health` answers 200. A server that ends before, or takes
   longer than `ready_timeout`, makes the load fail.
 - **Stopping:** SIGTERM, then SIGKILL after `stop_timeout`.
@@ -57,6 +71,9 @@ against someone who can change both the folder and the app.
 - `/v1/chat/completions`, streamed. A temperature, a top-p and a seed are
   sent only if the user chose them, so that what the model's file
   recommends (`general.sampling.*`) applies otherwise.
+- **Counting:** `count_tokens` sends the same body to
+  `/v1/chat/completions/input_tokens`, which lays the conversation out and
+  counts it without the model reading it.
 - **Cancelling** closes the connection, on which the server stops writing
   after a token or two. It is possible between two pieces of text, not yet
   while the model reads a long conversation.
@@ -69,7 +86,8 @@ against someone who can change both the folder and the app.
     the context window after it; otherwise the answers go alone;
   - whether it obeys `enable_thinking`: only then can the user turn the
     reasoning off.
-- **A budget** (`reasoning_budget`, 1,024 tokens, half a reply) ends the
+- **A budget** (`reasoning_budget_tokens`, in each request: half of its
+  `max_tokens`) ends the
   reasoning, so that the answer keeps room; so does the user, through
   `/v1/chat/completions/control`. The server then adds a sentence that
   tells the model to answer (`END_OF_REASONING`): without it, Qwen3.8-27B in
@@ -109,13 +127,14 @@ let go (`check_model`, which `load_model` runs too):
    damaged one, one that does not chat, an architecture or a tensor type
    llama.cpp does not know, no chat template. A file cut in its last tensor
    passes: only the engine knows how long that one is.
-2. The memory: the file and 512 tokens of conversation, against the memory
+2. The memory: the file and the shortest window worth having (16,384 tokens,
+   or the model's own maximum when shorter), against the memory
    free in the computer and in its graphics cards together (`llama-server
    --list-devices`), counting what the model in use will give back. Only a
    model that clearly fits nowhere is refused; when a size is not known, the
-   model is let through. The list does not tell a graphics chip that shares
-   the computer's memory from a card with its own: there, part of the memory
-   counts twice.
+   model is let through. A graphics chip that shares the computer's memory is
+   not counted twice when the Vulkan backend's log says so (`uma: 1`); with
+   another backend, which says nothing, it is.
 
 **The server's words** only complete them (`refusal.rs`): a few phrases,
 looked for in the lines it logs as errors (`E`), the others repeating what the

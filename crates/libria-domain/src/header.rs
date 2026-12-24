@@ -1,4 +1,7 @@
-use crate::{CandidateForm, ChatTemplate, EngineAbilities, MemoryShortage, Reason};
+use crate::{
+    CandidateForm, ChatTemplate, ConversationMemory, EngineAbilities, MemoryShortage, Reason,
+    SamplingSetting,
+};
 
 /// What a model's file says of itself in its header, before its weights:
 /// known without loading the model, nor even having all of the file.
@@ -23,9 +26,11 @@ pub struct HeaderFacts {
     /// The fewest bytes the whole file takes, which its header tells: a
     /// shorter file was cut.
     pub least_file_bytes: u64,
-    /// The memory each word piece (token) of a conversation takes in the
-    /// model, in bytes, or 0 when the header does not tell.
-    pub bytes_per_token: u64,
+    /// What a conversation takes in memory, and how long it may be.
+    pub conversation: ConversationMemory,
+    /// The sampling settings its publisher recommends a value for, which
+    /// the engine applies by itself.
+    pub recommended_sampling: Vec<SamplingSetting>,
     /// The chat template in the file, if there is one.
     pub chat_template: Option<ChatTemplate>,
 }
@@ -102,21 +107,11 @@ impl HeaderFacts {
     ///
     /// Counts the least a model needs, so as never to refuse one that would
     /// run: its weights, as large as its file, and the shortest conversation
-    /// of any use, [`SHORTEST_CONTEXT`] tokens.
+    /// worth loading it for ([`ConversationMemory::shortest_context`]).
     pub fn memory_shortage(&self, file_bytes: u64, available_bytes: u64) -> Option<MemoryShortage> {
-        let conversation = self.bytes_per_token.saturating_mul(SHORTEST_CONTEXT);
-        let needed_bytes = file_bytes.saturating_add(conversation);
-        (needed_bytes > available_bytes).then_some(MemoryShortage {
-            needed_bytes,
-            available_bytes,
-        })
+        self.conversation.shortage(file_bytes, available_bytes)
     }
 }
-
-/// The shortest context window worth loading a model for, in tokens. Longer
-/// ones are not counted against a model: many keep less than every token in
-/// memory, by means a header does not all tell.
-const SHORTEST_CONTEXT: u64 = 512;
 
 #[cfg(test)]
 mod tests {
@@ -144,7 +139,8 @@ mod tests {
             holds_layers: true,
             tensor_types: vec![1, 12],
             least_file_bytes: 1_000,
-            bytes_per_token: 0,
+            conversation: ConversationMemory::default(),
+            recommended_sampling: Vec::new(),
             chat_template: Some(ChatTemplate::new("{{ messages }}")),
         }
     }
@@ -317,25 +313,27 @@ mod tests {
     }
 
     #[test]
-    fn a_short_conversation_must_fit_in_memory_beside_the_weights() {
-        let model = HeaderFacts {
-            bytes_per_token: 10,
+    fn the_shortest_conversation_must_fit_in_memory_beside_the_weights() {
+        let taking = |bytes_per_token: u64| HeaderFacts {
+            conversation: ConversationMemory {
+                bytes_per_token: Some(bytes_per_token),
+                trained_context: Some(32_768),
+            },
             ..qwen()
         };
+        let model = taking(10);
 
-        assert_eq!(model.memory_shortage(5_000, 10_120), None);
+        // 16,384 tokens of 10 bytes.
+        assert_eq!(model.memory_shortage(5_000, 168_840), None);
         assert_eq!(
-            model.memory_shortage(5_000, 10_119),
+            model.memory_shortage(5_000, 168_839),
             Some(MemoryShortage {
-                needed_bytes: 10_120,
-                available_bytes: 10_119
+                needed_bytes: 168_840,
+                available_bytes: 168_839
             })
         );
         // A header may claim anything.
-        let absurd = HeaderFacts {
-            bytes_per_token: u64::MAX,
-            ..qwen()
-        };
+        let absurd = taking(u64::MAX);
         assert!(absurd.memory_shortage(5_000, 10_000).is_some());
     }
 

@@ -12,6 +12,7 @@
 import {
   failureOf,
   loadFailureOf,
+  type ContextUse,
   type ConversationSummary,
   type ErrorCode,
   type Failure,
@@ -19,6 +20,7 @@ import {
   type GenerationStateChange,
   type LocalModelView,
   type MessageView,
+  type ModelSettings,
   type ReplyChunk,
   type StartupProblem,
   type ThinkingControls,
@@ -32,12 +34,18 @@ export const LAST_CONVERSATION_KEY = 'libria.lastConversation'
 /**
  * Where the model stands, as the screen shows it: its file's name, the
  * path that names it in the library and, once it is ready, what can be
- * asked of its thinking.
+ * asked of its thinking and what it runs with.
  */
 export type ModelState =
   | { status: 'none' }
   | { status: 'loading'; file: string; path: string }
-  | { status: 'ready'; file: string; path: string; thinking: ThinkingControls }
+  | {
+      status: 'ready'
+      file: string
+      path: string
+      thinking: ThinkingControls
+      settings: ModelSettings | null
+    }
 
 /** A message as the screen shows it. */
 export interface ChatMessage extends MessageView {
@@ -69,6 +77,8 @@ class Thread {
   replying = $state(false)
   /** Whether the model may think before its next replies here. */
   thinking = $state(true)
+  /** How much of the window of the model loaded it takes, once told. */
+  contextUse = $state<ContextUse | null>(null)
   /** Whether it is being read from the worker, to be shown. */
   reading = $state(false)
   /** Why its last reply, or its loading, failed. */
@@ -101,7 +111,8 @@ export class ChatSession {
   #error = $state<Failure | null>(null)
   /** Counts the list requests, so that only the latest answer is kept. */
   #listRequests = 0
-  #stopListening: (() => void) | null = null
+  /** What to call to stop listening to the worker. */
+  #stopListening: (() => void)[] = []
   #disposed = false
 
   /** A session reaching the worker through `backend`, timing the reasoning with `clock` (ms). */
@@ -184,6 +195,17 @@ export class ChatSession {
     return this.canSend && this.unanswered
   }
 
+  /**
+   * How much of the model's window the conversation on screen takes, when
+   * its next reply may be cut; null while there is room, and when its last
+   * reply already says the window is full.
+   */
+  get contextWarning(): ContextUse | null {
+    const { contextUse, messages } = this.#shown
+    const alreadyCut = messages.at(-1)?.interruption?.kind === 'full_context'
+    return contextUse?.nearlyFull === true && !alreadyCut ? contextUse : null
+  }
+
   /** What can be asked of the thinking of the model loaded; null without one. */
   get #controls(): ThinkingControls | null {
     return this.#model.status === 'ready' ? this.#model.thinking : null
@@ -238,18 +260,10 @@ export class ChatSession {
     if (this.#startupProblem !== null) {
       return
     }
-    try {
-      const stop = await this.#backend.onGenerationStateChange((change) =>
-        this.#onStateChange(change),
-      )
-      if (this.#disposed) {
-        stop()
-      } else {
-        this.#stopListening = stop
-      }
-    } catch (rejection) {
-      this.#error = failureOf(rejection)
-    }
+    await this.#listen(
+      this.#backend.onGenerationStateChange((change) => this.#onStateChange(change)),
+    )
+    await this.#listen(this.#backend.onContextUse((used) => this.#onContextUse(used)))
     await this.#refresh()
     const last = readStored(LAST_CONVERSATION_KEY)
     if (last !== null && this.#conversations.some(({ id }) => id === last)) {
@@ -260,8 +274,30 @@ export class ChatSession {
   /** Stops listening to the worker. */
   dispose(): void {
     this.#disposed = true
-    this.#stopListening?.()
-    this.#stopListening = null
+    for (const stop of this.#stopListening.splice(0)) {
+      stop()
+    }
+  }
+
+  /** Keeps what `listening` resolves with, to stop listening once the session is over. */
+  async #listen(listening: Promise<() => void>): Promise<void> {
+    try {
+      const stop = await listening
+      if (this.#disposed) {
+        stop()
+      } else {
+        this.#stopListening.push(stop)
+      }
+    } catch (rejection) {
+      this.#error = failureOf(rejection)
+    }
+  }
+
+  #onContextUse(used: ContextUse): void {
+    const thread = this.#threads.get(used.conversationId)
+    if (thread !== undefined) {
+      thread.contextUse = used
+    }
   }
 
   #onStateChange({ conversationId, state }: GenerationStateChange): void {
@@ -299,8 +335,12 @@ export class ChatSession {
     const before = this.#model
     this.#model = { status: 'loading', file: model.name, path: model.path }
     try {
-      const thinking = await this.#backend.loadModel(model.path)
-      this.#model = { status: 'ready', file: model.name, path: model.path, thinking }
+      const loaded = await this.#backend.loadModel(model.path)
+      this.#model = { status: 'ready', file: model.name, path: model.path, ...loaded }
+      // Another model counts otherwise, in a window of its own.
+      for (const thread of this.#threads.values()) {
+        thread.contextUse = null
+      }
     } catch (rejection) {
       const failure = loadFailureOf(rejection)
       // A model refused before its load leaves the one before in place.

@@ -244,6 +244,24 @@ describe('chatting with a model that thinks', () => {
     expect(messages()).toHaveLength(2)
   })
 
+  it('warns that this conversation nearly fills the model’s window, and offers a new one', async () => {
+    await send('A story')
+    backend.tellContextUse({
+      conversationId: CONVERSATION_ID,
+      tokens: 13_000,
+      window: 16_384,
+      nearlyFull: true,
+    })
+    backend.finishReply()
+
+    const notice = await screen.findByRole('status', { name: en.chat.windowNotice })
+    expect(notice.textContent).toContain(en.chat.nearlyFull('13,000', '16,384'))
+    await userEvent.click(within(notice).getByRole('button', { name: en.conversations.new }))
+
+    expect(await screen.findByText(en.model.ready)).toBeDefined()
+    expect(screen.queryByRole('status', { name: en.chat.windowNotice })).toBeNull()
+  })
+
   it('offers a new conversation when this one fills the model’s window', async () => {
     await send('A story')
     backend.emit('Once upon')

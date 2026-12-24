@@ -51,6 +51,22 @@ export const fr: Messages = {
     removeDeletes: (size) => `Ses fichiers seront supprimés de votre disque (${size} libérés).`,
     removeForgets: 'Ses fichiers restent où ils sont ; LibrIA les oublie seulement.',
     inUseCannotRemove: 'Chargez un autre modèle avant de retirer celui-ci.',
+    runsWith: 'Réglages du modèle en cours d’utilisation',
+    contextWindow: 'Fenêtre de contexte',
+    tokens: (count) => `${count} tokens`,
+    shortened: (trained) => `réduite pour tenir en mémoire : il peut en lire ${trained}`,
+    longestReply: 'Réponse la plus longue',
+    settings: {
+      temperature: 'Température',
+      top_k: 'Top-k',
+      top_p: 'Top-p',
+      min_p: 'Min-p',
+    },
+    sources: {
+      user: 'votre choix',
+      model: 'recommandée par le modèle',
+      default: 'valeur habituelle',
+    },
     progress: (done, total) => `${done} sur ${total}`,
     remaining: (duration) => `encore ${duration} environ`,
     queued: 'En attente',
@@ -190,6 +206,9 @@ export const fr: Messages = {
     cutByLength: (tokens) => `Coupée : longueur maximale atteinte (${tokens} tokens).`,
     cutByContext: (tokens) =>
       `Coupée : la conversation remplit la fenêtre du modèle (${tokens} tokens).`,
+    windowNotice: 'Longueur de la conversation',
+    nearlyFull: (tokens, window) =>
+      `Cette conversation occupe ${tokens} des ${window} tokens que le modèle peut lire à la fois : sa prochaine réponse risque d’être coupée.`,
     continue: 'Continuer',
     noReply: 'Pas de réponse.',
     retry: 'Réessayer',

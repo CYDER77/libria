@@ -80,5 +80,5 @@ export function architectureNames({ offers }: RemoteModelView): string[] {
  * the largest form of a model, which will most likely not load now.
  */
 export function tooLargeUnquantized(file: FileChoice): boolean {
-  return file.unquantized && file.memoryFit === 'too_large'
+  return file.quality === 'unquantized' && file.memoryFit === 'too_large'
 }

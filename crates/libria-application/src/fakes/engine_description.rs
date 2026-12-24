@@ -1,5 +1,6 @@
 use libria_domain::{
     CandidateForm, ChatTemplate, ConversationMemory, EngineAbilities, HeaderFacts, ModelFormat,
+    WeightsSize,
 };
 
 use crate::ports::EngineDescription;
@@ -27,6 +28,7 @@ pub fn gguf_chat_header() -> HeaderFacts {
         architecture: Some("qwen2".to_owned()),
         holds_layers: true,
         tensor_types: Vec::new(),
+        layer_weights: WeightsSize::default(),
         least_file_bytes: 0,
         conversation: ConversationMemory::default(),
         recommended_sampling: Vec::new(),

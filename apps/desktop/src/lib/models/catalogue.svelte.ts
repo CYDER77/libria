@@ -14,6 +14,7 @@ import {
   type ModelFormat,
   type RemoteModelView,
   type SetAsideFile,
+  type Suggestion,
 } from '../api'
 import type { Backend } from '../backend'
 
@@ -28,6 +29,8 @@ export interface OpenedRepository {
   model: RemoteModelView
   /** Null until listed, or when the listing failed. */
   files: FileChoice[] | null
+  /** Which of them to choose. */
+  suggestion: Suggestion
   /** What cannot be downloaded as a model, with why; empty until listed. */
   setAside: SetAsideFile[]
   /** The memory the hints are for; null until listed, or when the system did not say. */
@@ -195,7 +198,14 @@ export class CatalogueSearch {
   async open(model: RemoteModelView): Promise<void> {
     this.#listings += 1
     const listing = this.#listings
-    const nothing = { model, files: null, setAside: [], availableMemory: null, error: null }
+    const nothing: OpenedRepository = {
+      model,
+      files: null,
+      suggestion: { kind: 'not_known' },
+      setAside: [],
+      availableMemory: null,
+      error: null,
+    }
     this.#opened = nothing
     try {
       const listed = await this.#backend.listModelFiles(model.repository)

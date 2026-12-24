@@ -39,6 +39,7 @@ mod retry_reply;
 mod search_models;
 mod set_thinking;
 mod submit_message;
+mod suggestion;
 
 pub use check_remote_file::check_remote_file;
 pub use continue_reply::continue_reply;
@@ -49,7 +50,7 @@ pub use download::{cancel_download, finish_download, request_download, run_downl
 pub use find_local_model::find_local_model;
 pub use import_local_file::import_local_file;
 pub use judge_repository::{
-    EngineDescriptions, FileJudge, FoundModels, judge_found, judge_repository,
+    EngineDescriptions, FileJudge, FoundModels, JudgedPackage, judge_found, judge_repository,
 };
 pub use keep_downloads::{keep_downloads, restore_downloads};
 pub use list_conversations::list_conversations;
@@ -65,3 +66,4 @@ pub use retry_reply::retry_reply;
 pub use search_models::search_models;
 pub use set_thinking::set_thinking;
 pub use submit_message::submit_message;
+pub use suggestion::Suggestion;

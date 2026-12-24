@@ -1,7 +1,7 @@
 use libria_domain::{
-    Candidate, CatalogTemplate, ConversationMemory, FileHeader, Judgement, MissingFact, ModelFacts,
-    ModelFile, ModelFormat, Reason, RemoteFile, RemoteModel, RemotePackage, RepositoryFacts,
-    TemplateFact, Verdict, judge, judge_header,
+    Candidate, CatalogTemplate, ConversationMemory, FileHeader, HeaderFacts, Judgement,
+    MissingFact, ModelFacts, ModelFile, ModelFormat, Quality, Reason, RemoteFile, RemoteModel,
+    RemotePackage, RepositoryFacts, TemplateFact, Verdict, judge, judge_header,
 };
 
 use crate::ports::{EngineDescription, SystemMemory};
@@ -120,6 +120,7 @@ fn judge_candidates(
                 architecture: of_format.architecture.clone(),
                 chat_template,
                 tensor_types: of_format.tensor_types.clone(),
+                quality: None,
                 quantization_method: of_format.quantization_method.clone(),
                 gated: facts.gated,
                 conversation,
@@ -147,14 +148,35 @@ pub struct FileJudge<'a> {
     pub memory: &'a dyn SystemMemory,
 }
 
+/// What the headers of a GGUF model tell of it.
+///
+/// The fields are public because it is plain data: no rule links them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JudgedPackage {
+    /// Whether LibrIA can run it.
+    pub verdict: Verdict,
+    /// How much of the model's precision its weights keep, by the bits they
+    /// really take, or as its name says when the headers do not tell.
+    pub quality: Option<Quality>,
+}
+
 impl FileJudge<'_> {
     /// The verdict on `candidate`, whose file of `file_bytes` bytes starts
     /// with `header`.
     pub fn verdict(&self, candidate: &Candidate, header: &FileHeader, file_bytes: u64) -> Verdict {
-        let FileHeader::Read(header) = header else {
-            return Verdict::Unusable(Reason::DamagedFile);
-        };
-        let facts = ModelFacts {
+        match header {
+            FileHeader::Read(header) => {
+                let facts = self.facts_in(candidate, header);
+                judge_header(&facts, header, file_bytes, &self.engine.abilities())
+            }
+            FileHeader::Damaged => Verdict::Unusable(Reason::DamagedFile),
+        }
+    }
+
+    /// What `header`, that of `candidate`'s file, says of it, once the
+    /// engine has tried its chat template.
+    fn facts_in(&self, candidate: &Candidate, header: &HeaderFacts) -> ModelFacts {
+        ModelFacts {
             candidate: candidate.clone(),
             architecture: header.architecture.clone(),
             chat_template: match &header.chat_template {
@@ -164,48 +186,76 @@ impl FileJudge<'_> {
                 None => TemplateFact::Absent,
             },
             tensor_types: None,
+            quality: None,
             quantization_method: None,
             // Whoever reads the file was given access to it.
             gated: false,
             conversation: header.conversation,
             total_memory: self.memory.total_bytes(),
             available_memory: self.memory.available_bytes(),
-        };
-        judge_header(&facts, header, file_bytes, &self.engine.abilities())
+        }
     }
 
-    /// The verdict on the GGUF model `package`, whose files start with the
-    /// headers `read_header` gives; `None` when that of its main file is
-    /// `None`, too long to read.
+    /// What the headers of the GGUF model `package` tell, those that
+    /// `read_header` gives for its files; `None` when that of its main file
+    /// is `None`, too long to read.
     ///
     /// The first part of a split model speaks for it, and each of the others
     /// may refuse it, for the weights of its own it holds; one whose header
     /// is too long to read refuses nothing. Nothing more is read once the
-    /// model is refused.
-    pub fn package_verdict<E>(
+    /// model is refused. Its quality is that of the weights of all its parts
+    /// together, or what its name says when one could not be read.
+    pub fn judge_package<E>(
         &self,
         package: &RemotePackage,
         mut read_header: impl FnMut(&RemoteFile) -> Result<Option<FileHeader>, E>,
-    ) -> Result<Option<Verdict>, E> {
+    ) -> Result<Option<JudgedPackage>, E> {
         let candidate = Candidate::of_package(&package.package);
-        let mut verdict = None;
-        for file in package.files() {
-            let header = read_header(&file)?;
-            let file_bytes = file.file.size_bytes();
-            verdict = match (verdict, header) {
-                (None, None) => return Ok(None),
-                (None, Some(header)) => Some(self.verdict(&candidate, &header, file_bytes)),
-                (Some(verdict), None) => Some(verdict),
-                (Some(verdict), Some(header)) => Some(
-                    self.part_refusal(&header, file_bytes)
-                        .map_or(verdict, Verdict::Unusable),
-                ),
-            };
-            if matches!(verdict, Some(Verdict::Unusable(_))) {
-                break;
-            }
+        let refused = |reason| JudgedPackage {
+            verdict: Verdict::Unusable(reason),
+            quality: candidate.quality(),
+        };
+        let mut files = package.files();
+        let Some(main_file) = files.next() else {
+            return Ok(None);
+        };
+        let mut header = match read_header(&main_file)? {
+            None => return Ok(None),
+            Some(FileHeader::Damaged) => return Ok(Some(refused(Reason::DamagedFile))),
+            Some(FileHeader::Read(header)) => header,
+        };
+        let facts = self.facts_in(&candidate, &header);
+        let judge = |header: &HeaderFacts| {
+            let file_bytes = main_file.file.size_bytes();
+            judge_header(&facts, header, file_bytes, &self.engine.abilities())
+        };
+        if let Verdict::Unusable(reason) = judge(&header) {
+            return Ok(Some(refused(reason)));
         }
-        Ok(verdict)
+
+        let mut weights = Some(header.layer_weights);
+        for part in files {
+            let part_header = read_header(&part)?;
+            if let Some(header) = &part_header
+                && let Some(reason) = self.part_refusal(header, part.file.size_bytes())
+            {
+                return Ok(Some(refused(reason)));
+            }
+            weights = match (weights, part_header) {
+                (Some(weights), Some(FileHeader::Read(part))) => {
+                    Some(weights.and(part.layer_weights))
+                }
+                _ => None,
+            };
+        }
+        header.layer_weights = weights.unwrap_or_default();
+        Ok(Some(JudgedPackage {
+            verdict: judge(&header),
+            quality: header
+                .layer_weights
+                .quality()
+                .or_else(|| candidate.quality()),
+        }))
     }
 
     /// Why a later part of a split model, a file of `file_bytes` bytes that

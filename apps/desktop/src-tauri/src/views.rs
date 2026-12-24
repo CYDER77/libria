@@ -10,11 +10,11 @@ use libria_application::ports::{
     ThinkingControls,
 };
 use libria_application::queue::{GenerationState, StateChange};
-use libria_application::use_cases::{FileChoice, FoundModels, RepositoryFiles};
+use libria_application::use_cases::{FileChoice, FoundModels, RepositoryFiles, Suggestion};
 use libria_domain::{
     Checksum, ContextUse, Conversation, ConversationId, GitBlobSha1, Interruption, Judgement,
     LocalModel, MemoryFit, MemoryShortage, Message, ModelFile, ModelFormat, ModelOrigin,
-    ModelPackage, ModelSettings, Reason, ReasoningEffort, ReasoningLimit, RemoteModel,
+    ModelPackage, ModelSettings, Quality, Reason, ReasoningEffort, ReasoningLimit, RemoteModel,
     RemotePackage, ReplyChoices, ReplyPart, RepositoryId, Role, SamplingSetting, SamplingValue,
     SettingSource, Sha256, ThinkingChoice, Verdict, Warning,
 };
@@ -184,7 +184,9 @@ pub enum VerdictView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WarningView {
-    /// Its weights are so compressed that it may answer poorly.
+    /// Its weights are so compressed that it may answer nothing sensible.
+    VeryCoarseQuantization,
+    /// Its weights are compressed enough for it to answer poorly.
     CoarseQuantization,
     /// It reasons before it answers.
     ReasoningModel,
@@ -226,9 +228,34 @@ pub struct RepositoryFilesView {
     pub available_memory: Option<u64>,
     /// The models, smallest first.
     pub files: Vec<FileChoiceView>,
+    /// Which of them to choose.
+    pub suggestion: SuggestionView,
     /// What looks like a model and cannot be downloaded as one, smallest
     /// first.
     pub set_aside: Vec<SetAsideView>,
+}
+
+/// Which model of a repository to choose, sent as `{"kind": "model", …}`,
+/// `{"kind": "none_fits", …}` or `{"kind": "not_known"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum SuggestionView {
+    /// The one named here, as [`FileChoiceView::name`] names it.
+    Model {
+        /// Its name.
+        name: String,
+    },
+    /// None fits and leaves the other programs their share of the memory.
+    NoneFits {
+        /// The free memory the smallest would want for that, in bytes.
+        wanted_memory: u64,
+    },
+    /// Nothing can be said.
+    NotKnown,
 }
 
 /// A file of a repository that looks like a model and that LibrIA cannot
@@ -261,11 +288,14 @@ pub struct FileChoiceView {
     /// Its quantization, as a GGUF file's name says ("Q4_K_M"), if it
     /// says one.
     pub quantization: Option<String>,
-    /// Whether its weights are kept unquantized, at 16 or 32 bits each, as
-    /// a safetensors model's are: the largest a model can be.
-    pub unquantized: bool,
+    /// How much of the model's precision its weights keep, as its name
+    /// says, or `None` when it says nothing.
+    pub quality: Option<QualityView>,
     /// Whether LibrIA can run it.
     pub verdict: VerdictView,
+    /// Whether its header may tell more of it than what is said here: read
+    /// before a download.
+    pub worth_checking: bool,
     /// Whether it is likely to fit in memory, or `None` when the system did
     /// not say how much there is.
     pub memory_fit: Option<MemoryFitView>,
@@ -276,6 +306,35 @@ pub struct FileChoiceView {
     /// The files it is made of, the main one first, which the page sends
     /// back to download it.
     pub files: Vec<PackageFileView>,
+}
+
+/// How much of a model's precision its weights keep, the coarsest first,
+/// sent in snake_case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityView {
+    /// Less than 2 bits per weight.
+    VeryCoarse,
+    /// Little more than 2 bits per weight.
+    Coarse,
+    /// About 3 or 4 bits per weight.
+    Balanced,
+    /// 5 bits per weight or more.
+    Fine,
+    /// 16 or 32 bits per weight, as a safetensors model's are: the largest
+    /// a model can be.
+    Unquantized,
+}
+
+/// What the header of a model of the catalogue tells of it, read before it
+/// is downloaded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckedFileView {
+    /// Whether LibrIA can run it.
+    pub verdict: VerdictView,
+    /// How much of the model's precision its weights keep, by the bits they
+    /// really take.
+    pub quality: Option<QualityView>,
 }
 
 /// One file of a model, as the catalogue gave it: sent to the page, and
@@ -845,6 +904,7 @@ impl From<&Verdict> for VerdictView {
 impl From<Warning> for WarningView {
     fn from(warning: Warning) -> Self {
         match warning {
+            Warning::VeryCoarseQuantization => Self::VeryCoarseQuantization,
             Warning::CoarseQuantization => Self::CoarseQuantization,
             Warning::ReasoningModel => Self::ReasoningModel,
             Warning::TightMemory => Self::TightMemory,
@@ -869,11 +929,36 @@ impl From<&RepositoryFiles> for RepositoryFilesView {
         Self {
             available_memory: files.available_memory,
             files: files.files.iter().map(FileChoiceView::from).collect(),
+            suggestion: (&files.suggestion).into(),
             set_aside: files
                 .set_aside
                 .iter()
                 .filter_map(SetAsideView::of)
                 .collect(),
+        }
+    }
+}
+
+impl From<&Suggestion> for SuggestionView {
+    fn from(suggestion: &Suggestion) -> Self {
+        match suggestion {
+            Suggestion::Model(name) => Self::Model { name: name.clone() },
+            Suggestion::NoneFits { wanted_bytes } => Self::NoneFits {
+                wanted_memory: *wanted_bytes,
+            },
+            Suggestion::NotKnown => Self::NotKnown,
+        }
+    }
+}
+
+impl From<Quality> for QualityView {
+    fn from(quality: Quality) -> Self {
+        match quality {
+            Quality::VeryCoarse => Self::VeryCoarse,
+            Quality::Coarse => Self::Coarse,
+            Quality::Balanced => Self::Balanced,
+            Quality::Fine => Self::Fine,
+            Quality::Unquantized => Self::Unquantized,
         }
     }
 }
@@ -905,8 +990,9 @@ impl From<&FileChoice> for FileChoiceView {
             quantization: package
                 .quantization()
                 .map(|quantization| quantization.label().to_owned()),
-            unquantized: package.is_unquantized(),
+            quality: package.quality().map(QualityView::from),
             verdict: (&choice.verdict).into(),
+            worth_checking: choice.is_worth_checking(),
             memory_fit: choice.memory_fit.map(MemoryFitView::from),
             memory_needed: choice.memory_needed,
             partial_bytes: choice.partial_bytes,
@@ -1565,6 +1651,13 @@ mod tests {
                 serde_json::json!({ "kind": "usable", "warnings": [] }),
             ),
             (
+                Verdict::UsableWithWarnings(vec![Warning::VeryCoarseQuantization]),
+                serde_json::json!({
+                    "kind": "usable",
+                    "warnings": ["very_coarse_quantization"],
+                }),
+            ),
+            (
                 Verdict::UsableWithWarnings(vec![
                     Warning::CoarseQuantization,
                     Warning::ReasoningModel,
@@ -1634,6 +1727,7 @@ mod tests {
                 first,
                 gguf_choice("model-F16.gguf", 14 * GIB, Some(MemoryFit::Tight)),
             ],
+            suggestion: Suggestion::Model("model-Q4_K_M.gguf".to_owned()),
             set_aside: vec![Judgement {
                 candidate: Candidate::in_repository(&[ModelFile::new(
                     "mmproj-F16.gguf",
@@ -1658,8 +1752,9 @@ mod tests {
                         "format": "gguf",
                         "sizeBytes": 4 * GIB,
                         "quantization": "Q4_K_M",
-                        "unquantized": false,
+                        "quality": "balanced",
                         "verdict": { "kind": "usable", "warnings": [] },
+                        "worthChecking": false,
                         "memoryFit": "fits",
                         "memoryNeeded": 4 * GIB + 4 * GIB / 5,
                         "partialBytes": 1_000,
@@ -1674,8 +1769,9 @@ mod tests {
                         "format": "gguf",
                         "sizeBytes": 14 * GIB,
                         "quantization": "F16",
-                        "unquantized": true,
+                        "quality": "unquantized",
                         "verdict": { "kind": "usable", "warnings": [] },
+                        "worthChecking": false,
                         "memoryFit": "tight",
                         "memoryNeeded": 14 * GIB + 14 * GIB / 5,
                         "partialBytes": 0,
@@ -1686,6 +1782,7 @@ mod tests {
                         }],
                     },
                 ],
+                "suggestion": { "kind": "model", "name": "model-Q4_K_M.gguf" },
                 "setAside": [{
                     "name": "mmproj-F16.gguf",
                     "format": "gguf",
@@ -1716,7 +1813,7 @@ mod tests {
         assert_eq!(json["name"], "model.safetensors");
         assert_eq!(json["format"], "safetensors");
         assert_eq!(json["quantization"], serde_json::Value::Null);
-        assert_eq!(json["unquantized"], true);
+        assert_eq!(json["quality"], "unquantized");
         assert_eq!(json["memoryFit"], "too_large");
         assert_eq!(json["files"].as_array().unwrap().len(), 4);
         assert_eq!(
@@ -1727,6 +1824,50 @@ mod tests {
                 "checksum": { "kind": "git_blob_sha1", "hex": "cd".repeat(20) },
             })
         );
+    }
+
+    #[test]
+    fn each_suggestion_crosses_as_its_kind() {
+        let cases = [
+            (
+                Suggestion::Model("model-Q4_K_M.gguf".to_owned()),
+                serde_json::json!({ "kind": "model", "name": "model-Q4_K_M.gguf" }),
+            ),
+            (
+                Suggestion::NoneFits {
+                    wanted_bytes: 14 * GIB,
+                },
+                serde_json::json!({ "kind": "none_fits", "wantedMemory": 14 * GIB }),
+            ),
+            (
+                Suggestion::NotKnown,
+                serde_json::json!({ "kind": "not_known" }),
+            ),
+        ];
+
+        for (suggestion, json) in cases {
+            let view = SuggestionView::from(&suggestion);
+            assert_eq!(serde_json::to_value(view).unwrap(), json);
+        }
+    }
+
+    #[test]
+    fn a_file_said_to_be_coarse_crosses_as_worth_checking() {
+        let coarse = |name| {
+            let view = FileChoiceView::from(&gguf_choice(name, GIB, None));
+            (view.quality, view.worth_checking)
+        };
+
+        assert_eq!(
+            coarse("model-IQ1_S.gguf"),
+            (Some(QualityView::VeryCoarse), true)
+        );
+        assert_eq!(
+            coarse("model-UD-Q2_K_XL.gguf"),
+            (Some(QualityView::Coarse), true)
+        );
+        assert_eq!(coarse("model-Q8_0.gguf"), (Some(QualityView::Fine), false));
+        assert_eq!(coarse("model.gguf"), (None, false));
     }
 
     #[test]

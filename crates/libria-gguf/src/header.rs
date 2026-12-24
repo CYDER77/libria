@@ -2,7 +2,7 @@ use std::ops::RangeInclusive;
 
 use libria_domain::{ConversationMemory, HeaderFacts};
 
-use crate::facts::Values;
+use crate::facts::{Tensor, Values};
 
 /// The longest header read, in bytes. Those of the models published today
 /// take up to some twenty megabytes, nearly all of it vocabulary; a damaged
@@ -165,8 +165,7 @@ impl<'prefix> Fields<'prefix> {
         for left in (0..tensors).rev() {
             self.to_follow = left.saturating_mul(SMALLEST_TENSOR);
             let name = self.text()?;
-            let (tensor_type, offset) = self.tensor_layout()?;
-            values.tensor(name, tensor_type, offset);
+            values.tensor(name, self.tensor_layout()?);
         }
         Ok(self.position as u64)
     }
@@ -237,15 +236,20 @@ impl<'prefix> Fields<'prefix> {
         (0..count).map(|_| items.number(item_type)).collect()
     }
 
-    /// What follows a tensor's name: its dimensions, passed over, then its
-    /// type and where its data starts, counted from the first tensor's.
-    fn tensor_layout(&mut self) -> Result<(u32, u64), Stop> {
+    /// What follows a tensor's name: its dimensions, then its type and where
+    /// its data starts, counted from the first tensor's.
+    fn tensor_layout(&mut self) -> Result<Tensor, Stop> {
         let dimensions = self.u32()?;
         if dimensions > MAX_DIMENSIONS {
             return Err(damaged("a tensor with too many dimensions"));
         }
-        self.bytes(8 * u64::from(dimensions))?;
-        Ok((self.u32()?, self.u64()?))
+        let mut count = 1u64;
+        for _ in 0..dimensions {
+            // A damaged file may claim any: such a count only misleads the
+            // level of quality.
+            count = count.saturating_mul(self.u64()?);
+        }
+        Ok(Tensor::new(self.u32()?, count, self.u64()?))
     }
 
     /// The bytes of a text, which should be UTF-8.
@@ -302,7 +306,7 @@ fn number_size(value_type: u32) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::{CandidateForm, ChatTemplate, ConversationMemory};
+    use libria_domain::{CandidateForm, ChatTemplate, ConversationMemory, WeightsSize};
 
     use super::*;
     use crate::test_support::{GgufBytes, value_type};
@@ -356,6 +360,10 @@ mod tests {
                 architecture: Some("qwen2".to_owned()),
                 holds_layers: true,
                 tensor_types: vec![0],
+                layer_weights: WeightsSize {
+                    count: 4,
+                    bytes: 32,
+                },
                 least_file_bytes: a_model().build().len().next_multiple_of(32) as u64 + 32,
                 conversation: ConversationMemory::default(),
                 recommended_sampling: Vec::new(),
@@ -373,6 +381,7 @@ mod tests {
                 architecture: None,
                 holds_layers: false,
                 tensor_types: vec![0],
+                layer_weights: WeightsSize::default(),
                 // The header takes 86 bytes; the tensor starts at the next
                 // multiple of 32.
                 least_file_bytes: 96,

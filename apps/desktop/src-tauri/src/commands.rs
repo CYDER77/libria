@@ -20,10 +20,10 @@ use tauri::ipc::Channel;
 use crate::startup::StartupReport;
 use crate::views::{parse_id, parse_key};
 use crate::{
-    Catalogue, ChatWorker, ChunkView, ConversationSummaryView, ConversationView,
+    Catalogue, ChatWorker, CheckedFileView, ChunkView, ConversationSummaryView, ConversationView,
     DownloadRequestView, DownloadView, ErrorCode, FormatView, LoadFailureView, LoadedModelView,
     LocalModelView, ModelFailureView, RepositoryFilesView, SearchPageView, StartupProblemView,
-    ThinkingChoiceView, VerdictView,
+    ThinkingChoiceView,
 };
 
 /// Resolves with why the app opened without its conversations, or `null`
@@ -102,14 +102,15 @@ pub async fn list_model_files(
     in_blocking_pool(move || catalogue.list_files(&repository)).await
 }
 
-/// Resolves with whether LibrIA can run the catalogue's model `file`, by its
-/// first bytes: for the one the user is about to download, when the listing
-/// could not judge it. Waits for the catalogue, over the network.
+/// Resolves with what the first bytes of the catalogue's model `file` tell of
+/// it, or null when they tell nothing: for the one the user is about to
+/// download, when the listing says it is worth checking. Waits for the
+/// catalogue, over the network.
 #[tauri::command]
 pub async fn check_model_file(
     file: DownloadRequestView,
     catalogue: State<'_, Arc<Catalogue>>,
-) -> Result<VerdictView, ErrorCode> {
+) -> Result<Option<CheckedFileView>, ErrorCode> {
     let catalogue = Arc::clone(catalogue.inner());
     in_blocking_pool(move || catalogue.check_file(&file)).await
 }

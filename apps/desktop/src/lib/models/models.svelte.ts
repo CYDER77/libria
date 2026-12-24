@@ -12,12 +12,14 @@ import { SvelteMap, SvelteSet } from 'svelte/reactivity'
 
 import {
   failureOf,
+  type CheckedFile,
   type DownloadRequest,
   type DownloadView,
   type ErrorCode,
   type Failure,
   type FileChoice,
   type LocalModelView,
+  type Quality,
   type RemoteModelView,
   type Verdict,
 } from '../api'
@@ -71,10 +73,11 @@ export class ModelsSession {
    */
   #discarded = new SvelteSet<string>()
   /**
-   * The verdict on each file whose own first bytes were read since the app
-   * started, before a download or during one: it outdoes the listing's.
+   * What the own first bytes of each file read since the app started told
+   * of it, before a download or during one: it outdoes the listing. Null
+   * when they told nothing.
    */
-  #verdicts = new SvelteMap<string, Verdict>()
+  #checked = new SvelteMap<string, CheckedFile | null>()
   /** The files being checked. */
   #checking = new SvelteSet<string>()
   #error = $state<Failure | null>(null)
@@ -159,9 +162,9 @@ export class ModelsSession {
     const meters = new Map<string, RateMeter>()
     for (const download of downloads) {
       if (download.refusal !== null) {
-        this.#verdicts.set(keyOf(download.repository, download.file), {
-          kind: 'unusable',
-          reason: download.refusal,
+        this.#checked.set(keyOf(download.repository, download.file), {
+          verdict: { kind: 'unusable', reason: download.refusal },
+          quality: null,
         })
       }
       // A download that does not run has no speed; once it runs again, its
@@ -229,21 +232,18 @@ export class ModelsSession {
 
   /**
    * Has the first bytes of the model `file` of `model` read, before the user
-   * downloads it, unless its verdict is known already. A check that fails
-   * is no error to show: the download will check the file.
+   * downloads it, when they may tell more than its listing and were not read
+   * already. A check that fails is no error to show: the download will check
+   * the file.
    */
   async check(model: RemoteModelView, file: FileChoice): Promise<void> {
     const key = keyOf(model.repository, file.name)
-    if (
-      file.verdict.kind !== 'not_judged' ||
-      this.#verdicts.has(key) ||
-      this.#checking.has(key)
-    ) {
+    if (!file.worthChecking || this.#checked.has(key) || this.#checking.has(key)) {
       return
     }
     this.#checking.add(key)
     try {
-      this.#verdicts.set(key, await this.#backend.checkModelFile(requestOf(model, file)))
+      this.#checked.set(key, await this.#backend.checkModelFile(requestOf(model, file)))
     } catch (rejection) {
       console.warn('a file could not be checked before its download', rejection)
     } finally {
@@ -258,7 +258,16 @@ export class ModelsSession {
 
   /** Whether LibrIA can run `file` of `repository`, by its own first bytes once they were read. */
   verdictOf(repository: string, file: FileChoice): Verdict {
-    return this.#verdicts.get(keyOf(repository, file.name)) ?? file.verdict
+    return this.#checked.get(keyOf(repository, file.name))?.verdict ?? file.verdict
+  }
+
+  /**
+   * How much of the model's precision `file` of `repository` keeps: by the
+   * bits its weights really take once its first bytes were read, as its name
+   * says until then. Null when nothing tells.
+   */
+  qualityOf(repository: string, file: FileChoice): Quality | null {
+    return this.#checked.get(keyOf(repository, file.name))?.quality ?? file.quality
   }
 
   /** Pauses `download`, keeping what arrived. */

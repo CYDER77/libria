@@ -280,7 +280,7 @@ fn read_deeper(
         package,
     };
     let mut architecture = None;
-    let verdict = judge.package_verdict(&package, |file| {
+    let judged = judge.judge_package(&package, |file| {
         let header = answers.header(file)?;
         // The main file, read first, names it.
         if let Some(FileHeader::Read(facts)) = &header {
@@ -288,7 +288,7 @@ fn read_deeper(
         }
         Ok::<_, CensusError>(header)
     })?;
-    let Some(verdict) = verdict else {
+    let Some(judged) = judged else {
         return Ok(Found {
             header: HeaderRead::TooLong,
             ..found
@@ -298,7 +298,7 @@ fn read_deeper(
         architecture,
         best: Some(Judgement {
             candidate: best.candidate.clone(),
-            verdict,
+            verdict: judged.verdict,
         }),
         header: HeaderRead::Read {
             hub_verdict: best.verdict.clone(),

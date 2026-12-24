@@ -116,8 +116,8 @@
 
   /**
    * Asks to accept the licence of `model` before downloading `file`, whose
-   * first bytes are read meanwhile when nothing tells whether LibrIA can
-   * run it.
+   * first bytes are read meanwhile when they may tell more than its
+   * listing.
    */
   function askDownload(model: RemoteModelView, file: FileChoice): void {
     confirming = { model, file }
@@ -326,6 +326,7 @@
       model={confirming.model}
       file={confirming.file}
       verdict={models.verdictOf(confirming.model.repository, confirming.file)}
+      quality={models.qualityOf(confirming.model.repository, confirming.file)}
       checking={models.isChecking(confirming.model.repository, confirming.file)}
       availableMemory={catalogue.opened?.availableMemory ?? null}
       onConfirm={confirmDownload}

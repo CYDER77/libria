@@ -3,6 +3,7 @@ import type {
   MemoryFit,
   ModelFormat,
   ModelWarning,
+  Quality,
   ReasonCode,
   ReasoningEffort,
   ReasoningLimit,
@@ -155,8 +156,9 @@ export const en = {
       `Too large for this computer: it needs at least ${needed} of memory, and there is ${total} in all`,
     // The memory to spare has its own badge (`fit`).
     warnings: {
-      coarse_quantization:
-        'Heavily compressed (2 bits or less per weight): it may answer poorly.',
+      very_coarse_quantization:
+        'Less than 2 bits per weight: it may answer nonsense, or nothing at all.',
+      coarse_quantization: 'About 2 bits per weight: it may answer poorly.',
       reasoning_model: 'Reasoning model: it thinks before it answers.',
     } satisfies Record<Exclude<ModelWarning, 'tight_memory'>, string>,
     tryAgain: 'Try again',
@@ -167,8 +169,26 @@ export const en = {
     memoryUnknown: 'The free memory is unknown, so there is no hint.',
     readingFiles: 'Reading the files…',
     noFiles: 'This repository has no model LibrIA can download.',
-    unquantized: 'Unquantized',
-    unquantizedHint: 'Its weights are kept at 16 or 32 bits each: the largest form of the model.',
+    // How much of the model a file keeps
+    quality: {
+      very_coarse: 'Extremely compressed',
+      coarse: 'Heavily compressed',
+      balanced: 'Balanced',
+      fine: 'Precise',
+      unquantized: 'Unquantized',
+    } satisfies Record<Quality, string>,
+    qualityHint: {
+      very_coarse: 'Less than 2 bits per weight: the smallest files, and the worst answers.',
+      coarse: 'About 2 bits per weight: a small file, whose answers may suffer.',
+      balanced: 'About 3 or 4 bits per weight: a good balance between size and answers.',
+      fine: '5 bits per weight or more: answers close to those of the original model.',
+      unquantized: 'Its weights are kept at 16 or 32 bits each: the largest form of the model.',
+    } satisfies Record<Quality, string>,
+    suggested: 'Suggested',
+    suggestedHint:
+      'The most precise of those that fit in the free memory with room for a long conversation, leaving some to other programs.',
+    noneFits: (wanted: string, available: string) =>
+      `No file fits comfortably: the smallest needs ${wanted} of free memory, and there is ${available}. Close some programs, or choose a smaller model.`,
     safetensorsSlower:
       'A safetensors model runs about four times slower than the same model as a quantized GGUF file, and takes more memory.',
     tooLargeUnquantized: (needed: string, available: string) =>

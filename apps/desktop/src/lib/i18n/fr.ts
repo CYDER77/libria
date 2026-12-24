@@ -135,8 +135,9 @@ export const fr: Messages = {
     tooLargeForComputer: (needed, total) =>
       `Trop gros pour cet ordinateur : il lui faut au moins ${needed} de mémoire, et il y en a ${total} en tout`,
     warnings: {
-      coarse_quantization:
-        'Très compressé (2 bits ou moins par poids) : ses réponses peuvent être mauvaises.',
+      very_coarse_quantization:
+        'Moins de 2 bits par poids : il peut répondre n’importe quoi, ou ne rien répondre.',
+      coarse_quantization: 'Environ 2 bits par poids : ses réponses peuvent être mauvaises.',
       reasoning_model: 'Modèle de raisonnement : il réfléchit avant de répondre.',
     },
     tryAgain: 'Réessayer',
@@ -146,9 +147,26 @@ export const fr: Messages = {
     memoryUnknown: 'La mémoire libre est inconnue : pas d’indication.',
     readingFiles: 'Lecture des fichiers…',
     noFiles: 'Ce dépôt n’a aucun modèle que LibrIA sait télécharger.',
-    unquantized: 'Non quantifié',
-    unquantizedHint:
-      'Ses poids sont gardés sur 16 ou 32 bits chacun : la forme la plus lourde du modèle.',
+    quality: {
+      very_coarse: 'Très compressé',
+      coarse: 'Fortement compressé',
+      balanced: 'Équilibré',
+      fine: 'Précis',
+      unquantized: 'Non quantifié',
+    },
+    qualityHint: {
+      very_coarse: 'Moins de 2 bits par poids : les plus petits fichiers, et les pires réponses.',
+      coarse: 'Environ 2 bits par poids : un petit fichier, dont les réponses peuvent souffrir.',
+      balanced: 'Environ 3 ou 4 bits par poids : un bon équilibre entre la taille et les réponses.',
+      fine: '5 bits par poids ou plus : des réponses proches de celles du modèle d’origine.',
+      unquantized:
+        'Ses poids sont gardés sur 16 ou 32 bits chacun : la forme la plus lourde du modèle.',
+    },
+    suggested: 'Conseillé',
+    suggestedHint:
+      'Le plus précis de ceux qui tiennent dans la mémoire libre avec une longue conversation, en laissant une réserve aux autres programmes.',
+    noneFits: (wanted, available) =>
+      `Aucun fichier ne tient à l’aise : le plus petit demande ${wanted} de mémoire libre, et il y en a ${available}. Fermez des programmes, ou choisissez un modèle plus petit.`,
     safetensorsSlower:
       'Un modèle safetensors tourne environ quatre fois plus lentement que le même modèle en fichier GGUF quantifié, et prend plus de mémoire.',
     tooLargeUnquantized: (needed, available) =>

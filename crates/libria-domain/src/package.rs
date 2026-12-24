@@ -1,6 +1,6 @@
 use std::path::{Component, Path};
 
-use crate::{DomainError, ModelFile, ModelFormat, Quantization, RemoteFile, RepositoryId};
+use crate::{DomainError, ModelFile, ModelFormat, Quality, Quantization, RemoteFile, RepositoryId};
 
 /// The files that make up one model of a catalogue repository: one GGUF
 /// file, every part of a GGUF model split into several, or the files of a
@@ -132,14 +132,11 @@ impl ModelPackage {
         }
     }
 
-    /// Whether its weights are plain floats rather than compressed: always
-    /// for a safetensors model, for a GGUF file whose name says F16, BF16
-    /// or F32. Such a model takes about two bytes per weight or more.
-    pub fn is_unquantized(&self) -> bool {
-        match self.format {
-            ModelFormat::Gguf => self.quantization().is_some_and(Quantization::is_float),
-            ModelFormat::Safetensors => true,
-        }
+    /// How much of the model's precision its weights keep, as far as the
+    /// files' names tell: what a GGUF file's quantization stands for, and
+    /// plain floats for a safetensors model.
+    pub fn quality(&self) -> Option<Quality> {
+        Quality::named(self.format, self.quantization())
     }
 }
 
@@ -590,22 +587,17 @@ mod tests {
     }
 
     #[test]
-    fn only_float_weights_are_unquantized() {
+    fn a_gguf_file_s_name_tells_its_quality_and_a_safetensors_model_is_unquantized() {
         let gguf = |name: &str| ModelPackage::new(ModelFormat::Gguf, vec![lfs(name, 1)]).unwrap();
         let safetensors = ModelPackage::in_repository(&qwen_small()).remove(0);
 
-        assert!(safetensors.is_unquantized());
-        for name in ["model-F16.gguf", "model-BF16.gguf", "model-f32.gguf"] {
-            assert!(gguf(name).is_unquantized(), "{name}");
-        }
-        for name in [
-            "model-Q4_K_M.gguf",
-            "model-Q8_0.gguf",
-            "model-MXFP4.gguf",
-            "model.gguf",
-        ] {
-            assert!(!gguf(name).is_unquantized(), "{name}");
-        }
+        assert_eq!(safetensors.quality(), Some(Quality::Unquantized));
+        assert_eq!(
+            gguf("model-BF16.gguf").quality(),
+            Some(Quality::Unquantized)
+        );
+        assert_eq!(gguf("model-Q8_0.gguf").quality(), Some(Quality::Fine));
+        assert_eq!(gguf("model.gguf").quality(), None);
     }
 
     #[test]

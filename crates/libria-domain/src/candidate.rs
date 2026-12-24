@@ -1,5 +1,5 @@
 use crate::package::{gguf_models, is_whole_gguf};
-use crate::{ModelFile, ModelFormat, ModelPackage, Quantization, Sha256};
+use crate::{ModelFile, ModelFormat, ModelPackage, Quality, Quantization, Sha256};
 
 /// What a candidate's files are, as their names tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +106,12 @@ impl Candidate {
     /// What its files are.
     pub fn form(&self) -> CandidateForm {
         self.form
+    }
+
+    /// How much of the model's precision its weights keep, as far as the
+    /// files' names tell.
+    pub fn quality(&self) -> Option<Quality> {
+        Quality::named(self.format, self.quantization())
     }
 
     /// The size of its weights, in bytes, as stored; 0 when only its name

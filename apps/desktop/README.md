@@ -107,7 +107,8 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
   also says whether it fits in the memory to spare when the list is made
   (`sysinfo`, in `system.rs`), and how many bytes an earlier download left
   of it. `check_model_file` reads the header of the one file the user
-  chose, when its verdict is "not judged": a few megabytes, 32 MiB at most.
+  chose, when it may tell more (`worthChecking`): its verdict is "not judged",
+  or its name says it is coarse. A few megabytes, 32 MiB at most.
 - **Online only when asked.** One Hugging Face client (`HubClient`),
   shared by the catalogue and the downloaders, is set up at start-up but
   sends nothing until the user opens Discover or resumes a download.
@@ -205,7 +206,7 @@ of the model's main file in it.
 | `remove_model`        | `path`: string, of a model of the library             | nothing                         |
 | `search_models`       | `text`: string, `format`: `gguf`, `safetensors` or null, `after`: the previous page's `next` | a page of repositories |
 | `list_model_files`    | `repository`: string                                  | the repository's models         |
-| `check_model_file`    | `file`: as for `start_download`                       | a verdict                       |
+| `check_model_file`    | `file`: as for `start_download`                       | `{ verdict, quality }`, or null |
 | `list_downloads`      | none                                                  | the downloads not ended         |
 | `start_download`      | `file`: `{ repository, format, files, licence }`      | nothing, at once                |
 | `pause_download`      | `repository`, `file`                                  | nothing, at once                |
@@ -244,15 +245,18 @@ file, licence }` or `{ kind: "imported" }`. A page of repositories is `{
 models: [{ repository, author, name, licence, downloads, gated, offers,
 pageUrl }], next }`, `offers` holding `{ format, architecture, verdict }`
 for each format. A verdict is `{ kind: "usable", warnings }` (`warnings`
-being some of `coarse_quantization`, `reasoning_model` and
-`tight_memory`), `{ kind: "unusable", reason }` or `{ kind:
+being some of `very_coarse_quantization`, `coarse_quantization`,
+`reasoning_model` and `tight_memory`), `{ kind: "unusable", reason }` or `{ kind:
 "not_judged" }`, and a reason `{ code, name, neededBytes, availableBytes
 }`: an error code below, what it names (an architecture, a file, a
 type) and the memory it lacks, each null when there is none. A
 repository's models are `{ availableMemory,
-files: [{ name, format, sizeBytes, quantization, unquantized,
-memoryFit, memoryNeeded, partialBytes, verdict, files }], setAside: [{
-name, sizeBytes, reason }] }`, `setAside` being the files that make no
+files: [{ name, format, sizeBytes, quantization, quality,
+memoryFit, memoryNeeded, partialBytes, verdict, worthChecking, files }],
+suggestion, setAside: [{ name, sizeBytes, reason }] }`, `quality` being
+`very_coarse`, `coarse`, `balanced`, `fine`, `unquantized` or null when the
+name does not tell, `suggestion` `{ kind: "model", name }`, `{ kind:
+"none_fits", wantedMemory }` or `{ kind: "not_known" }`, `setAside` being the files that make no
 model LibrIA can download (companions, models without all their files), `memoryFit`
 `fits`, `tight`, `too_large` or null when the memory is unknown, and
 `files` the model's files, `{ name, sizeBytes, checksum: { kind:
@@ -450,9 +454,12 @@ src/
   repository lists the models LibrIA can use, or may, smallest
   first: each GGUF file, a model split into several as one choice under the
   name of its first part, and its safetensors model as one choice named
-  after the repository, with their format, quantization (or
-  "Unquantized"), size, number of files, a hint against the free memory
-  ("Fits in memory", "Tight", "Too large"), and what each can do now.
+  after the repository, with their format, quantization, how much of the
+  model it keeps (from "Extremely compressed" to "Unquantized"), size, number
+  of files, a hint against the free memory
+  ("Fits in memory", "Tight", "Too large"), and what each can do now. One is
+  marked "Suggested": the finest that fits; when none does, a sentence says
+  how much memory the smallest wants.
   The warnings of a model's verdict (coarse quantization, reasoning
   model) are written under it, and an unquantized model too large for the
   free memory gets one with the memory it needs; a note
@@ -461,9 +468,11 @@ src/
   each with its reason: folded away when there are more than five, unless
   LibrIA can use nothing else in the repository.
 - **Checked, then the licence.** Every download, resumed ones included,
-  opens a dialog. When the hub did not say enough to judge the file, the
+  opens a dialog. When the hub did not say enough to judge the file, or its
+  name says it is coarse, the
   dialog first checks it ("Checking the file…", a second or two): one that
-  cannot be used shows its reason and only Close. A file still not judged
+  cannot be used shows its reason and only Close, one finer than its name
+  loses its warning, there and in the list. A file still not judged
   (its header is too long, or could not be read) can be downloaded: the
   dialog says it will be checked as it arrives.
 - **The licence** dialog shows the model (and the warnings above, again), the

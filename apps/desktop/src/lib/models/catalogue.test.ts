@@ -16,6 +16,7 @@ const QWEN_SAFETENSORS = safetensorsRepository('Qwen/Qwen2.5-0.5B-Instruct')
 const FILES: RepositoryFiles = {
   availableMemory: 8_000_000_000,
   files: [fileChoice('qwen2.5-0.5b-instruct-q4_k_m.gguf', 400_000_000)],
+  suggestion: { kind: 'not_known' },
   setAside: [setAsideFile('mmproj-f16.gguf', 900_000_000, 'companion_file')],
 }
 
@@ -190,6 +191,7 @@ describe('a repository', () => {
     expect(catalogue.opened).toEqual({
       model: QWEN,
       files: null,
+      suggestion: { kind: 'not_known' },
       setAside: [],
       availableMemory: null,
       error: null,
@@ -201,6 +203,7 @@ describe('a repository', () => {
     expect(catalogue.opened).toEqual({
       model: QWEN,
       files: FILES.files,
+      suggestion: FILES.suggestion,
       setAside: FILES.setAside,
       availableMemory: FILES.availableMemory,
       error: null,

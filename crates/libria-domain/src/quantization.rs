@@ -1,3 +1,5 @@
+use crate::Quality;
+
 /// How a GGUF file's weights were compressed, as its file name says:
 /// "Q4_K_M", "IQ3_XXS", "Q8_0", "F16"... Fewer bits per weight make a
 /// smaller file and a less precise model.
@@ -50,22 +52,23 @@ impl Quantization {
         &self.0
     }
 
-    /// Whether the weights are plain floats, not compressed: F16, BF16 or
-    /// F32.
-    pub fn is_float(&self) -> bool {
-        matches!(self.0.as_str(), "F16" | "BF16" | "F32")
-    }
-
-    /// Whether the weights keep two bits or fewer each: so little that the
-    /// model may lose much of its sense. A 1-bit Qwen3.8-27B answered
-    /// nothing where its 2-bit form answered well, so this only warns.
-    pub fn is_coarse(&self) -> bool {
-        // A float type has no prefix, so it has no bits to read here.
+    /// The level its label stands for, by the bits it names: a guess, as a
+    /// file mixes types, some finer than the label (Unsloth's "UD-" files
+    /// most of all), until its header is read
+    /// ([`WeightsSize::quality`](crate::WeightsSize::quality)).
+    pub fn quality(&self) -> Quality {
         let bits = QUANT_PREFIXES
             .iter()
             .find_map(|prefix| self.0.strip_prefix(prefix))
             .and_then(|rest| rest.chars().next());
-        matches!(bits, Some('1' | '2'))
+        match (bits, self.0.as_str()) {
+            (Some('1'), _) => Quality::VeryCoarse,
+            (Some('2'), _) => Quality::Coarse,
+            // Without a prefix, but of 4 bits.
+            (Some('3' | '4'), _) | (None, "MXFP4") => Quality::Balanced,
+            (Some(_), _) => Quality::Fine,
+            (None, _) => Quality::Unquantized,
+        }
     }
 
     /// Whether an engine that reads `tensor_types` knows the weights the
@@ -182,44 +185,30 @@ mod tests {
     }
 
     #[test]
-    fn only_f16_bf16_and_f32_are_plain_floats() {
-        let float = |name: &str| Quantization::from_file_name(name).unwrap().is_float();
+    fn the_bits_in_the_label_give_the_level() {
+        let cases = [
+            ("model-IQ1_S.gguf", Quality::VeryCoarse),
+            ("model-TQ1_0.gguf", Quality::VeryCoarse),
+            ("model-Q1_0.gguf", Quality::VeryCoarse),
+            ("model-IQ2_XXS.gguf", Quality::Coarse),
+            ("Qwen3.8-27B-UD-Q2_K_XL.gguf", Quality::Coarse),
+            ("model-TQ2_0.gguf", Quality::Coarse),
+            ("model-IQ3_XXS.gguf", Quality::Balanced),
+            ("model-Q3_K_M.gguf", Quality::Balanced),
+            ("model-Q4_K_M.gguf", Quality::Balanced),
+            ("model-MXFP4.gguf", Quality::Balanced),
+            ("model-Q5_K_S.gguf", Quality::Fine),
+            ("model-Q6_K_L.gguf", Quality::Fine),
+            ("model-Q8_0.gguf", Quality::Fine),
+            ("model-F16.gguf", Quality::Unquantized),
+            ("model-fp16.gguf", Quality::Unquantized),
+            ("model-BF16.gguf", Quality::Unquantized),
+            ("model-F32.gguf", Quality::Unquantized),
+        ];
 
-        assert!(float("model-F16.gguf"));
-        assert!(float("model-fp16.gguf"));
-        assert!(float("model-BF16.gguf"));
-        assert!(float("model-F32.gguf"));
-        assert!(!float("model-MXFP4.gguf"));
-        assert!(!float("model-Q8_0.gguf"));
-    }
-
-    #[test]
-    fn two_bits_per_weight_or_fewer_is_coarse() {
-        let coarse = |name: &str| Quantization::from_file_name(name).unwrap().is_coarse();
-
-        for name in [
-            "model-IQ1_S.gguf",
-            "model-IQ1_M.gguf",
-            "model-TQ1_0.gguf",
-            "model-Q1_0.gguf",
-            "model-IQ2_XXS.gguf",
-            "model-IQ2_M.gguf",
-            "model-Q2_K.gguf",
-            "Qwen3.8-27B-UD-Q2_K_XL.gguf",
-            "model-TQ2_0.gguf",
-        ] {
-            assert!(coarse(name), "{name}");
-        }
-        for name in [
-            "model-IQ3_XXS.gguf",
-            "model-Q3_K_M.gguf",
-            "model-Q4_K_M.gguf",
-            "model-Q8_0.gguf",
-            "model-MXFP4.gguf",
-            "model-F16.gguf",
-            "model-BF16.gguf",
-        ] {
-            assert!(!coarse(name), "{name}");
+        for (name, expected) in cases {
+            let quality = Quantization::from_file_name(name).map(|label| label.quality());
+            assert_eq!(quality, Some(expected), "{name}");
         }
     }
 

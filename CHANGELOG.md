@@ -134,6 +134,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one do not cost the whole download. Importing its first part takes the
   others, beside it. A repository of which LibrIA can use nothing shows all
   its files with their reasons, unfolded.
+- A repository's files say how much of the model each one keeps, from
+  "Extremely compressed" to "Unquantized", and one is suggested: the most
+  precise of those that fit in the free memory with a useful context window.
+  When none fits comfortably, a sentence says how much memory the smallest
+  wants.
+- A file said to be coarse by its name has its header read before its
+  download, as one not judged has: its real bits per weight then replace
+  what the name says. Qwen3.8-27B `UD-Q2_K_XL`, which mixes types and keeps
+  2.8 bits, loses its warning.
 - LibrIA has its logo: as the app's icon, beside its name in the top bar,
   and on the first screen. On Linux, `just install-launcher` adds the app
   to the desktop's applications, which Wayland needs to show the icon of
@@ -150,6 +159,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an `incomplete_model`. In `libria-domain`, `SplitPart` replaces
   `ModelFile::is_split_part` and `split_model_name`, and
   `CandidateForm::Split` and `Reason::SplitModel` are gone.
+- The warning of a coarse quantization is now two: less than 2 bits per weight
+  (`very_coarse_quantization`), and less than 2.75. In `libria-domain`,
+  `Quality` replaces `Quantization::is_coarse`, `Quantization::is_float` and
+  `ModelPackage::is_unquantized`. In the desktop app, `list_model_files`
+  gives `quality` in place of `unquantized`, `worthChecking` and
+  `suggestion`; `check_model_file` answers with a verdict and a quality.
 - A resumed download counts at once what it has of every file of the model.
 - The memory of a graphics chip that shares the computer's is no longer
   counted twice when a GGUF model is checked.

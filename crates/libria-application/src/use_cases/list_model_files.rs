@@ -1,10 +1,12 @@
 use libria_domain::{
     Candidate, CandidateForm, ConversationMemory, Judgement, MemoryFit, ModelFormat, ModelPackage,
-    RemotePackage, RepositoryId, Verdict, estimate_memory_fit, estimate_memory_needed,
+    Quality, RemotePackage, RepositoryId, Verdict, estimate_memory_fit, estimate_memory_needed,
+    memory_margin,
 };
 
 use super::download::bytes_on_disk;
 use super::judge_repository::{EngineDescriptions, judge_repository};
+use super::suggestion::Suggestion;
 use crate::ApplicationError;
 use crate::ports::{ModelCatalog, ModelDownloader, SystemMemory};
 
@@ -19,6 +21,8 @@ pub struct RepositoryFiles {
     pub available_memory: Option<u64>,
     /// The models, smallest first.
     pub files: Vec<FileChoice>,
+    /// Which of them to choose, unless the user knows better.
+    pub suggestion: Suggestion,
     /// What looks like a model and cannot be downloaded as one, smallest
     /// first: the files that go with a model, a split model or a safetensors
     /// one without all its files. Each unusable, with why.
@@ -44,6 +48,23 @@ pub struct FileChoice {
     /// The bytes of its files earlier downloads left on disk, which the
     /// next one continues from; 0 when there are none.
     pub partial_bytes: u64,
+}
+
+impl FileChoice {
+    /// Whether its header is worth reading before it is downloaded (see
+    /// [`check_remote_file`](super::check_remote_file)): it may tell what
+    /// the catalogue does not say, or prove finer than its name a file said
+    /// to be coarse, as many of Unsloth's "UD-" files are.
+    pub fn is_worth_checking(&self) -> bool {
+        self.package.format() == ModelFormat::Gguf
+            && match &self.verdict {
+                Verdict::NotJudged(_) => true,
+                Verdict::Usable | Verdict::UsableWithWarnings(_) => {
+                    self.package.quality().is_some_and(Quality::is_coarse)
+                }
+                Verdict::Unusable(_) => false,
+            }
+    }
 }
 
 /// Use case: the user opens a repository of the catalogue to choose a
@@ -114,10 +135,13 @@ pub fn list_model_files(
         })
         .collect();
     files.sort_by_key(|choice| choice.package.size_bytes());
+    let total_memory = memory.total_bytes().or(available_memory);
+    let suggestion = Suggestion::among(&files, memory_margin(total_memory.unwrap_or(0)));
     set_aside.sort_by_key(|judgement| judgement.candidate.weights_bytes());
     Ok(RepositoryFiles {
         available_memory,
         files,
+        suggestion,
         set_aside,
     })
 }
@@ -497,6 +521,73 @@ mod tests {
                 Verdict::Unusable(Reason::TooLarge(Some(_)))
             )
         ));
+    }
+
+    #[test]
+    fn the_model_suggested_has_room_for_a_useful_conversation_not_only_its_weights() {
+        let files = vec![
+            file("m-iq4_k_s.gguf", 4 * GIB),
+            file("m-q4_k_m.gguf", 5 * GIB),
+            file("m-q4_k_l.gguf", 6 * GIB),
+        ];
+        let catalog = catalog_with(files)
+            .with_facts(repository(), qwen2())
+            .with_conversation_memory("m-iq4_k_s.gguf", hungry());
+        let on = |memory: u64| {
+            let memory = FakeSystemMemory::with_available(memory);
+            list(&catalog, memory, &FakeModelDownloader::default()).suggestion
+        };
+
+        // The weights, 1 GiB for the conversation, half of one for the
+        // buffers, and a margin of 1.
+        assert_eq!(
+            on(15 * GIB / 2),
+            Suggestion::Model("m-q4_k_m.gguf".to_owned())
+        );
+        // The weights alone would fit; "IQ4_K" is not judged.
+        assert_eq!(
+            on(17 * GIB / 2),
+            Suggestion::Model("m-q4_k_l.gguf".to_owned())
+        );
+        assert_eq!(
+            on(5 * GIB),
+            Suggestion::NoneFits {
+                wanted_bytes: 13 * GIB / 2
+            }
+        );
+    }
+
+    #[test]
+    fn a_header_is_worth_reading_when_it_may_change_what_is_said_of_the_file() {
+        let of = |name: &str, verdict: Verdict| {
+            let format = if name.ends_with(".gguf") {
+                ModelFormat::Gguf
+            } else {
+                ModelFormat::Safetensors
+            };
+            FileChoice {
+                package: ModelPackage::new(format, vec![file(name, GIB)]).unwrap(),
+                verdict,
+                memory_fit: None,
+                memory_needed: GIB,
+                partial_bytes: 0,
+            }
+            .is_worth_checking()
+        };
+        let not_judged = || Verdict::NotJudged(vec![MissingFact::ChatTemplate]);
+        let warned = |warning| Verdict::UsableWithWarnings(vec![warning]);
+
+        assert!(of("m-Q4_K_M.gguf", not_judged()));
+        assert!(of("m-UD-Q2_K_XL.gguf", warned(Warning::CoarseQuantization)));
+        assert!(of(
+            "m-UD-IQ1_S.gguf",
+            warned(Warning::VeryCoarseQuantization)
+        ));
+        assert!(!of("m-Q4_K_M.gguf", Verdict::Usable));
+        assert!(!of("m-Q4_K_M.gguf", warned(Warning::ReasoningModel)));
+        assert!(!of("m-UD-IQ1_S.gguf", Verdict::Unusable(Reason::Gated)));
+        // It has no header of the kind.
+        assert!(!of("model.safetensors", not_judged()));
     }
 
     #[test]

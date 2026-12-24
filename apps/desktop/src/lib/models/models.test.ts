@@ -326,7 +326,11 @@ describe('the download indicator', () => {
 })
 
 describe('the verdict on a file', () => {
-  const UNREAD = fileChoice('model-pq2_0.gguf', 500_000_000, { verdict: NOT_JUDGED })
+  const UNREAD = fileChoice('model-pq2_0.gguf', 500_000_000, {
+    quality: 'coarse',
+    verdict: NOT_JUDGED,
+    worthChecking: true,
+  })
   const REFUSED = unusable('unsupported_quantization', { name: '142' })
 
   it('is the one of the listing, asked nowhere else, when it tells', async () => {
@@ -349,6 +353,31 @@ describe('the verdict on a file', () => {
 
     expect(models.isChecking(QWEN.repository, UNREAD)).toBe(false)
     expect(models.verdictOf(QWEN.repository, UNREAD)).toEqual(REFUSED)
+    expect(backend.checks).toHaveLength(1)
+  })
+
+  it('comes with the quality of the check, which outdoes the name', async () => {
+    await started()
+    expect(models.qualityOf(QWEN.repository, UNREAD)).toBe('coarse')
+
+    const checked = models.check(QWEN, UNREAD)
+    backend.finishCheck(USABLE, 'balanced')
+    await checked
+
+    expect(models.verdictOf(QWEN.repository, UNREAD)).toEqual(USABLE)
+    expect(models.qualityOf(QWEN.repository, UNREAD)).toBe('balanced')
+  })
+
+  it('stays the one of the listing, asked once, when the header tells nothing', async () => {
+    await started()
+
+    const checked = models.check(QWEN, UNREAD)
+    backend.finishCheckWithNothing()
+    await checked
+    await models.check(QWEN, UNREAD)
+
+    expect(models.verdictOf(QWEN.repository, UNREAD)).toEqual(NOT_JUDGED)
+    expect(models.qualityOf(QWEN.repository, UNREAD)).toBe('coarse')
     expect(backend.checks).toHaveLength(1)
   })
 

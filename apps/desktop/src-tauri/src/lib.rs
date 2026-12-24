@@ -21,15 +21,16 @@ pub use error_code::ErrorCode;
 pub use startup::StartupError;
 pub use system::{engines, server_program, startup_environment};
 pub use views::{
-    CONTEXT_USE_EVENT, ChecksumView, ChunkView, ContextUseView, ConversationSummaryView,
-    ConversationView, DOWNLOADS_EVENT, DownloadRequestView, DownloadStateView, DownloadView,
-    FailureView, FileChoiceView, FormatView, GENERATION_STATE_EVENT, GenerationStateView,
-    InterruptionView, LIBRARY_EVENT, LoadFailureView, LoadedModelView, LocalModelView,
-    MemoryFitView, MessageView, ModelFailureView, ModelOriginView, ModelSettingsView, OfferView,
-    PackageFileView, ReasonView, ReasoningEffortView, ReasoningLimitChoiceView, ReasoningLimitView,
-    RemoteModelView, ReplyPartView, RepositoryFilesView, RoleView, SamplingSettingView,
-    SamplingValueView, SearchPageView, SetAsideView, SettingSourceView, StartupProblemView,
-    StateChangeView, ThinkingChoiceView, ThinkingControlsView, VerdictView, WarningView,
+    CONTEXT_USE_EVENT, CheckedFileView, ChecksumView, ChunkView, ContextUseView,
+    ConversationSummaryView, ConversationView, DOWNLOADS_EVENT, DownloadRequestView,
+    DownloadStateView, DownloadView, FailureView, FileChoiceView, FormatView,
+    GENERATION_STATE_EVENT, GenerationStateView, InterruptionView, LIBRARY_EVENT, LoadFailureView,
+    LoadedModelView, LocalModelView, MemoryFitView, MessageView, ModelFailureView, ModelOriginView,
+    ModelSettingsView, OfferView, PackageFileView, QualityView, ReasonView, ReasoningEffortView,
+    ReasoningLimitChoiceView, ReasoningLimitView, RemoteModelView, ReplyPartView,
+    RepositoryFilesView, RoleView, SamplingSettingView, SamplingValueView, SearchPageView,
+    SetAsideView, SettingSourceView, StartupProblemView, StateChangeView, SuggestionView,
+    ThinkingChoiceView, ThinkingControlsView, VerdictView, WarningView,
 };
 pub use worker::{ChatWorker, Shutdown, WorkerEvents, WorkerPorts};
 

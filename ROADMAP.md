@@ -9,19 +9,7 @@ The limitations of the current release are listed in the README's
 
 Most models downloaded by 2026-12-03 did not work: the
 [diagnosis](#diagnosis-downloaded-models-that-fail-2026-12-03) below
-gives each reason, and the [prompts](#prompts) section has a task
-prompt for each item, in the suggested order.
-
-- **Flag coarse quantizations.** The file list gives each file its size
-  and its fit in memory, and since task 4b.6 warns about those of 2 bits
-  or less, but does not say how much a model loses, nor which file to
-  choose:
-  the 1-bit Qwen3.8-27B `UD-IQ1_S`, laid out with its own template,
-  answers a simple question but may reason at length without ever
-  answering (ADR 0002), where the 2-bit `UD-Q2_K_XL` answers well.
-  Approach: a rough quality level per quantization, read from its label
-  (bits per weight), a mark on the coarse ones, and one file suggested:
-  the finest that fits in memory.
+gives each reason. The follow-ups it led to are done.
 
 ## The GGUF engine: llama-server
 
@@ -191,7 +179,9 @@ stops without a word on it now and then (3 tries out of 28), whatever the
 window.
 Since task 4b.9 (2026-12-24) a split model is one choice: the thirteen
 quantizations of Qwen3.8-Flash-Next (points 1 and 6) are listed, each too
-large for this machine with all its parts.
+large for this machine with all its parts. The file list says how much of the
+model each file keeps, warns of those under 2.75 bits per weight (point 5),
+and suggests the finest that fits.
 
 1. **Vision projectors offered as models.** Six `mmproj-….gguf` files
    (5.8 GB: five of Qwen3.8-Flash-Next, one of Inkling 2) are the image
@@ -248,34 +238,3 @@ large for this machine with all its parts.
 Not a failure: Ornith-1.5-9B `BF16` (10.7 of 18.4 GB downloaded),
 architecture `qwen35`, should load once complete; point 4 applies to
 it.
-
-## Prompts
-
-Task prompts for the model-support items, ready to paste, in the
-suggested order. They rely on CLAUDE.md for the method and the
-definition of done. Remove a prompt along with its item.
-
-### 1. Flag coarse quantizations
-
-```text
-Task: in a repository's file list, help the user avoid quantizations
-too coarse to answer well, and suggest the best file that fits in
-memory (ROADMAP.md, item "Flag coarse quantizations", diagnosis
-point 5).
-
-Context: Qwen3.8-27B `UD-IQ1_S` (1-bit, 6.2 GB) answers a simple
-question but sometimes reasons at length without ever answering, where `UD-Q2_K_XL` (9.9 GB) answers well. The list
-(`list_model_files`, `FileChoice`) gives each file its size and its
-fit in memory (`MemoryFit`), and the domain reads the quantization
-from the file name (`Quantization`, quantization.rs), but nothing says
-how much precision a file gives up.
-
-Wanted: the domain gives a quantization a rough quality level from its
-label (1-bit: `IQ1_*`, `TQ1_0`; 2-bit; 3 to 4 bits; 5 bits and more;
-floats); the list marks the coarse files and suggests one file, the
-finest that fits in memory; the models screen shows both (i18n).
-
-Ask me before coding: the levels and their names; whether Unsloth's
-"UD-" dynamic quantizations count one level up; what to suggest when
-nothing fits.
-```

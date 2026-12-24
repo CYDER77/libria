@@ -1,6 +1,6 @@
 use crate::{
     CandidateForm, ChatTemplate, ConversationMemory, EngineAbilities, MemoryShortage, Reason,
-    SamplingSetting,
+    SamplingSetting, WeightsSize,
 };
 
 /// What a model's file says of itself in its header, before its weights:
@@ -23,6 +23,13 @@ pub struct HeaderFacts {
     /// The types of the numbers its weights hold, by the numbers GGUF gives
     /// them, each once.
     pub tensor_types: Vec<u32>,
+    /// How many weights its layers hold, and their bytes: what the model's
+    /// quality depends on. Its other tensors, such as the table of
+    /// embeddings, are often kept finer and would hide how coarse the rest
+    /// is. The last tensor of a file does not count: its size is not in the
+    /// header. Zero when the file says nothing of it, as the first part of a
+    /// split model that leaves its layers to the others.
+    pub layer_weights: WeightsSize,
     /// The fewest bytes the whole file takes, which its header tells: a
     /// shorter file was cut.
     pub least_file_bytes: u64,
@@ -138,6 +145,7 @@ mod tests {
             architecture: Some("qwen2".to_owned()),
             holds_layers: true,
             tensor_types: vec![1, 12],
+            layer_weights: WeightsSize::default(),
             least_file_bytes: 1_000,
             conversation: ConversationMemory::default(),
             recommended_sampling: Vec::new(),

@@ -88,11 +88,13 @@ Search for `qwen2.5-0.5b-instruct`, open
 `Q4_K_M` file. Discover lists only models that write text, and greys
 those LibrIA cannot run, with the reason: an architecture this version
 does not know, a file that goes with a model, one too large for this
-computer… Each file says whether it fits in your free memory. A large
+computer… Each file says whether it fits in your free memory, and how much
+of the model it keeps: the more compressed, the smaller, and the worse the
+answers. The one marked **Suggested** is the most precise that fits. A large
 model split into several files (`…-00001-of-00003.gguf`) is one choice,
 downloaded and removed as one.
-When Hugging Face does not say enough of a file, LibrIA reads its first
-megabytes once you choose it; and it checks every GGUF file again as its
+When Hugging Face does not say enough of a file, or its name says it is
+heavily compressed, LibrIA reads its first megabytes once you choose it; and it checks every GGUF file again as its
 first bytes arrive, stopping the download, and deleting it, if the file
 cannot be used.
 Before downloading, LibrIA shows the model's licence: each model has its

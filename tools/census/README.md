@@ -42,7 +42,8 @@ catalogue's `read_header`: its first megabytes, 32 MiB at most, which give
 its tensor types, its architecture, its chat template, and tell a companion
 whose name does not. One header per repository, the best file being chosen
 on the hub's facts, or one per part when that file is split, each part
-having weights of its own; none for a gated repository, nor when that file
+having weights of its own; the bits its weights really take replace what its
+name says of its quantization; none for a gated repository, nor when that file
 is a companion or lacks some of its parts, already refused. The first deep
 census took
 three minutes on 2026-12-23, for 178 headers of the GGUF list, one after the

@@ -3,6 +3,7 @@
 // a fake. The same idea as the ports of libria-application, on the UI side.
 
 import type {
+  CheckedFile,
   ContextUse,
   ConversationSummary,
   ConversationView,
@@ -17,7 +18,6 @@ import type {
   SearchPage,
   StartupProblem,
   ThinkingChoice,
-  Verdict,
 } from './api'
 
 /** Everything the screens ask of the system around them. */
@@ -53,8 +53,11 @@ export interface Backend {
   searchModels(text: string, format: ModelFormat | null, after: string | null): Promise<SearchPage>
   /** The models of `repository`, smallest first. */
   listModelFiles(repository: string): Promise<RepositoryFiles>
-  /** Whether LibrIA can run the model `file`, by its first bytes, read over the network. */
-  checkModelFile(file: DownloadRequest): Promise<Verdict>
+  /**
+   * What the first bytes of the model `file`, read over the network, tell of
+   * it; null when they tell nothing.
+   */
+  checkModelFile(file: DownloadRequest): Promise<CheckedFile | null>
   /** Every download not ended yet, in the order asked. */
   listDownloads(): Promise<DownloadView[]>
   /** Queues the download of the model `file`, all its files, whose licence the user accepted. */

@@ -3,7 +3,9 @@
 //! are those of the libria-gguf of that day: after a change of what it
 //! reads, `--refresh` asks for the headers again.
 
-use libria_domain::{CandidateForm, ChatTemplate, ConversationMemory, FileHeader, HeaderFacts};
+use libria_domain::{
+    CandidateForm, ChatTemplate, ConversationMemory, FileHeader, HeaderFacts, WeightsSize,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CensusError;
@@ -25,11 +27,21 @@ struct KeptFacts {
     architecture: Option<String>,
     holds_layers: bool,
     tensor_types: Vec<u32>,
+    /// Left out of the caches written before 2026-12-24, as is the memory
+    /// of a conversation.
+    #[serde(default)]
+    layer_weights: KeptWeights,
     least_file_bytes: u64,
-    /// Left out of the caches written before 2026-12-24.
     #[serde(default)]
     conversation: KeptConversation,
     chat_template: Option<KeptTemplate>,
+}
+
+/// [`WeightsSize`], as kept.
+#[derive(Default, Serialize, Deserialize)]
+struct KeptWeights {
+    count: u64,
+    bytes: u64,
 }
 
 /// [`ConversationMemory`], as kept.
@@ -69,6 +81,10 @@ pub(crate) fn encode(header: &FileHeader) -> Result<String, CensusError> {
             architecture: facts.architecture.clone(),
             holds_layers: facts.holds_layers,
             tensor_types: facts.tensor_types.clone(),
+            layer_weights: KeptWeights {
+                count: facts.layer_weights.count,
+                bytes: facts.layer_weights.bytes,
+            },
             least_file_bytes: facts.least_file_bytes,
             conversation: KeptConversation {
                 bytes_per_token: facts.conversation.bytes_per_token,
@@ -101,6 +117,10 @@ pub(crate) fn decode(text: &str) -> Result<FileHeader, CensusError> {
         architecture: facts.architecture,
         holds_layers: facts.holds_layers,
         tensor_types: facts.tensor_types,
+        layer_weights: WeightsSize {
+            count: facts.layer_weights.count,
+            bytes: facts.layer_weights.bytes,
+        },
         least_file_bytes: facts.least_file_bytes,
         conversation: ConversationMemory {
             bytes_per_token: facts.conversation.bytes_per_token,
@@ -131,6 +151,10 @@ mod tests {
                 architecture: Some("qwen35".to_owned()),
                 holds_layers: true,
                 tensor_types: vec![0, 12, 142],
+                layer_weights: WeightsSize {
+                    count: 27_000_000_000,
+                    bytes: 9_600_000_000,
+                },
                 least_file_bytes: 7_912_178_944,
                 conversation: ConversationMemory {
                     bytes_per_token: Some(65_536),
@@ -154,6 +178,7 @@ mod tests {
             architecture: None,
             holds_layers: false,
             tensor_types: Vec::new(),
+            layer_weights: WeightsSize::default(),
             least_file_bytes: 0,
             conversation: ConversationMemory::default(),
             recommended_sampling: Vec::new(),
@@ -166,7 +191,7 @@ mod tests {
     }
 
     #[test]
-    fn a_header_kept_before_conversations_were_measured_is_read_all_the_same() {
+    fn a_header_kept_before_a_fact_was_measured_is_read_all_the_same() {
         let kept = r#"{"read": {"form": "model", "architecture": "llama", "holds_layers": true,
             "tensor_types": [1], "least_file_bytes": 7, "bytes_per_token": 65536,
             "chat_template": null}}"#;
@@ -176,6 +201,8 @@ mod tests {
         };
 
         assert_eq!(facts.architecture.as_deref(), Some("llama"));
+        // Not measured then: the name of the file stands for its quality.
+        assert_eq!(facts.layer_weights, WeightsSize::default());
         // The estimate of that day left out much: better unknown.
         assert_eq!(facts.conversation, ConversationMemory::default());
     }

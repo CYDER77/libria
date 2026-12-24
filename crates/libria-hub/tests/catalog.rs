@@ -15,7 +15,7 @@ use libria_application::ports::{CatalogError, ModelCatalog, PageCursor, PageRequ
 use libria_domain::{
     CandidateForm, ChatTemplate, ConversationMemory, FileHeader, FormatFacts, GitBlobSha1,
     HeaderFacts, ModelFile, ModelFormat, ModelPackage, RemoteFile, RemoteModel, RemotePackage,
-    RepositoryFacts, RepositoryId, Sha256,
+    RepositoryFacts, RepositoryId, Sha256, WeightsSize,
 };
 use libria_gguf::test_support::GgufBytes;
 use libria_hub::{HubCatalog, HubClient, HubOptions};
@@ -415,6 +415,7 @@ fn header_facts() -> HeaderFacts {
         architecture: Some("qwen2".to_owned()),
         holds_layers: true,
         tensor_types: vec![142],
+        layer_weights: WeightsSize::default(),
         least_file_bytes: 0,
         conversation: ConversationMemory::default(),
         recommended_sampling: Vec::new(),

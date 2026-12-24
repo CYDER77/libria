@@ -1,10 +1,12 @@
 <!--
-  Asked before every download: the model, its format, its size and whether
-  it fits in memory, what to know of it, the licence its repository declares
+  Asked before every download: the model, its format, how much of its
+  precision it keeps, its size and whether it fits in memory, what to know of
+  it, the licence its repository declares
   with a link to the model's page, the reminder that LibrIA's own licence
   does not cover models, and a box the user must tick before Download can be
   clicked. While the first bytes of the file are read, because Hugging Face
-  did not say enough of it, Download waits; when they show a model LibrIA
+  did not say enough of it or its name says little of what it keeps, Download
+  waits; when they show a model LibrIA
   cannot run, the reason takes the place of the licence and there is nothing
   left but to close. When they do not tell either, the dialog says so and
   the user may go on: the download checks the file itself. Like
@@ -12,7 +14,7 @@
   focus starts on Cancel, and Escape or a click beside it cancels.
 -->
 <script lang="ts">
-  import type { FileChoice, RemoteModelView, Verdict } from '../api'
+  import type { FileChoice, Quality, RemoteModelView, Verdict } from '../api'
   import { i18n } from '../i18n'
   import { formatBytes } from '../models/format'
   import { choiceName } from '../models/names'
@@ -23,6 +25,8 @@
     file: FileChoice
     /** Whether LibrIA can run it, as far as is known. */
     verdict: Verdict
+    /** How much of the model's precision it keeps, as far as is known. */
+    quality: Quality | null
     /** Whether its first bytes are being read, to know more. */
     checking: boolean
     /** The free memory the hints are for; null when the system did not say. */
@@ -37,6 +41,7 @@
     model,
     file,
     verdict,
+    quality,
     checking,
     availableMemory,
     onConfirm,
@@ -96,6 +101,9 @@
     </h2>
     <p class="facts">
       <span>{m.formats[file.format]}</span>
+      {#if quality !== null}
+        <span title={m.qualityHint[quality]}>· {m.quality[quality]}</span>
+      {/if}
       <span>· {formatBytes(file.sizeBytes, locale)}</span>
       {#if file.files.length > 1}
         <span>· {m.fileCount(file.files.length)}</span>

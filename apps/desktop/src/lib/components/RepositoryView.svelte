@@ -2,10 +2,12 @@
   A repository opened in Discover: its name, licence, architecture and
   page on Hugging Face, then its models, smallest first: each GGUF file,
   and the safetensors model as one choice named after the repository, made
-  of all its files. Each with its format, its quantization, its size,
-  whether it fits in the free memory, what to know of it (that it reasons,
-  that nothing tells whether LibrIA can use it, that it is unquantized and
-  too large), and what can be done with it now: download it (after accepting
+  of all its files. The one to choose is marked, or a sentence says that
+  none fits comfortably. Each with its format, its quantization and how much
+  of the model it keeps, its size, whether it fits in the free memory, what
+  to know of it (that it reasons, that it is compressed enough to answer
+  poorly, that nothing tells whether LibrIA can use it, that it is
+  unquantized and too large), and what can be done with it now: download it (after accepting
   the licence, which the App asks), follow its download, resume what an
   earlier one left, or nothing, being in My models already. Last, the files
   LibrIA cannot use, greyed, each with its reason, folded when they are
@@ -62,6 +64,10 @@
       (one, other) => one.sizeBytes - other.sizeBytes,
     ),
   )
+  /** The name of the file to choose, if there is one. */
+  const suggested = $derived(
+    opened.suggestion.kind === 'model' ? opened.suggestion.name : null,
+  )
   const offersSafetensors = $derived(choices.some(({ format }) => format === 'safetensors'))
 
   /** `file` with the reason why LibrIA cannot use it, if there is one. */
@@ -116,6 +122,14 @@
         ? m.memoryUnknown
         : m.memoryHint(formatBytes(opened.availableMemory, locale))}
     </p>
+    {#if opened.suggestion.kind === 'none_fits' && opened.availableMemory !== null}
+      <p class="none-fits">
+        {m.noneFits(
+          formatBytes(opened.suggestion.wantedMemory, locale),
+          formatBytes(opened.availableMemory, locale),
+        )}
+      </p>
+    {/if}
     {#if offersSafetensors}
       <p class="muted">{m.safetensorsSlower}</p>
     {/if}
@@ -124,15 +138,20 @@
         {@const status = models.statusOf(model.repository, file)}
         {@const name = choiceName(model.repository, file)}
         {@const verdict = models.verdictOf(model.repository, file)}
+        {@const quality = models.qualityOf(model.repository, file)}
         <li class="file">
           <div class="about">
             <span class="name" class:folder={file.format === 'safetensors'}>{name}</span>
             <p class="facts">
+              {#if file.name === suggested}
+                <span class="badge suggested" title={m.suggestedHint}>{m.suggested}</span>
+              {/if}
               <span class="badge">{m.formats[file.format]}</span>
               {#if file.quantization !== null}
                 <span class="quantization">{file.quantization}</span>
-              {:else if file.unquantized}
-                <span title={m.unquantizedHint}>{m.unquantized}</span>
+              {/if}
+              {#if quality !== null}
+                <span title={m.qualityHint[quality]}>{m.quality[quality]}</span>
               {/if}
               <span>{formatBytes(file.sizeBytes, locale)}</span>
               {#if file.files.length > 1}
@@ -370,6 +389,21 @@
     font-family: inherit;
     font-size: 0.9rem;
     font-weight: 560;
+  }
+
+  .badge.suggested {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--accent-contrast);
+  }
+
+  .none-fits {
+    margin: 0.25rem 0;
+    padding: 0.5rem 0.75rem;
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--warning);
+    border-radius: var(--radius);
+    font-size: 0.875rem;
   }
 
   .quantization {

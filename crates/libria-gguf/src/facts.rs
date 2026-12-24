@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use libria_domain::{
-    CandidateForm, ChatTemplate, ConversationMemory, HeaderFacts, SamplingSetting,
+    CandidateForm, ChatTemplate, ConversationMemory, HeaderFacts, SamplingSetting, WeightsSize,
 };
 
 /// The values of a header, as the file gives them, that say something of
@@ -18,13 +18,34 @@ pub(crate) struct Values<'prefix> {
     keys: HashSet<&'prefix [u8]>,
     /// The numbers of the layers named "blk.<number>".
     layers: HashSet<u64>,
-    /// Whether a tensor belongs to a layer, whatever comes before "blk".
-    any_layer: bool,
-    /// The types of the tensors, as GGUF numbers them.
-    tensor_types: BTreeSet<u32>,
-    /// Where the last tensor starts, counted from the first one; `None`
-    /// without tensors.
-    last_tensor: Option<u64>,
+    /// The tensors, in the order of the header.
+    tensors: Vec<Tensor>,
+}
+
+/// What a header says of one tensor.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Tensor {
+    /// Its type, as GGUF numbers them.
+    pub(crate) tensor_type: u32,
+    /// How many numbers it holds.
+    pub(crate) count: u64,
+    /// Where it starts, in bytes, counted from the first one.
+    pub(crate) offset: u64,
+    /// Whether it belongs to a layer.
+    in_a_layer: bool,
+}
+
+impl Tensor {
+    /// The tensor of `count` numbers of the type `tensor_type` that starts
+    /// at `offset`, before its name says what it is part of.
+    pub(crate) fn new(tensor_type: u32, count: u64, offset: u64) -> Self {
+        Self {
+            tensor_type,
+            count,
+            offset,
+            in_a_layer: false,
+        }
+    }
 }
 
 /// Where a file may start a tensor when it does not say: at a multiple of
@@ -72,14 +93,14 @@ impl<'prefix> Values<'prefix> {
         self.keys.iter().any(|key| key.starts_with(VOCABULARY))
     }
 
-    /// Takes note of the tensor `name`, of the type GGUF numbers
-    /// `tensor_type`, which starts `offset` bytes after the first one. Each
-    /// layer's tensors are named "blk.<number>.…", or "enc.blk.…" and
-    /// "dec.blk.…" in the models that have two kinds of them.
-    pub(crate) fn tensor(&mut self, name: &[u8], tensor_type: u32, offset: u64) {
-        self.tensor_types.insert(tensor_type);
-        self.last_tensor = self.last_tensor.max(Some(offset));
-        self.any_layer |= name.split(|byte| *byte == b'.').any(|part| part == b"blk");
+    /// Takes note of `tensor`, named `name`. Each layer's tensors are named
+    /// "blk.<number>.…", or "enc.blk.…" and "dec.blk.…" in the models that
+    /// have two kinds of them.
+    pub(crate) fn tensor(&mut self, name: &[u8], tensor: Tensor) {
+        self.tensors.push(Tensor {
+            in_a_layer: name.split(|byte| *byte == b'.').any(|part| part == b"blk"),
+            ..tensor
+        });
         let layer: Option<u64> = name
             .strip_prefix(b"blk.")
             .and_then(|rest| rest.split(|byte| *byte == b'.').next())
@@ -100,8 +121,9 @@ impl<'prefix> Values<'prefix> {
                 .map(|(_, setting)| setting)
                 .collect(),
             architecture,
-            holds_layers: self.any_layer || self.is_split(),
-            tensor_types: self.tensor_types.iter().copied().collect(),
+            holds_layers: self.is_split() || self.tensors.iter().any(|tensor| tensor.in_a_layer),
+            tensor_types: self.tensor_types(),
+            layer_weights: self.layer_weights(),
             least_file_bytes: self.least_file_bytes(header_bytes),
             chat_template: self
                 .text_at("tokenizer.chat_template")
@@ -173,11 +195,40 @@ impl<'prefix> Values<'prefix> {
                 .any(|layer| !self.layers.contains(&layer))
     }
 
+    /// The types of the tensors, each once.
+    fn tensor_types(&self) -> Vec<u32> {
+        let types: BTreeSet<u32> = self
+            .tensors
+            .iter()
+            .map(|tensor| tensor.tensor_type)
+            .collect();
+        types.into_iter().collect()
+    }
+
+    /// How many numbers the tensors of the layers hold, and their bytes.
+    ///
+    /// A tensor ends where the next one starts, up to a few bytes that align
+    /// it: no table of the types' sizes is needed, which llama.cpp extends
+    /// now and then. The last one's end is not in the header: it is left out.
+    fn layer_weights(&self) -> WeightsSize {
+        let mut in_order = self.tensors.clone();
+        in_order.sort_by_key(|tensor| tensor.offset);
+        in_order
+            .iter()
+            .zip(in_order.iter().skip(1))
+            .filter(|(tensor, _)| tensor.in_a_layer)
+            .map(|(tensor, next)| WeightsSize {
+                count: tensor.count,
+                bytes: next.offset - tensor.offset,
+            })
+            .fold(WeightsSize::default(), WeightsSize::and)
+    }
+
     /// The fewest bytes of a file with this header: the tensors start after
     /// it, at the first multiple of the file's alignment. How long the last
     /// one is, only its type tells, which the engine knows.
     fn least_file_bytes(&self, header_bytes: u64) -> u64 {
-        let Some(last_tensor) = self.last_tensor else {
+        let Some(last_tensor) = self.tensors.iter().map(|tensor| tensor.offset).max() else {
             return header_bytes;
         };
         let alignment = self
@@ -284,7 +335,7 @@ impl<'prefix> Values<'prefix> {
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::{CandidateForm, HeaderFacts, SamplingSetting};
+    use libria_domain::{CandidateForm, HeaderFacts, SamplingSetting, WeightsSize};
 
     use crate::test_support::{GgufBytes, value_type};
     use crate::{HeaderReading, read_header};
@@ -570,6 +621,55 @@ mod tests {
             [SamplingSetting::MinP]
         );
         assert_eq!(facts(&sized()).recommended_sampling, []);
+    }
+
+    #[test]
+    fn the_weights_of_the_layers_are_measured_without_the_others() {
+        // The table of embeddings, kept finer, says nothing of the layers;
+        // nor does the tensor that comes last, whose size is not told.
+        let header = GgufBytes::default()
+            .text("general.architecture", "qwen2")
+            .tensor_of_size("token_embd.weight", 1, &[64, 1_000], 128_000)
+            .tensor_of_size("blk.0.attn_q.weight", 12, &[64, 10], 192)
+            .tensor_of_size("blk.0.ffn_up.weight", 12, &[64, 10, 2], 352)
+            .tensor_of_size("blk.1.ffn_up.weight", 12, &[64, 10], 192);
+
+        assert_eq!(
+            facts(&header).layer_weights,
+            WeightsSize {
+                count: 640 + 1_280,
+                bytes: 192 + 352,
+            }
+        );
+    }
+
+    #[test]
+    fn the_size_of_a_tensor_ends_where_the_next_one_starts_whatever_their_order() {
+        let header = GgufBytes::default()
+            .tensor_at("output.weight", 0, 96)
+            .tensor_at("blk.1.attn_q.weight", 0, 32)
+            .tensor_at("blk.0.attn_q.weight", 0, 0);
+
+        assert_eq!(
+            facts(&header).layer_weights,
+            WeightsSize {
+                count: 4 + 4,
+                bytes: 32 + 64,
+            }
+        );
+    }
+
+    #[test]
+    fn a_header_without_layers_measures_nothing() {
+        let first = GgufBytes::default()
+            .text("general.architecture", "qwen2")
+            .u32("split.count", 3);
+
+        assert_eq!(facts(&first).layer_weights, WeightsSize::default());
+        assert_eq!(
+            facts(&GgufBytes::default().tensor("output.weight")).layer_weights,
+            WeightsSize::default()
+        );
     }
 
     #[test]

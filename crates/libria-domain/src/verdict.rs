@@ -82,9 +82,13 @@ impl Reason {
 /// What the user should know before running a usable model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Warning {
-    /// The weights keep two bits or fewer each (see
-    /// [`Quantization::is_coarse`](crate::Quantization::is_coarse)): the
-    /// model may answer poorly, or not at all.
+    /// The weights keep less than two bits each
+    /// ([`Quality::VeryCoarse`](crate::Quality::VeryCoarse)): the model may
+    /// answer nothing that makes sense, or nothing at all.
+    VeryCoarseQuantization,
+    /// The weights keep little more than two bits each
+    /// ([`Quality::Coarse`](crate::Quality::Coarse)): the model may answer
+    /// poorly.
     CoarseQuantization,
     /// The model reasons before it answers, which LibrIA shows as part of
     /// the answer for now, and which takes time and room in the

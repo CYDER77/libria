@@ -25,6 +25,7 @@ import {
   safetensorsRepository,
   setAsideFile,
   unusable,
+  USABLE,
 } from './lib/testing/fake-backend'
 
 const QWEN = remoteModel('Qwen/Qwen2.5-0.5B-Instruct-GGUF', {
@@ -47,22 +48,33 @@ const GATED = remoteModel('meta-llama/Llama-3.2-1B-Instruct-GGUF', {
 const UNLICENSED = remoteModel('someone/Unlicensed-GGUF', { licence: null })
 const SMALL = fileChoice('qwen2.5-0.5b-instruct-q4_k_m.gguf', 400_000_000, {
   quantization: 'Q4_K_M',
+  quality: 'balanced',
   memoryFit: 'fits',
 })
 const MEDIUM = fileChoice('qwen2.5-0.5b-instruct-q8_0.gguf', 700_000_000, {
   quantization: 'Q8_0',
+  quality: 'fine',
   memoryFit: 'tight',
 })
 const LARGE = fileChoice('qwen2.5-0.5b-instruct-f16.gguf', 1_300_000_000, {
   quantization: 'F16',
-  unquantized: true,
+  quality: 'unquantized',
   memoryFit: 'too_large',
   memoryNeeded: 1_600_000_000,
 })
 /** A file Hugging Face says too little of to tell whether LibrIA runs it. */
 const UNREAD_FILE = fileChoice('model-pq2_0.gguf', 500_000_000, {
   quantization: 'PQ2_0',
+  quality: 'coarse',
   verdict: NOT_JUDGED,
+  worthChecking: true,
+})
+/** A file said to keep 2 bits per weight, by its name. */
+const COARSE = fileChoice('Qwen3.8-27B-UD-Q2_K_XL.gguf', 300_000_000, {
+  quantization: 'Q2_K_XL',
+  quality: 'coarse',
+  verdict: { kind: 'usable', warnings: ['coarse_quantization'] },
+  worthChecking: true,
 })
 /** A file larger than all the memory of the computer. */
 const HUGE = fileChoice('qwen2.5-0.5b-instruct-bf16.gguf', 40_000_000_000, {
@@ -96,6 +108,7 @@ beforeEach(() => {
     backend.repositoryFiles.set(model.repository, {
       availableMemory: 1_000_000_000,
       files: [SMALL, MEDIUM, LARGE],
+      suggestion: { kind: 'not_known' },
       setAside: [],
     })
   }
@@ -149,11 +162,13 @@ function fileRow(file: string): HTMLElement {
 /** Makes `files` and `setAside` what QWEN's repository holds, with 1 GB of free memory. */
 function listing({
   files,
+  suggestion = { kind: 'not_known' },
   setAside = [],
 }: Pick<RepositoryFiles, 'files'> & Partial<RepositoryFiles>): void {
   backend.repositoryFiles.set(QWEN.repository, {
     availableMemory: 1_000_000_000,
     files,
+    suggestion,
     setAside,
   })
 }
@@ -410,6 +425,7 @@ describe('a repository', () => {
     backend.repositoryFiles.set(QWEN.repository, {
       availableMemory: null,
       files: [{ ...SMALL, memoryFit: null }],
+      suggestion: { kind: 'not_known' },
       setAside: [],
     })
     renderApp()
@@ -452,6 +468,7 @@ describe('a repository', () => {
     backend.repositoryFiles.set(QWEN_SAFETENSORS.repository, {
       availableMemory: 8_000_000_000,
       files: [WEIGHTS],
+      suggestion: { kind: 'not_known' },
       setAside: [],
     })
     renderApp()
@@ -461,7 +478,7 @@ describe('a repository', () => {
     await screen.findByText(QWEN_SAFETENSORS_NAME)
     const row = fileRow(QWEN_SAFETENSORS_NAME)
     expect(row.textContent).toContain(en.models.formats.safetensors)
-    expect(row.textContent).toContain(en.models.unquantized)
+    expect(row.textContent).toContain(en.models.quality.unquantized)
     expect(row.textContent).toContain(en.models.fileCount(4))
     expect(button(en.models.downloadNamed(QWEN_SAFETENSORS_NAME))).toBeDefined()
     expect(screen.getByText(en.models.safetensorsSlower)).toBeDefined()
@@ -497,6 +514,7 @@ describe('a repository', () => {
     backend.repositoryFiles.set(QWEN_SAFETENSORS.repository, {
       availableMemory: 8_000_000_000,
       files: [HEAVY],
+      suggestion: { kind: 'not_known' },
       setAside: [],
     })
     renderApp()
@@ -518,6 +536,7 @@ describe('a repository', () => {
     backend.repositoryFiles.set(QWEN.repository, {
       availableMemory: 1_000_000_000,
       files: [SMALL, quantized, LARGE],
+      suggestion: { kind: 'not_known' },
       setAside: [],
     })
     renderApp()
@@ -546,6 +565,58 @@ describe('a repository', () => {
     expect(fileRow(SMALL.name).textContent).not.toContain(en.models.notJudged)
     expect(fileRow(UNREAD_FILE.name).textContent).toContain(en.models.notJudged)
     expect(button(en.models.downloadNamed(UNREAD_FILE.name))).toBeDefined()
+  })
+
+  it('says how much of its precision each file keeps', async () => {
+    const unnamed = fileChoice('qwen.gguf', 500_000_000)
+    listing({ files: [COARSE, SMALL, unnamed, MEDIUM, LARGE] })
+    renderApp()
+    await openRepository()
+
+    const { quality } = en.models
+    expect(fileRow(COARSE.name).textContent).toContain(quality.coarse)
+    expect(fileRow(COARSE.name).textContent).toContain(en.models.warnings.coarse_quantization)
+    expect(fileRow(SMALL.name).textContent).toContain(quality.balanced)
+    expect(fileRow(MEDIUM.name).textContent).toContain(quality.fine)
+    expect(fileRow(LARGE.name).textContent).toContain(quality.unquantized)
+    for (const level of Object.values(quality)) {
+      expect(fileRow(unnamed.name).textContent).not.toContain(level)
+    }
+  })
+
+  it('marks the file suggested, and no other', async () => {
+    listing({
+      files: [COARSE, SMALL, MEDIUM],
+      suggestion: { kind: 'model', name: SMALL.name },
+    })
+    renderApp()
+    await openRepository()
+
+    expect(fileRow(SMALL.name).textContent).toContain(en.models.suggested)
+    expect(screen.getAllByText(en.models.suggested)).toHaveLength(1)
+  })
+
+  it('says that no file fits comfortably, with the memory the smallest wants', async () => {
+    listing({
+      files: [SMALL, MEDIUM],
+      suggestion: { kind: 'none_fits', wantedMemory: 1_500_000_000 },
+    })
+    renderApp()
+    await openRepository()
+
+    expect(screen.queryByText(en.models.suggested)).toBeNull()
+    expect(plain(document.body.textContent)).toContain(plain(en.models.noneFits('1.5 GB', '1 GB')))
+    // They can still be downloaded.
+    expect(button(en.models.downloadNamed(SMALL.name))).toBeDefined()
+  })
+
+  it('suggests nothing when nothing can be said', async () => {
+    listing({ files: [SMALL], suggestion: { kind: 'not_known' } })
+    renderApp()
+    await openRepository()
+
+    expect(screen.queryByText(en.models.suggested)).toBeNull()
+    expect(plain(document.body.textContent)).not.toContain('comfortably')
   })
 
   it('groups the files LibrIA cannot use, each with its reason and no download', async () => {
@@ -627,6 +698,7 @@ describe('a repository', () => {
     backend.repositoryFiles.set(QWEN.repository, {
       availableMemory: 1_000_000_000,
       files: [{ ...SMALL, partialBytes: 140_000_000 }],
+      suggestion: { kind: 'not_known' },
       setAside: [],
     })
     renderApp()
@@ -670,6 +742,7 @@ describe('the licence', () => {
     backend.repositoryFiles.set(QWEN_SAFETENSORS.repository, {
       availableMemory: 8_000_000_000,
       files: [thinker],
+      suggestion: { kind: 'not_known' },
       setAside: [],
     })
     renderApp()
@@ -712,13 +785,48 @@ describe('the licence', () => {
     const confirm = within(dialog).getByRole('button', { name: en.models.download })
     expect(confirm.hasAttribute('disabled')).toBe(true)
 
-    backend.finishCheck({ kind: 'usable', warnings: ['reasoning_model'] })
+    backend.finishCheck({ kind: 'usable', warnings: ['reasoning_model'] }, 'balanced')
 
     await waitFor(() => expect(confirm.hasAttribute('disabled')).toBe(false))
     expect(within(dialog).queryByRole('status')).toBeNull()
     expect(dialog.textContent).toContain(en.models.warnings.reasoning_model)
     await userEvent.click(confirm)
     expect(backend.downloadRequests.map(({ files }) => files[0].name)).toEqual([UNREAD_FILE.name])
+  })
+
+  it('corrects the name of a file finer than it says, once its header is read', async () => {
+    listing({ files: [COARSE, SMALL] })
+    renderApp()
+    await openRepository()
+
+    await userEvent.click(button(en.models.downloadNamed(COARSE.name)))
+    const dialog = screen.getByRole('alertdialog')
+    expect(dialog.textContent).toContain(en.models.quality.coarse)
+    expect(within(dialog).getByRole('status').textContent).toContain(en.models.checkingFile)
+
+    backend.finishCheck(USABLE, 'balanced')
+
+    await waitFor(() => expect(dialog.textContent).toContain(en.models.quality.balanced))
+    expect(dialog.textContent).not.toContain(en.models.warnings.coarse_quantization)
+    await userEvent.click(within(dialog).getByRole('button', { name: en.models.cancel }))
+    // The list remembers it.
+    expect(fileRow(COARSE.name).textContent).toContain(en.models.quality.balanced)
+    expect(fileRow(COARSE.name).textContent).not.toContain(en.models.quality.coarse)
+    expect(fileRow(COARSE.name).textContent).not.toContain(en.models.warnings.coarse_quantization)
+  })
+
+  it('keeps what the name says when the header tells nothing', async () => {
+    listing({ files: [COARSE, SMALL] })
+    renderApp()
+    await openRepository()
+    await userEvent.click(button(en.models.downloadNamed(COARSE.name)))
+    const dialog = screen.getByRole('alertdialog')
+
+    backend.finishCheckWithNothing()
+
+    await waitFor(() => expect(within(dialog).queryByRole('status')).toBeNull())
+    expect(dialog.textContent).toContain(en.models.quality.coarse)
+    expect(dialog.textContent).toContain(en.models.warnings.coarse_quantization)
   })
 
   it('gives way to the reason when the check shows a file LibrIA cannot use', async () => {
@@ -745,6 +853,7 @@ describe('the licence', () => {
 
   it.each([
     ['the header does not tell either', () => backend.finishCheck(NOT_JUDGED)],
+    ['the header is too long to read', () => backend.finishCheckWithNothing()],
     ['Hugging Face cannot be reached', () => backend.failCheck('offline')],
   ])('says the download will check the file when %s', async (_, end) => {
     const dialog = await askForUnreadFile()
@@ -764,6 +873,7 @@ describe('the licence', () => {
     backend.repositoryFiles.set(QWEN_SAFETENSORS.repository, {
       availableMemory: 8_000_000_000,
       files: [WEIGHTS],
+      suggestion: { kind: 'not_known' },
       setAside: [],
     })
     renderApp()

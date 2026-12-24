@@ -78,6 +78,9 @@ describe('warningTexts', () => {
       en.models.warnings.coarse_quantization,
       en.models.warnings.reasoning_model,
     ])
+    expect(warningTexts({ kind: 'usable', warnings: ['very_coarse_quantization'] })).toEqual([
+      en.models.warnings.very_coarse_quantization,
+    ])
   })
 
   it('says nothing of a model without a warning, unusable or not judged', () => {

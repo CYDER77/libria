@@ -14,7 +14,8 @@ use libria_domain::RepositoryId;
 
 use crate::error_code::code_of;
 use crate::{
-    DownloadRequestView, ErrorCode, FormatView, RepositoryFilesView, SearchPageView, VerdictView,
+    CheckedFileView, DownloadRequestView, ErrorCode, FormatView, QualityView, RepositoryFilesView,
+    SearchPageView,
 };
 
 /// How many repositories a page of results holds: a screenful, give or
@@ -124,19 +125,23 @@ impl Catalogue {
         Ok(RepositoryFilesView::from(&files))
     }
 
-    /// Whether LibrIA can run `file`, which the listing could not judge, by
-    /// the first bytes of the file itself: a few megabytes read from the
-    /// catalogue. Still not judged when they do not tell either.
-    pub fn check_file(&self, file: &DownloadRequestView) -> Result<VerdictView, ErrorCode> {
+    /// What the first bytes of `file` itself tell of it, a few megabytes read
+    /// from the catalogue: whether LibrIA can run it, and how much of the
+    /// model's precision it keeps. `None` when they tell nothing.
+    pub fn check_file(
+        &self,
+        file: &DownloadRequestView,
+    ) -> Result<Option<CheckedFileView>, ErrorCode> {
         let judge = FileJudge {
             engine: self.engines.gguf.as_ref(),
             memory: self.memory.as_ref(),
         };
-        let verdict = use_cases::check_remote_file(self.catalog.as_ref(), &judge, &file.package()?)
+        let judged = use_cases::check_remote_file(self.catalog.as_ref(), &judge, &file.package()?)
             .map_err(code_of)?;
-        Ok(verdict
-            .as_ref()
-            .map_or(VerdictView::NotJudged, VerdictView::from))
+        Ok(judged.map(|judged| CheckedFileView {
+            verdict: (&judged.verdict).into(),
+            quality: judged.quality.map(QualityView::from),
+        }))
     }
 }
 
@@ -149,11 +154,11 @@ mod tests {
     use libria_application::ports::CatalogError;
     use libria_domain::{
         CatalogTemplate, ChatTemplate, EngineAbilities, FileHeader, FormatFacts, HeaderFacts,
-        ModelFile, ModelFormat, RemoteFile, RemoteModel, RepositoryFacts, Sha256,
+        ModelFile, ModelFormat, RemoteFile, RemoteModel, RepositoryFacts, Sha256, WeightsSize,
     };
 
     use super::*;
-    use crate::views::{MemoryFitView, PackageFileView, RemoteModelView, WarningView};
+    use crate::views::{MemoryFitView, PackageFileView, RemoteModelView, VerdictView, WarningView};
 
     /// Engines that run Qwen 2, in both formats.
     fn engines() -> Engines {
@@ -464,21 +469,43 @@ mod tests {
             tensor_types: vec![142],
             ..gguf_chat_header()
         };
+        let coarse = HeaderFacts {
+            // 2.5 bits per weight.
+            layer_weights: WeightsSize {
+                count: 16,
+                bytes: 5,
+            },
+            ..gguf_chat_header()
+        };
+        let checked = |verdict, quality| Some(CheckedFileView { verdict, quality });
         let cases = [
-            (Some(gguf_chat_header()), USABLE),
+            (Some(gguf_chat_header()), checked(USABLE, None)),
             (
                 Some(unreadable),
-                unusable(ErrorCode::UnsupportedQuantization, Some("142")),
+                checked(
+                    unusable(ErrorCode::UnsupportedQuantization, Some("142")),
+                    None,
+                ),
             ),
-            (None, VerdictView::NotJudged),
+            (
+                Some(coarse),
+                checked(
+                    VerdictView::Usable {
+                        warnings: vec![WarningView::CoarseQuantization],
+                    },
+                    Some(QualityView::Coarse),
+                ),
+            ),
+            // Too long to read: what the listing said stands.
+            (None, None),
         ];
 
         for (header, expected) in cases {
             let catalogue = catalogue_with_header(header.clone());
 
-            let verdict = catalogue.check_file(&request(FormatView::Gguf, "model.gguf"));
+            let checked = catalogue.check_file(&request(FormatView::Gguf, "model.gguf"));
 
-            assert_eq!(verdict, Ok(expected), "{header:?}");
+            assert_eq!(checked, Ok(expected), "{header:?}");
         }
     }
 
@@ -490,9 +517,9 @@ mod tests {
             FakeModelDownloader::default(),
         );
 
-        let verdict = catalogue.check_file(&request(FormatView::Safetensors, "model.safetensors"));
+        let checked = catalogue.check_file(&request(FormatView::Safetensors, "model.safetensors"));
 
-        assert_eq!(verdict, Ok(VerdictView::NotJudged));
+        assert_eq!(checked, Ok(None));
     }
 
     #[test]

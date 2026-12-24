@@ -27,7 +27,12 @@ const REASONS: [(&str, &str); 11] = [
 ];
 
 /// The warnings, in the order they are given: code and name.
-const WARNINGS: [(Warning, &str, &str); 3] = [
+const WARNINGS: [(Warning, &str, &str); 4] = [
+    (
+        Warning::VeryCoarseQuantization,
+        "very_coarse_quantization",
+        "Very coarse quantization",
+    ),
     (
         Warning::CoarseQuantization,
         "coarse_quantization",
@@ -330,8 +335,9 @@ fn method(deep: bool) -> Vec<String> {
             "- Facts: the hub's API (each repository's files and their sizes, its details:",
             "  `gguf`, `config`, `safetensors`, `gated`), and one header per GGUF repository:",
             "  the first megabytes of its best file, as the app reads them before a download",
-            "  the hub says too little of, and during every one. No header is read for a",
-            "  gated repository, a split model or a companion, already refused.",
+            "  the hub says too little of, and during every one; one per part of a split model.",
+            "  No header is read for a gated repository, a companion or a model without all its",
+            "  parts, already refused.",
         ]
     } else {
         &[
@@ -803,6 +809,7 @@ mod tests {
 
         assert!(!deep.contains("no weights and no file header"));
         assert!(deep.contains("one header per GGUF repository"));
+        assert!(deep.contains("one per part of a split model"));
     }
 
     #[test]

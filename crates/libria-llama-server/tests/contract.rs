@@ -124,6 +124,7 @@ mod description {
                 architecture: Some(architecture.to_owned()),
                 chat_template: TemplateFact::Accepted { reasoning: false },
                 tensor_types: None,
+                quality: None,
                 quantization_method: None,
                 gated: false,
                 conversation: ConversationMemory::default(),

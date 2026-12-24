@@ -169,7 +169,29 @@ export type Verdict =
  * compressed that it may answer poorly, it reasons before it answers, or
  * the memory free now is short for it. Mirrors `WarningView`.
  */
-export type ModelWarning = 'coarse_quantization' | 'reasoning_model' | 'tight_memory'
+export type ModelWarning =
+  | 'very_coarse_quantization'
+  | 'coarse_quantization'
+  | 'reasoning_model'
+  | 'tight_memory'
+
+/**
+ * How much of a model's precision its weights keep, the coarsest first:
+ * less than 2 bits each, little more than 2, about 3 or 4, 5 or more, 16 or
+ * 32. Mirrors `QualityView`.
+ */
+export type Quality = 'very_coarse' | 'coarse' | 'balanced' | 'fine' | 'unquantized'
+
+/**
+ * What the header of a file tells, read before its download. Mirrors
+ * `CheckedFileView`.
+ */
+export interface CheckedFile {
+  /** Whether LibrIA can run it. */
+  verdict: Verdict
+  /** By the bits its weights really take; null when nothing tells. */
+  quality: Quality | null
+}
 
 /** The codes of the reasons why a model cannot be run, among the error codes. */
 export type ReasonCode = Extract<
@@ -235,10 +257,12 @@ export interface FileChoice {
   sizeBytes: number
   /** Its quantization as a GGUF file's name says ("Q4_K_M"), if it says one. */
   quantization: string | null
-  /** Whether its weights are kept at 16 or 32 bits each, as a safetensors model's are. */
-  unquantized: boolean
+  /** How much of the model's precision its weights keep, as its name says; null when it does not. */
+  quality: Quality | null
   /** Whether LibrIA can run it, as far as the catalogue tells. */
   verdict: Verdict
+  /** Whether its header may tell more, and is to be read before a download. */
+  worthChecking: boolean
   /** Null when the system did not say how much memory it has. */
   memoryFit: MemoryFit | null
   /** The memory it likely needs once loaded. */
@@ -249,12 +273,23 @@ export interface FileChoice {
   files: PackageFile[]
 }
 
+/**
+ * Which model of a repository to choose: the one named; none, as the
+ * smallest would want `wantedMemory` bytes free to leave the other programs
+ * their share; or nothing can be said. Mirrors `SuggestionView`.
+ */
+export type Suggestion =
+  | { kind: 'model'; name: string }
+  | { kind: 'none_fits'; wantedMemory: number }
+  | { kind: 'not_known' }
+
 /** The models of a repository. Mirrors `RepositoryFilesView`. */
 export interface RepositoryFiles {
   /** The memory the computer had to spare, which the hints are for. */
   availableMemory: number | null
   /** Smallest first. */
   files: FileChoice[]
+  suggestion: Suggestion
   /** What looks like a model and cannot be downloaded as one, smallest first. */
   setAside: SetAsideFile[]
 }
@@ -592,10 +627,11 @@ export function listModelFiles(repository: string): Promise<RepositoryFiles> {
 }
 
 /**
- * Whether LibrIA can run `file`, by its first bytes, read on Hugging Face:
- * for the one the user is about to download, when its listing did not tell.
+ * What the first bytes of `file`, read on Hugging Face, tell of it, or null
+ * when they tell nothing: for the one the user is about to download, when
+ * it is worth checking.
  */
-export function checkModelFile(file: DownloadRequest): Promise<Verdict> {
+export function checkModelFile(file: DownloadRequest): Promise<CheckedFile | null> {
   return invoke('check_model_file', { file })
 }
 

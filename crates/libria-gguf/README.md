@@ -11,8 +11,8 @@ downloaded and ranges asked of a server.
 
 - `HeaderReading::Facts`: what the header says, the domain's `HeaderFacts`
   (what the file is: a model, a companion of one or part of one; its
-  architecture; whether it holds layers; its tensors' types; the least a
-  whole file takes; the memory each token of a conversation takes, and how
+  architecture; whether it holds layers; its tensors' types; how many weights
+  its layers hold, and their bytes; the least a whole file takes; the memory each token of a conversation takes, and how
   many it was trained to read; the sampling it recommends; its chat
   template). `HeaderFacts::refusal` then tells whether an engine can chat
   with it, and `HeaderFacts::memory_shortage` whether it can fit.
@@ -34,6 +34,9 @@ or 5 steps and 28 to 94 ms in a development build.
 A tensor's type is given by its number: which ones an engine knows, and how
 many bytes they take, is the engine's to say. So the least a whole file takes
 is where its last tensor starts: a file cut inside that tensor cannot be told.
+The bytes of every other tensor are those before the next one starts, so the
+layers' real bits per weight are known without any table of types: only the
+last tensor of the file is left out.
 
 `read_conversation(prefix)` answers from the first kilobytes alone, for a
 caller that will not read the whole header: what a token of a conversation

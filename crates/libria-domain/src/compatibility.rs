@@ -1,6 +1,6 @@
 use crate::{
     Candidate, CandidateForm, ConversationMemory, HeaderFacts, MemoryFit, MissingFact, ModelFormat,
-    Quantization, Reason, Verdict, Warning, estimate_memory_fit,
+    Quality, Reason, Verdict, Warning, estimate_memory_fit,
 };
 
 /// What the engine of one format can run, as plain data its adapter
@@ -82,6 +82,10 @@ pub struct ModelFacts {
     /// until its header is read: its name's quantization then stands for
     /// them (see [`Quantization::is_known_to`]).
     pub tensor_types: Option<Vec<String>>,
+    /// How much of the model's precision its weights keep, as its header
+    /// measures it. Not known until then: what its name says stands for it
+    /// ([`Candidate::quality`]).
+    pub quality: Option<Quality>,
     /// The method its safetensors weights are compressed by, if they are.
     pub quantization_method: Option<String>,
     /// Whether its repository asks users to accept terms or to be
@@ -162,6 +166,7 @@ pub fn judge_header(
         architecture: header.architecture.clone(),
         // The header gives their numbers, which `refusal` checked.
         tensor_types: Some(Vec::new()),
+        quality: header.layer_weights.quality(),
         conversation: header.conversation,
         ..facts.clone()
     };
@@ -282,17 +287,21 @@ fn memory_fit(facts: &ModelFacts) -> Option<MemoryFit> {
 /// What the user should know before running the model, which passed
 /// every check.
 fn warnings(facts: &ModelFacts) -> Vec<Warning> {
-    let coarse = facts
-        .candidate
-        .quantization()
-        .is_some_and(Quantization::is_coarse);
+    let quality = facts.quality.or_else(|| facts.candidate.quality());
     let reasoning = matches!(
         facts.chat_template,
         TemplateFact::Accepted { reasoning: true }
     );
     let tight = memory_fit(facts).is_some_and(|fit| fit != MemoryFit::Fits);
     [
-        (coarse, Warning::CoarseQuantization),
+        (
+            quality == Some(Quality::VeryCoarse),
+            Warning::VeryCoarseQuantization,
+        ),
+        (
+            quality == Some(Quality::Coarse),
+            Warning::CoarseQuantization,
+        ),
         (reasoning, Warning::ReasoningModel),
         (tight, Warning::TightMemory),
     ]
@@ -304,7 +313,7 @@ fn warnings(facts: &ModelFacts) -> Vec<Warning> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ChatTemplate, MemoryShortage, ModelFile, Sha256};
+    use crate::{ChatTemplate, MemoryShortage, ModelFile, Sha256, WeightsSize};
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -357,6 +366,7 @@ mod tests {
             architecture: Some("qwen2".to_owned()),
             chat_template: TemplateFact::Accepted { reasoning: false },
             tensor_types: None,
+            quality: None,
             quantization_method: None,
             gated: false,
             conversation: ConversationMemory::default(),
@@ -619,6 +629,7 @@ mod tests {
             architecture: Some("qwen2".to_owned()),
             holds_layers: true,
             tensor_types: vec![12],
+            layer_weights: WeightsSize::default(),
             least_file_bytes: 1_000,
             conversation: ConversationMemory::default(),
             recommended_sampling: Vec::new(),
@@ -839,10 +850,54 @@ mod tests {
         assert_eq!(
             judge(&warned, &llama()),
             Verdict::UsableWithWarnings(vec![
-                Warning::CoarseQuantization,
+                Warning::VeryCoarseQuantization,
                 Warning::ReasoningModel,
                 Warning::TightMemory,
             ])
+        );
+    }
+
+    #[test]
+    fn the_name_of_a_file_warns_of_coarse_weights_until_its_header_is_read() {
+        let named = |name: &str| ModelFacts {
+            candidate: candidate(name, 4 * GIB),
+            tensor_types: Some(strings(&["Q4_K"])),
+            ..qwen()
+        };
+        // Eight hundred million weights of `hundredths` of a bit each.
+        let of_bits = |hundredths: u64| HeaderFacts {
+            layer_weights: WeightsSize {
+                count: 800_000_000,
+                bytes: hundredths * 1_000_000,
+            },
+            ..qwen_header()
+        };
+        let two_bits = named("Qwen3.8-27B-UD-Q2_K_XL.gguf");
+        let one_bit = named("Inkling-2-Mini-UD-IQ1_S.gguf");
+        let unnamed = named("qwen.gguf");
+        let warned = |warning| Verdict::UsableWithWarnings(vec![warning]);
+
+        assert_eq!(
+            judge(&two_bits, &llama()),
+            warned(Warning::CoarseQuantization)
+        );
+        assert_eq!(
+            judge(&one_bit, &llama()),
+            warned(Warning::VeryCoarseQuantization)
+        );
+        assert_eq!(once_read(&two_bits, of_bits(284)), Verdict::Usable);
+        assert_eq!(
+            once_read(&one_bit, of_bits(231)),
+            warned(Warning::CoarseQuantization)
+        );
+        assert_eq!(
+            once_read(&unnamed, of_bits(171)),
+            warned(Warning::VeryCoarseQuantization)
+        );
+        // A header that tells no size leaves the name's word.
+        assert_eq!(
+            once_read(&two_bits, qwen_header()),
+            warned(Warning::CoarseQuantization)
         );
     }
 }

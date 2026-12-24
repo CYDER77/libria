@@ -7,6 +7,7 @@
 // downloads, one at a time, which move on only when the test says.
 
 import type {
+  CheckedFile,
   ContextUse,
   ConversationSummary,
   ConversationView,
@@ -27,6 +28,7 @@ import type {
   ModelSettings,
   Offer,
   PackageFile,
+  Quality,
   Reason,
   ReasonCode,
   RemoteModelView,
@@ -169,8 +171,9 @@ export function fileChoice(
     format: 'gguf',
     sizeBytes,
     quantization: null,
-    unquantized: false,
+    quality: null,
     verdict: USABLE,
+    worthChecking: false,
     memoryFit: 'fits',
     memoryNeeded: Math.round(sizeBytes * 1.2),
     partialBytes: 0,
@@ -203,8 +206,9 @@ export function safetensorsChoice(
     format: 'safetensors',
     sizeBytes: files.reduce((total, file) => total + file.sizeBytes, 0),
     quantization: null,
-    unquantized: true,
+    quality: 'unquantized',
     verdict: USABLE,
+    worthChecking: false,
     memoryFit: 'fits',
     memoryNeeded: Math.round(weightsBytes * 1.2),
     partialBytes: 0,
@@ -364,7 +368,7 @@ export class FakeBackend implements Backend {
   readonly cancels: string[] = []
 
   #load: Pending<LoadedModel> | null = null
-  #check: Pending<Verdict> | null = null
+  #check: Pending<CheckedFile | null> | null = null
   #replies: PendingReply[] = []
   #listeners = new Set<(change: GenerationStateChange) => void>()
   #contextListeners = new Set<(used: ContextUse) => void>()
@@ -506,16 +510,22 @@ export class FakeBackend implements Backend {
     return Promise.resolve(structuredClone(listed))
   }
 
-  checkModelFile(file: DownloadRequest): Promise<Verdict> {
+  checkModelFile(file: DownloadRequest): Promise<CheckedFile | null> {
     this.checks.push(file)
-    const { promise, control } = pending<Verdict>()
+    const { promise, control } = pending<CheckedFile | null>()
     this.#check = control
     return promise
   }
 
-  /** Ends the pending check of a file with `verdict`. */
-  finishCheck(verdict: Verdict): void {
-    this.#check?.resolve(verdict)
+  /** Ends the pending check of a file, whose header gives `verdict` and `quality`. */
+  finishCheck(verdict: Verdict, quality: Quality | null = null): void {
+    this.#check?.resolve({ verdict, quality })
+    this.#check = null
+  }
+
+  /** Ends the pending check of a file whose header is too long to read. */
+  finishCheckWithNothing(): void {
+    this.#check?.resolve(null)
     this.#check = null
   }
 

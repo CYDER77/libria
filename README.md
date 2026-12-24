@@ -251,8 +251,8 @@ The code follows a hexagonal (ports and adapters) architecture:
   and what the engines can run.
 - `crates/libria-application`: use cases (load a model; create, list,
   open, rename and delete a conversation; send a message and stream the
-  reply, have a reply that was cut go on, choose whether the model
-  thinks; search the model catalogue, list a repository's files, download
+  reply, have a reply that was cut go on, ask again for one that brought
+  no answer, choose whether the model thinks; search the model catalogue, list a repository's files, download
   a model file, keep and restore the downloads, import and remove a
   model on disk, reconcile the library with the disk, delete abandoned
   downloads), the generation queue that lets several conversations

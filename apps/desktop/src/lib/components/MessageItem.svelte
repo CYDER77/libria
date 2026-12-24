@@ -2,7 +2,7 @@
   One message of the conversation: who wrote it, in the left margin, and
   its text. The user's text is shown as written; the model's is Markdown,
   under its reasoning. A reply cut by a limit names it, and the last one
-  offers a way to go on.
+  offers a way to go on; a last message without an answer, to try again.
 -->
 <script lang="ts">
   import type { ChatMessage } from '../chat/session.svelte'
@@ -21,10 +21,16 @@
     canEndReasoning?: boolean
     /** Whether the model can go on now with a reply cut by its length. */
     canContinue?: boolean
+    /** Whether this message, the last one, got no answer. */
+    unanswered?: boolean
+    /** Whether the model can be asked again now for that answer. */
+    canRetry?: boolean
     /** Asks the model, still thinking, for its answer. */
     onEndReasoning: () => void
     /** Has the model go on with this reply. */
     onContinue: () => void
+    /** Asks the model again for the answer this message did not get. */
+    onRetry: () => void
     /** Starts a new conversation. */
     onNewConversation: () => void
     /** Opens a web link in the user's browser. */
@@ -39,8 +45,11 @@
     last = false,
     canEndReasoning = false,
     canContinue = false,
+    unanswered = false,
+    canRetry = false,
     onEndReasoning,
     onContinue,
+    onRetry,
     onNewConversation,
     onOpenLink,
     onCopy,
@@ -62,6 +71,10 @@
     return new Intl.NumberFormat(i18n.locale).format(tokens)
   }
 </script>
+
+{#snippet retry()}
+  <button type="button" disabled={!canRetry} onclick={onRetry}>{i18n.m.chat.retry}</button>
+{/snippet}
 
 <li class="turn" class:from-user={fromUser}>
   <div class="who">{fromUser ? i18n.m.chat.you : i18n.m.chat.assistant}</div>
@@ -94,6 +107,7 @@
         <div class="cut">
           {#if interruption.kind === 'stopped'}
             <p>{i18n.m.chat.interrupted}</p>
+            {#if unanswered}{@render retry()}{/if}
           {:else if interruption.kind === 'max_tokens'}
             <p>{i18n.m.chat.cutByLength(count(interruption.tokens))}</p>
             {#if last}
@@ -111,6 +125,12 @@
       {/if}
     {/if}
   </div>
+  {#if fromUser && unanswered}
+    <div class="cut below">
+      <p>{i18n.m.chat.noReply}</p>
+      {@render retry()}
+    </div>
+  {/if}
 </li>
 
 <style>
@@ -197,6 +217,11 @@
     margin-top: 0.6rem;
     color: var(--text-muted);
     font-size: 0.85rem;
+  }
+
+  /* Under the user's text, not in its box: the last column, or the only one. */
+  .below {
+    grid-column: -2 / -1;
   }
 
   .cut p {

@@ -606,6 +606,17 @@ export function continueReply(
   return invoke('continue_reply', { conversationId, onChunk: new Channel<ReplyChunk>(onChunk) })
 }
 
+/**
+ * Asks the model again for the answer the conversation's last message did
+ * not get, and calls `onChunk` with each piece of it, as `sendMessage` does.
+ */
+export function retryReply(
+  conversationId: string,
+  onChunk: (chunk: ReplyChunk) => void,
+): Promise<void> {
+  return invoke('retry_reply', { conversationId, onChunk: new Channel<ReplyChunk>(onChunk) })
+}
+
 /** Asks the conversation's reply being written to end its reasoning and answer. */
 export function endReasoning(conversationId: string): Promise<void> {
   return invoke('end_reasoning', { conversationId })
@@ -697,6 +708,7 @@ export const tauriBackend: Backend = {
   deleteConversation,
   sendMessage,
   continueReply,
+  retryReply,
   endReasoning,
   setThinking,
   stopGeneration,

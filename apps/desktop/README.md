@@ -91,6 +91,11 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
   page offers each only when `load_model` said the model obeys. A reply cut
   by its length goes on, in the same message, with `continue_reply`, which
   waits its turn like a message.
+- **Trying again.** A last message without an answer (an empty reply, an
+  engine that failed or was stopped before its first word) is asked again
+  with `retry_reply`, without being sent twice; the new reply takes the
+  place of a reasoning that led to no answer. The page offers it under that
+  message, after a restart too.
 - **The catalogue** (`Catalogue`, in `catalogue.rs`) searches Hugging
   Face and lists a repository's files on Tauri's thread pool for
   blocking work, never on the coordinator: the network may take seconds.
@@ -212,6 +217,7 @@ of the model's main file in it.
 | `delete_conversation` | `conversationId`                                      | nothing                         |
 | `send_message`        | `conversationId`, `text`: string, `onChunk`: Channel  | nothing, once the reply ends    |
 | `continue_reply`      | `conversationId`, `onChunk`: Channel                  | nothing, once the reply ends    |
+| `retry_reply`         | `conversationId`, `onChunk`: Channel                  | nothing, once the reply ends    |
 | `end_reasoning`       | `conversationId`                                      | nothing, at once                |
 | `set_thinking`        | `conversationId`, `thinking`: boolean                 | nothing                         |
 | `stop_generation`     | `conversationId`                                      | nothing, at once                |

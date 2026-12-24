@@ -10,13 +10,15 @@
   interface Props {
     /** The failure to show. */
     failure: Failure
+    /** Whether the model was told not to think, which an empty reply may come from. */
+    thinkingOff?: boolean
     /** Called when the user closes the banner. */
     onDismiss: () => void
     /** Puts text on the clipboard. */
     onCopy: (text: string) => Promise<void>
   }
 
-  let { failure, onDismiss, onCopy }: Props = $props()
+  let { failure, thinkingOff = false, onDismiss, onCopy }: Props = $props()
 
   /** How long the copy button shows its outcome before reading "Copy" again. */
   const FEEDBACK_MS = 1500
@@ -36,7 +38,7 @@
 
 <div class="banner" role="alert">
   <div class="what">
-    <p>{errorMessage(failure)}</p>
+    <p>{errorMessage(failure, { thinkingOff })}</p>
     <!-- Another failure's details are folded again. -->
     {#key failure}
       {#if failure.details !== null}

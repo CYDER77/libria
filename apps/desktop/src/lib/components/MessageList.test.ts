@@ -25,6 +25,7 @@ const callbacks = {
   onEndReasoning: vi.fn(),
   onContinue: vi.fn(),
   onNewConversation: vi.fn(),
+  onRetry: vi.fn(),
 }
 
 // jsdom computes no layout: the list's sizes are played by hand, and each
@@ -267,5 +268,57 @@ describe('a reply cut before its end', () => {
     expect(screen.getByText(en.chat.cutByLength('2,048'))).toBeDefined()
     expect(screen.getByText(en.chat.interrupted)).toBeDefined()
     expect(screen.queryByRole('button')).toBeNull()
+  })
+})
+
+describe('a message without an answer', () => {
+  const question = message('user', 'Hello')
+  const onlyThought: ChatMessage = {
+    ...message('assistant', ''),
+    reasoning: 'Hmm',
+    interruption: { kind: 'stopped' },
+  }
+
+  it('says so, and can be tried again', async () => {
+    callbacks.onRetry.mockClear()
+    render(MessageList, {
+      props: { messages: [question], unanswered: true, canRetry: true, ...callbacks },
+    })
+
+    expect(screen.getByText(en.chat.noReply)).toBeDefined()
+    await userEvent.click(screen.getByRole('button', { name: en.chat.retry }))
+
+    expect(callbacks.onRetry).toHaveBeenCalledOnce()
+  })
+
+  it('can be tried again under what the model only thought', async () => {
+    callbacks.onRetry.mockClear()
+    render(MessageList, {
+      props: { messages: [question, onlyThought], unanswered: true, canRetry: true, ...callbacks },
+    })
+
+    expect(screen.getByText(en.chat.interrupted)).toBeDefined()
+    expect(screen.queryByText(en.chat.noReply)).toBeNull()
+    await userEvent.click(screen.getByRole('button', { name: en.chat.retry }))
+
+    expect(callbacks.onRetry).toHaveBeenCalledOnce()
+  })
+
+  it('cannot be tried again while nothing can write the reply', () => {
+    render(MessageList, {
+      props: { messages: [question], unanswered: true, canRetry: false, ...callbacks },
+    })
+
+    expect(screen.getByRole('button', { name: en.chat.retry })).toHaveProperty('disabled', true)
+  })
+
+  it('offers it for the last message only', () => {
+    const { rerender } = render(MessageList, {
+      props: { messages: [question, question], unanswered: true, canRetry: true, ...callbacks },
+    })
+    expect(screen.getAllByRole('button', { name: en.chat.retry })).toHaveLength(1)
+
+    void rerender({ messages: [question, message('assistant', 'Hi')], unanswered: false })
+    return vi.waitFor(() => expect(screen.queryByRole('button')).toBeNull())
   })
 })

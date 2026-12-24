@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use libria_domain::ConversationId;
+use libria_domain::{Conversation, ConversationId, DomainError};
 
 use crate::ApplicationError;
 use crate::ports::ReplyListener;
@@ -45,6 +45,19 @@ pub(crate) enum Turn {
     Reply,
     /// The rest of its last reply, which its length had cut.
     Continuation,
+    /// Another try at a reply that brought no answer.
+    Retry,
+}
+
+impl Turn {
+    /// Starts this turn in `conversation`, whose rules may refuse it.
+    pub(crate) fn start(self, conversation: &mut Conversation) -> Result<(), DomainError> {
+        match self {
+            Self::Reply => conversation.start_reply(),
+            Self::Continuation => conversation.continue_reply(),
+            Self::Retry => conversation.retry_reply(),
+        }
+    }
 }
 
 /// Asks a reply being written to stop, or its reasoning alone to end.

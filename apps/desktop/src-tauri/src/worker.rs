@@ -128,6 +128,10 @@ enum Request {
         id: ConversationId,
         waiter: Waiter,
     },
+    RetryReply {
+        id: ConversationId,
+        waiter: Waiter,
+    },
     EndReasoning {
         id: ConversationId,
         answer: Answer<()>,
@@ -456,6 +460,21 @@ impl ChatWorker {
         })
     }
 
+    /// Asks the model again for the answer the last message of the
+    /// conversation `id` did not get, in its turn and with `on_chunk` as in
+    /// [`ChatWorker::send_message`].
+    pub fn retry_reply(
+        &self,
+        id: ConversationId,
+        on_chunk: impl FnMut(ReplyPart, &str) + Send + 'static,
+    ) -> Result<(), ErrorCode> {
+        let on_chunk: ChunkSink = Box::new(on_chunk);
+        self.ask(|answer| Request::RetryReply {
+            id,
+            waiter: Waiter { on_chunk, answer },
+        })
+    }
+
     /// Asks the reply being written in the conversation `id` to end its
     /// reasoning and answer. Does nothing when none is, or when the model
     /// cannot be asked, and returns at once.
@@ -648,6 +667,9 @@ impl Coordinator {
             ),
             Request::ContinueReply { id, waiter } => {
                 use_cases::continue_reply(&mut self.queue, self.repository.as_ref(), id, waiter);
+            }
+            Request::RetryReply { id, waiter } => {
+                use_cases::retry_reply(&mut self.queue, self.repository.as_ref(), id, waiter);
             }
             Request::EndReasoning { id, answer } => {
                 self.queue.end_reasoning(id);
@@ -983,9 +1005,9 @@ mod tests {
     };
     use libria_application::queue::GenerationState;
     use libria_domain::{
-        DownloadProgress, FileHeader, GenerationParams, HeaderFacts, MemoryShortage, Message,
-        ModelDescriptor, ModelFile, ModelFormat, ModelPackage, Reason, RemoteFile, RepositoryId,
-        Sha256, Timestamp,
+        Conversation, DownloadProgress, FileHeader, GenerationParams, HeaderFacts, MemoryShortage,
+        Message, ModelDescriptor, ModelFile, ModelFormat, ModelPackage, Reason, RemoteFile,
+        RepositoryId, Sha256, Timestamp,
     };
     use libria_store::{SqliteConversationRepository, SqliteModelLibrary};
     use tempfile::TempDir;
@@ -1662,6 +1684,33 @@ mod tests {
         assert_eq!(opened.messages.len(), 2);
         let rest: String = chunks.try_iter().collect();
         assert_eq!(opened.messages[1].text, format!("{}{rest}", cut[1].text));
+    }
+
+    #[test]
+    fn a_message_without_an_answer_gets_one_without_being_sent_again() {
+        let conversation = ConversationId::from_uuid(Uuid::from_u128(7));
+        let now = Timestamp::from_unix_millis(1_000);
+        let mut unanswered = Conversation::new(conversation, now);
+        unanswered.add_user_message("Hello", now).unwrap();
+        let mut repository = FakeConversationRepository::default();
+        repository.save(&unanswered).unwrap();
+        let worker = worker_with(FakeEngine::replying(&["Hi", "!"]), repository);
+        worker.load_model(some_model_path()).unwrap();
+        let (sink, chunks) = collecting_sink();
+
+        worker.retry_reply(conversation, sink).unwrap();
+
+        assert_eq!(chunks.try_iter().collect::<String>(), "Hi!");
+        let texts = || {
+            let messages = worker.open_conversation(conversation).unwrap().messages;
+            messages.into_iter().map(|message| message.text)
+        };
+        assert_eq!(texts().collect::<Vec<_>>(), ["Hello", "Hi!"]);
+        // Answered now: the page no longer offers it.
+        assert_eq!(
+            worker.retry_reply(conversation, ignore_chunks),
+            Err(ErrorCode::Internal)
+        );
     }
 
     #[test]

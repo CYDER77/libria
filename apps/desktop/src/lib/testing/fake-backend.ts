@@ -256,8 +256,8 @@ interface PendingReply {
   /** What was streamed of it, after what the reply it goes on with held. */
   reasoning: string
   text: string
-  /** Whether it goes on with the last reply instead of adding one. */
-  continues: boolean
+  /** Whether it takes the place of the last reply instead of adding one. */
+  replaces: boolean
   control: Pending
 }
 
@@ -303,6 +303,8 @@ export class FakeBackend implements Backend {
   readonly stops: string[] = []
   /** The conversation of each reply it was asked to go on with, oldest first. */
   readonly continued: string[] = []
+  /** The conversation of each reply it was asked to try again, oldest first. */
+  readonly retried: string[] = []
   /** The conversation of each reasoning it was asked to end, oldest first. */
   readonly endedReasonings: string[] = []
   /** When set, every choice to think or not is refused with this code. */
@@ -759,7 +761,7 @@ export class FakeBackend implements Backend {
     conversation.messages.push(storedMessage('user', text))
     conversation.title ??= tidy(text)
     conversation.updatedAt = this.#now()
-    return this.#queue({ conversationId, onChunk, reasoning: '', text: '', continues: false })
+    return this.#queue({ conversationId, onChunk, reasoning: '', text: '', replaces: false })
   }
 
   /** Queues the rest of the last reply, which the worker refuses unless its length cut it. */
@@ -775,8 +777,19 @@ export class FakeBackend implements Backend {
       onChunk,
       reasoning: reasoning ?? '',
       text,
-      continues: true,
+      replaces: true,
     })
+  }
+
+  /** Queues another reply, which the worker refuses once the last message has its answer. */
+  retryReply(conversationId: string, onChunk: (chunk: ReplyChunk) => void): Promise<void> {
+    this.retried.push(conversationId)
+    const last = this.#find(conversationId)?.messages.at(-1)
+    if (last === undefined || (last.role === 'assistant' && last.text !== '')) {
+      return Promise.reject('internal')
+    }
+    const replaces = last.role === 'assistant'
+    return this.#queue({ conversationId, onChunk, reasoning: '', text: '', replaces })
   }
 
   #queue(reply: Omit<PendingReply, 'control'>): Promise<void> {
@@ -852,14 +865,14 @@ export class FakeBackend implements Backend {
     }
   }
 
-  /** Adds `reply` to `conversation`, or puts it in place of the reply it goes on with. */
+  /** Adds `reply` to `conversation`, or puts it in place of the one it goes on with or tries again. */
   #keep(
-    { reasoning, continues }: PendingReply,
+    { reasoning, replaces }: PendingReply,
     conversation: FakeConversation,
     text: string,
     interruption: Interruption | null,
   ): void {
-    if (continues) {
+    if (replaces) {
       conversation.messages.pop()
     }
     conversation.messages.push(

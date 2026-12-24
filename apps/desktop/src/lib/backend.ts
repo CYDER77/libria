@@ -91,6 +91,8 @@ export interface Backend {
   ): Promise<void>
   /** Has the model go on with the last reply, cut by its length, as `sendMessage` streams one. */
   continueReply(conversationId: string, onChunk: (chunk: ReplyChunk) => void): Promise<void>
+  /** Asks the model again for the answer it did not give, as `sendMessage` streams one. */
+  retryReply(conversationId: string, onChunk: (chunk: ReplyChunk) => void): Promise<void>
   /** Asks the reply being written to end its reasoning and answer. */
   endReasoning(conversationId: string): Promise<void>
   /** Lets the model think before its next replies in the conversation, or tells it not to. */

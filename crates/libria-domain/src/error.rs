@@ -27,6 +27,10 @@ pub enum DomainError {
     /// its length.
     #[error("the last message is not a reply that can go on")]
     NoReplyToContinue,
+    /// Another reply was asked for, but the last message has an answer
+    /// already, or there is no message.
+    #[error("no message waits for an answer")]
+    NoReplyToRetry,
     /// A system message was found among the user and assistant messages;
     /// the system prompt has a place of its own.
     #[error("a system message is among the conversation's messages")]

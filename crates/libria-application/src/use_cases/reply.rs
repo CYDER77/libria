@@ -211,10 +211,7 @@ fn record(
     if let Some(model) = &written.model {
         conversation.record_model_used(model);
     }
-    match written.turn {
-        Turn::Reply => conversation.start_reply()?,
-        Turn::Continuation => conversation.continue_reply()?,
-    }
+    written.turn.start(&mut conversation)?;
     let now = clock.now();
     let ended = end_reply(&mut conversation, written, now);
     let saved = repository.save(&conversation);
@@ -282,7 +279,7 @@ mod tests {
     use crate::fakes::{FakeClock, FakeConversationRepository, FakeEngine, FakeReplyListener};
     use crate::ports::ThinkingControls;
     use crate::queue::GenerationState;
-    use crate::use_cases::{continue_reply, submit_message};
+    use crate::use_cases::{continue_reply, retry_reply, submit_message};
 
     fn some_id() -> ConversationId {
         ConversationId::from_uuid(Uuid::from_u128(1))
@@ -884,6 +881,22 @@ mod tests {
             self.finish(reply);
             listener
         }
+
+        /// Asks the model again for the answer it did not give, and has it
+        /// written.
+        fn retry(&mut self) -> FakeReplyListener {
+            let listener = FakeReplyListener::default();
+            retry_reply(
+                &mut self.queue,
+                &self.repository,
+                some_id(),
+                listener.clone(),
+            );
+            let job = self.start_with(GenerationParams::default());
+            let reply = self.write(job);
+            self.finish(reply);
+            listener
+        }
     }
 
     #[test]
@@ -998,6 +1011,34 @@ mod tests {
             setup.stored().messages()[1],
             Message::reply(thought("Hmm", ""), Some(Interruption::Stopped)).unwrap()
         );
+    }
+
+    #[test]
+    fn an_empty_reply_tried_again_reads_the_message_once_and_answers_it() {
+        let mut setup = Setup::new(FakeEngine::default());
+        let empty = setup.send("Hello");
+
+        setup.engine = FakeEngine::replying(&["Hi", "!"]);
+        let listener = setup.retry();
+
+        assert_eq!(empty.end(), Some(Err(ApplicationError::EmptyReply)));
+        assert_eq!(listener.chunks(), ["Hi", "!"]);
+        assert_eq!(listener.end(), Some(Ok(())));
+        assert_eq!(setup.engine.generate_calls()[0].messages, [user("Hello")]);
+        assert_eq!(setup.stored().messages(), [user("Hello"), assistant("Hi!")]);
+    }
+
+    #[test]
+    fn a_reasoning_without_an_answer_is_neither_read_nor_kept_once_tried_again() {
+        let engine = FakeEngine::default().thinking(&["Hmm"], ThinkingControls::default());
+        let mut setup = Setup::new(engine);
+        setup.send("Hello");
+
+        setup.engine = FakeEngine::replying(&["Hi!"]);
+        setup.retry();
+
+        assert_eq!(setup.engine.generate_calls()[0].messages, [user("Hello")]);
+        assert_eq!(setup.stored().messages(), [user("Hello"), assistant("Hi!")]);
     }
 
     #[test]

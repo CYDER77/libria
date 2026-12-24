@@ -82,6 +82,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A reply cut by a limit says which: its length (2,048 tokens), with a
   button to go on in the same message, or a full context window, with a
   button to start a new conversation. Both used to look finished.
+- A message that got no answer (the model stopped before its first word,
+  failed, or only thought) says so, with a button to try again: the message
+  is not sent twice, and the button is still there after a restart. The
+  error of an empty reply says what to do, and advises to turn the reasoning
+  on when it is off: heavily compressed models often write nothing without
+  it.
 - The conversations' file gains a migration: a reply's reasoning, why it was
   cut, and each conversation's choice to let the model think. The reasoning
   of older replies, kept between `<think>` tags, moves out of their text.
@@ -118,12 +124,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reply ended (`StopReason`); each chunk comes with its part of the reply
   (`ReplyPart`), to `ReplyListener` too, and is answered by what to do next
   (`NextStep`). The port gains `thinking_controls`. New use cases:
-  `continue_reply` and `set_thinking`; new `GenerationQueue::end_reasoning`.
+  `continue_reply`, `retry_reply` and `set_thinking`; new
+  `GenerationQueue::end_reasoning`.
 - In the desktop app: `load_model` resolves with what can be asked of the
   model's thinking, `create_conversation` takes the choice to think, a
   message has a `reasoning` and an `interruption` in place of
   `interrupted`, and a chunk of a reply is `{ part, text }`. New commands:
-  `continue_reply`, `end_reasoning` and `set_thinking`.
+  `continue_reply`, `retry_reply`, `end_reasoning` and `set_thinking`.
 - In `libria-domain`: the temperature and the top-p of `GenerationParams`
   are optional, and left out by default, so that an engine can apply what
   the model recommends. `libria-candle` cannot tell, and keeps 0.8 and

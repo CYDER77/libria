@@ -22,10 +22,16 @@
     canEndReasoning?: boolean
     /** Whether the model can go on now with the last reply, cut by its length. */
     canContinue?: boolean
+    /** Whether the last message got no answer, and none is on its way. */
+    unanswered?: boolean
+    /** Whether the model can be asked again now for that answer. */
+    canRetry?: boolean
     /** Asks the model, still thinking, for its answer. */
     onEndReasoning: () => void
     /** Has the model go on with the last reply. */
     onContinue: () => void
+    /** Asks the model again for the answer the last message did not get. */
+    onRetry: () => void
     /** Starts a new conversation. */
     onNewConversation: () => void
     /** Opens a web link in the user's browser. */
@@ -40,8 +46,11 @@
     waiting = false,
     canEndReasoning = false,
     canContinue = false,
+    unanswered = false,
+    canRetry = false,
     onEndReasoning,
     onContinue,
+    onRetry,
     onNewConversation,
     onOpenLink,
     onCopy,
@@ -82,8 +91,11 @@
         last={index === messages.length - 1}
         {canEndReasoning}
         {canContinue}
+        unanswered={unanswered && index === messages.length - 1}
+        {canRetry}
         {onEndReasoning}
         {onContinue}
+        {onRetry}
         {onNewConversation}
         {onOpenLink}
         {onCopy}

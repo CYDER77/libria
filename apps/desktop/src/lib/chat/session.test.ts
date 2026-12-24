@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import type { MessageView } from '../api'
 import { readStored } from '../storage'
 import {
   CONVERSATION_ID,
@@ -545,6 +546,117 @@ describe('a reply cut by a limit', () => {
       expect(session.canContinue).toBe(false)
     },
   )
+})
+
+describe('a message without an answer', () => {
+  const question = storedMessage('user', 'Bonjour')
+  const onlyThought = storedMessage('assistant', '', {
+    reasoning: 'Hmm',
+    interruption: { kind: 'stopped' },
+  })
+
+  async function open(...messages: MessageView[]): Promise<string> {
+    const id = backend.addConversation({ messages })
+    await session.openConversation(id)
+    return id
+  }
+
+  it('can be tried again after an empty reply, without being sent twice', async () => {
+    await loadAModel()
+    const { sending } = await startSending('Bonjour')
+    expect(session.unanswered).toBe(false)
+    backend.failReply('empty_reply')
+    await sending
+    expect(session.unanswered).toBe(true)
+    expect(session.canRetry).toBe(true)
+
+    const retrying = session.retryReply()
+    await flush()
+    expect(backend.retried).toEqual([CONVERSATION_ID])
+    expect(session.error).toBeNull()
+    expect(session.unanswered).toBe(false)
+    expect(session.messages.at(-1)).toMatchObject({ role: 'assistant', streaming: true })
+
+    backend.emit('Salut')
+    backend.finishReply()
+    await retrying
+    expect(session.messages.map(({ text }) => text)).toEqual(['Bonjour', 'Salut'])
+    expect(session.unanswered).toBe(false)
+    expect(backend.sent).toHaveLength(1)
+  })
+
+  it('gets its new reply in place of a reasoning without an answer', async () => {
+    await loadAModel()
+    await open(question, onlyThought)
+
+    const retrying = session.retryReply()
+    await flush()
+
+    expect(session.messages).toHaveLength(2)
+    expect(session.messages.at(-1)).toMatchObject({ reasoning: null, streaming: true })
+    backend.emit('Salut')
+    backend.finishReply()
+    await retrying
+    expect(session.messages.map(({ text }) => text)).toEqual(['Bonjour', 'Salut'])
+  })
+
+  it('stays as it was when the model writes nothing again', async () => {
+    await loadAModel()
+    await open(question, onlyThought)
+
+    const retrying = session.retryReply()
+    await flush()
+    backend.failReply('empty_reply')
+    await retrying
+
+    expect(session.error).toBe('empty_reply')
+    expect(session.messages.at(-1)).toMatchObject({ reasoning: 'Hmm', streaming: false })
+    expect(session.canRetry).toBe(true)
+  })
+
+  it('is known as such without a model, which cannot try again', async () => {
+    await open(question)
+
+    expect(session.unanswered).toBe(true)
+    expect(session.canRetry).toBe(false)
+    await session.retryReply()
+
+    expect(backend.retried).toEqual([])
+  })
+
+  it.each([
+    ['an answer', storedMessage('assistant', 'Salut')],
+    [
+      'the start of one',
+      storedMessage('assistant', 'Sal', { interruption: { kind: 'stopped' } }),
+    ],
+    [
+      'a reasoning that can go on',
+      { ...onlyThought, interruption: { kind: 'max_tokens' as const, tokens: 2_048 } },
+    ],
+    [
+      'a reasoning that filled the context window',
+      { ...onlyThought, interruption: { kind: 'full_context' as const, tokens: 4_096 } },
+    ],
+  ])('is not one that got %s', async (_, reply) => {
+    await loadAModel()
+    await open(question, reply)
+
+    expect(session.unanswered).toBe(false)
+    expect(session.canRetry).toBe(false)
+  })
+
+  it('is not one whose reply is on its way, nor is an empty conversation', async () => {
+    await loadAModel()
+    expect(session.unanswered).toBe(false)
+
+    const id = backend.addConversation({ messages: [question] })
+    backend.changeState(id, 'generating')
+    await session.start()
+    await session.openConversation(id)
+
+    expect(session.unanswered).toBe(false)
+  })
 })
 
 describe('when the worker cannot answer', () => {

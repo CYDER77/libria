@@ -164,6 +164,26 @@ export class ChatSession {
     return this.canSend && this.#shown.messages.at(-1)?.interruption?.kind === 'max_tokens'
   }
 
+  /**
+   * Whether the last message on screen got no answer, and none is on its
+   * way: it is the user's, or all the model wrote is what it thought.
+   */
+  get unanswered(): boolean {
+    const last = this.#shown.messages.at(-1)
+    if (last === undefined || this.replying) {
+      return false
+    }
+    // A reasoning cut by a limit has a way to go on of its own.
+    return (
+      last.role === 'user' || (last.text.trim() === '' && last.interruption?.kind === 'stopped')
+    )
+  }
+
+  /** Whether the model can be asked again now for the answer it did not give. */
+  get canRetry(): boolean {
+    return this.canSend && this.unanswered
+  }
+
   /** What can be asked of the thinking of the model loaded; null without one. */
   get #controls(): ThinkingControls | null {
     return this.#model.status === 'ready' ? this.#model.thinking : null
@@ -347,6 +367,26 @@ export class ChatSession {
     reply.streaming = true
     await this.#receive(thread, async (onChunk) =>
       this.#backend.continueReply(await this.#started(thread), onChunk),
+    )
+  }
+
+  /**
+   * Asks the model again for the answer the conversation on screen lacks;
+   * the user's message is not sent twice.
+   */
+  async retryReply(): Promise<void> {
+    if (!this.canRetry) {
+      return
+    }
+    const thread = this.#shown
+    // What the model only thought gives its place to the new reply. The
+    // worker still has it, should nothing come of this one.
+    if (thread.messages.at(-1)?.role === 'assistant') {
+      thread.messages.pop()
+    }
+    thread.messages.push({ ...PLAIN, role: 'assistant', text: '', streaming: true })
+    await this.#receive(thread, async (onChunk) =>
+      this.#backend.retryReply(await this.#started(thread), onChunk),
     )
   }
 

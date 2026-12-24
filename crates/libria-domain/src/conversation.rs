@@ -48,6 +48,9 @@ enum ReplyInProgress {
     New,
     /// The end of the last message, a reply that was cut.
     Continuation,
+    /// Another try at a reply that brought no answer. It takes the place of
+    /// the last message when that is what the model thought meanwhile.
+    Retry,
 }
 
 /// Everything a stored conversation is made of, part by part, for
@@ -281,8 +284,27 @@ impl Conversation {
         Ok(())
     }
 
+    /// Records that the model is asked again for an answer it did not give:
+    /// the last message is the user's, or a reply cut while the model still
+    /// thought, whose place the new one takes. Returns
+    /// [`DomainError::NoReplyToRetry`] when there is no such message, and
+    /// [`DomainError::ReplyInProgress`] while the model writes.
+    pub fn retry_reply(&mut self) -> Result<(), DomainError> {
+        self.ensure_no_reply_in_progress()?;
+        let unanswered = self
+            .messages
+            .last()
+            .is_some_and(|last| last.role() == Role::User || last.text().trim().is_empty());
+        if !unanswered {
+            return Err(DomainError::NoReplyToRetry);
+        }
+        self.reply_in_progress = Some(ReplyInProgress::Retry);
+        Ok(())
+    }
+
     /// Appends the model's finished reply, or the end of the one it went on
-    /// with, and ends the reply at `now`. Returns
+    /// with, and ends the reply at `now`. A retried reply takes the place of
+    /// the one that had no answer. Returns
     /// [`DomainError::NoReplyInProgress`] when no reply was started, and
     /// [`DomainError::EmptyText`] when the reply has no answer; the reply
     /// then stays in progress so the caller can still interrupt it.
@@ -297,7 +319,7 @@ impl Conversation {
     /// Ends the reply at `now` because it was cut before its end, by `why`.
     /// What was written is appended as an interrupted assistant message, or
     /// nothing changes when the model had written nothing yet: a reply it
-    /// went on with stays as it was. Returns
+    /// went on with, or tried again, stays as it was. Returns
     /// [`DomainError::NoReplyInProgress`] when no reply was started.
     pub fn interrupt_reply(
         &mut self,
@@ -314,7 +336,8 @@ impl Conversation {
     }
 
     /// Adds what the model wrote to the conversation, in a message of its
-    /// own or at the end of the one it went on with, and ends the reply.
+    /// own, at the end of the one it went on with, or in place of the one it
+    /// tried again, and ends the reply.
     fn write_reply(
         &mut self,
         written: Reply,
@@ -325,23 +348,22 @@ impl Conversation {
             .reply_in_progress
             .ok_or(DomainError::NoReplyInProgress)?;
         let continued = match in_progress {
-            ReplyInProgress::New => None,
+            ReplyInProgress::New | ReplyInProgress::Retry => None,
             ReplyInProgress::Continuation => self.messages.last(),
         };
-        let message = match continued {
-            None => Message::reply(written, interruption)?,
-            Some(start) => {
-                let mut whole = Reply {
-                    reasoning: start.reasoning().unwrap_or_default().to_owned(),
-                    answer: start.text().to_owned(),
-                };
-                whole.reasoning.push_str(&written.reasoning);
-                whole.answer.push_str(&written.answer);
-                let message = Message::reply(whole, interruption)?;
-                self.messages.pop();
-                message
-            }
+        let whole = match continued {
+            None => written,
+            Some(start) => Reply {
+                reasoning: start.reasoning().unwrap_or_default().to_owned() + &written.reasoning,
+                answer: start.text().to_owned() + &written.answer,
+            },
         };
+        let message = Message::reply(whole, interruption)?;
+        if in_progress != ReplyInProgress::New {
+            // The user's message a retry answers stays.
+            self.messages
+                .pop_if(|replaced| replaced.role() == Role::Assistant);
+        }
         self.messages.push(message);
         self.end_reply(now);
         Ok(())
@@ -913,6 +935,95 @@ mod tests {
         );
         assert_eq!(
             conversation.add_user_message("Hello?", later()),
+            Err(DomainError::ReplyInProgress)
+        );
+    }
+
+    /// A conversation whose user wrote "Hello" and got nothing back.
+    fn unanswered_conversation() -> Conversation {
+        let mut conversation = replying_conversation();
+        conversation
+            .interrupt_reply("", Interruption::Stopped, start())
+            .unwrap();
+        conversation
+    }
+
+    #[test]
+    fn a_message_without_a_reply_can_get_one_without_being_sent_again() {
+        let mut conversation = unanswered_conversation();
+        let question = conversation.messages().to_vec();
+
+        conversation.retry_reply().unwrap();
+        let while_retried = conversation.is_replying();
+        conversation.complete_reply("Hi!", later()).unwrap();
+
+        assert!(while_retried);
+        assert_eq!(conversation.messages()[..1], question);
+        assert_eq!(
+            conversation.messages()[1..],
+            [Message::new(Role::Assistant, "Hi!").unwrap()]
+        );
+        assert_eq!(conversation.updated_at(), later());
+        assert!(!conversation.is_replying());
+    }
+
+    #[test]
+    fn a_reply_without_an_answer_gives_its_place_to_the_new_one() {
+        for why in [Interruption::Stopped, LIMIT, Interruption::FullContext(64)] {
+            let mut conversation = replying_conversation();
+            conversation
+                .interrupt_reply(thought("A greet", ""), why, start())
+                .unwrap();
+
+            conversation.retry_reply().unwrap();
+            conversation
+                .complete_reply(thought("Easy.", "Hi!"), later())
+                .unwrap();
+
+            assert_eq!(conversation.messages().len(), 2);
+            assert_eq!(
+                conversation.messages().last(),
+                Some(&Message::reply(thought("Easy.", "Hi!"), None).unwrap())
+            );
+        }
+    }
+
+    #[test]
+    fn a_retry_that_writes_nothing_leaves_the_conversation_ready_for_another() {
+        let mut nothing = unanswered_conversation();
+        let mut only_thought = replying_conversation();
+        only_thought
+            .interrupt_reply(thought("A greet", ""), Interruption::Stopped, start())
+            .unwrap();
+
+        for conversation in [&mut nothing, &mut only_thought] {
+            let before = conversation.messages().to_vec();
+            conversation.retry_reply().unwrap();
+            conversation
+                .interrupt_reply("", Interruption::Stopped, later())
+                .unwrap();
+
+            assert_eq!(conversation.messages(), before);
+            assert_eq!(conversation.retry_reply(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn only_a_last_message_without_an_answer_can_be_retried() {
+        let mut complete = replying_conversation();
+        complete.complete_reply("Hi!", later()).unwrap();
+
+        for mut conversation in [
+            new_conversation(),
+            complete,
+            cut_conversation("Once".into()),
+        ] {
+            let before = conversation.clone();
+            assert_eq!(conversation.retry_reply(), Err(DomainError::NoReplyToRetry));
+            assert_eq!(conversation, before);
+        }
+        assert_eq!(
+            replying_conversation().retry_reply(),
             Err(DomainError::ReplyInProgress)
         );
     }

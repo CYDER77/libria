@@ -81,6 +81,7 @@ fn start() -> Result<(), StartupError> {
             commands::delete_conversation,
             commands::send_message,
             commands::continue_reply,
+            commands::retry_reply,
             commands::end_reasoning,
             commands::set_thinking,
             commands::stop_generation,

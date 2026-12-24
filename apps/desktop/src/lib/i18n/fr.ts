@@ -191,6 +191,10 @@ export const fr: Messages = {
     cutByContext: (tokens) =>
       `Coupée : la conversation remplit la fenêtre du modèle (${tokens} tokens).`,
     continue: 'Continuer',
+    noReply: 'Pas de réponse.',
+    retry: 'Réessayer',
+    emptyWithoutThinking:
+      'Le modèle s’est arrêté sans rien répondre. Activez la réflexion, puis réessayez ; si cela continue, choisissez un modèle plus grand ou moins compressé.',
     message: 'Message',
     placeholder: 'Écrivez un message…',
     placeholderNoModel: 'Choisissez un modèle pour commencer à écrire',
@@ -272,7 +276,8 @@ export const fr: Messages = {
     missing_chat_template:
       'Ce modèle n’a pas de gabarit de conversation (chat template). C’est sans doute un modèle de base : choisissez un modèle « chat » (instruct).',
     unsupported_chat_template: 'Le gabarit de conversation de ce modèle n’est pas pris en charge.',
-    empty_reply: 'Le modèle a répondu sans texte.',
+    empty_reply:
+      'Le modèle s’est arrêté sans rien répondre. Réessayez ; si cela continue, choisissez un modèle plus grand ou moins compressé.',
     busy: 'Attendez la fin de la tâche en cours.',
     model_in_use: 'Arrêtez ou attendez la fin des réponses en cours avant de changer de modèle.',
     conversation_not_found: 'Cette conversation n’existe plus.',

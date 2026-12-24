@@ -256,6 +256,20 @@ pub async fn continue_reply(
     in_blocking_pool(move || worker.continue_reply(id, forward_to(on_chunk))).await
 }
 
+/// Asks the model again for the answer the last message of the
+/// conversation `conversation_id` did not get, and streams it through
+/// `on_chunk` as `send_message` does.
+#[tauri::command]
+pub async fn retry_reply(
+    conversation_id: String,
+    on_chunk: Channel<ChunkView>,
+    worker: State<'_, ChatWorker>,
+) -> Result<(), ErrorCode> {
+    let id = parse_id(&conversation_id)?;
+    let worker = worker.inner().clone();
+    in_blocking_pool(move || worker.retry_reply(id, forward_to(on_chunk))).await
+}
+
 /// Hands each piece of a reply to the page.
 fn forward_to(on_chunk: Channel<ChunkView>) -> impl FnMut(ReplyPart, &str) + Send + 'static {
     move |part, text| {

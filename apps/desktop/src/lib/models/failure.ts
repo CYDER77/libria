@@ -27,15 +27,19 @@ export function failureMessage({
   return m.errors[code]
 }
 
-/** The message telling the user why what they asked failed, and what to do. */
-export function errorMessage({
-  code,
-  name,
-  neededBytes,
-  availableBytes,
-  details,
-}: Failure): string {
+/**
+ * The message telling the user why what they asked failed, and what to do.
+ * With `thinkingOff`, the model was told not to think: some then stop before
+ * their first word.
+ */
+export function errorMessage(
+  { code, name, neededBytes, availableBytes, details }: Failure,
+  { thinkingOff = false }: { thinkingOff?: boolean } = {},
+): string {
   const { m, locale } = i18n
+  if (code === 'empty_reply' && thinkingOff) {
+    return m.chat.emptyWithoutThinking
+  }
   if (code === 'not_enough_memory' && neededBytes !== null && availableBytes !== null) {
     return m.models.notEnoughMemory(
       formatBytes(neededBytes, locale),

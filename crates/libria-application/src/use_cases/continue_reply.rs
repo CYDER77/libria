@@ -18,22 +18,35 @@ pub fn continue_reply<L: ReplyListener>(
     id: ConversationId,
     listener: L,
 ) {
-    match check_can_continue(queue, repository, id) {
-        Ok(()) => queue.push(id, Turn::Continuation, listener),
+    queue_turn(queue, repository, id, Turn::Continuation, listener);
+}
+
+/// Queues `turn`, one that needs no new message, or tells `listener` why
+/// the conversation `id` cannot have it now.
+pub(super) fn queue_turn<L: ReplyListener>(
+    queue: &mut GenerationQueue<L>,
+    repository: &dyn ConversationRepository,
+    id: ConversationId,
+    turn: Turn,
+    listener: L,
+) {
+    match check_can_start(queue, repository, id, turn) {
+        Ok(()) => queue.push(id, turn, listener),
         Err(error) => listener.on_end(Err(error)),
     }
 }
 
-fn check_can_continue<L: ReplyListener>(
+fn check_can_start<L: ReplyListener>(
     queue: &GenerationQueue<L>,
     repository: &dyn ConversationRepository,
     id: ConversationId,
+    turn: Turn,
 ) -> Result<(), ApplicationError> {
     if queue.state(id) != GenerationState::Idle {
         return Err(ApplicationError::ReplyPending);
     }
     // The rule is the conversation's; this copy of it is not kept.
-    repository.load(id)?.continue_reply()?;
+    turn.start(&mut repository.load(id)?)?;
     Ok(())
 }
 

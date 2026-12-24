@@ -211,6 +211,26 @@ describe('chatting with a model that thinks', () => {
     expect(screen.getByRole('switch', { name: en.chat.reasoning })).toHaveProperty('checked', false)
   })
 
+  it('says what to do about an empty reply, and asks for it again', async () => {
+    await userEvent.click(screen.getByRole('switch', { name: en.chat.reasoning }))
+    await send('Hello')
+    backend.failReply('empty_reply')
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain(en.chat.emptyWithoutThinking)
+
+    // As advised, the reasoning is turned on first.
+    await userEvent.click(screen.getByRole('switch', { name: en.chat.reasoning }))
+    expect(alert.textContent).toContain(en.errors.empty_reply)
+    await userEvent.click(await screen.findByRole('button', { name: en.chat.retry }))
+    backend.emit('Hi!')
+    backend.finishReply()
+
+    expect(await screen.findByText('Hi!')).toBeDefined()
+    expect(messages()).toHaveLength(2)
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.queryByRole('button', { name: en.chat.retry })).toBeNull()
+  })
+
   it('goes on with a reply cut by its length', async () => {
     await send('A story')
     backend.emit('Once upon')

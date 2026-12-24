@@ -206,9 +206,11 @@ impl From<DomainError> for ErrorCode {
             DomainError::EmptyModelName | DomainError::EmptyModelPath => Self::InvalidModelPath,
             // The commands never end a reply themselves and always use the
             // default generation settings, which are valid; and the page
-            // offers to go on only with a reply that can.
+            // offers to go on only with a reply that can, and to try again
+            // only without an answer.
             DomainError::NoReplyInProgress
             | DomainError::NoReplyToContinue
+            | DomainError::NoReplyToRetry
             | DomainError::InvalidTemperature
             | DomainError::InvalidTopP
             | DomainError::InvalidMaxTokens

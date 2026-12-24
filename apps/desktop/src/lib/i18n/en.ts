@@ -205,6 +205,12 @@ export const en = {
     cutByContext: (tokens: string) =>
       `Cut: the conversation fills the model’s window (${tokens} tokens).`,
     continue: 'Continue',
+    /** Under a message of the user's that got no reply. */
+    noReply: 'No reply.',
+    /** Asks for the reply again, without sending the message again. */
+    retry: 'Try again',
+    emptyWithoutThinking:
+      'The model stopped without answering. Turn reasoning on, then try again; if it keeps happening, choose a larger or less compressed model.',
     message: 'Message',
     placeholder: 'Write a message…',
     placeholderNoModel: 'Choose a model to start writing',
@@ -287,7 +293,8 @@ export const en = {
     missing_chat_template:
       'This model has no chat template. It is probably a base model: pick a chat (instruct) model.',
     unsupported_chat_template: 'The chat template of this model is not supported.',
-    empty_reply: 'The model replied with no text.',
+    empty_reply:
+      'The model stopped without answering. Try again; if it keeps happening, choose a larger or less compressed model.',
     busy: 'Wait for the current task to finish.',
     model_in_use: 'Stop or wait for the replies in progress before changing the model.',
     conversation_not_found: 'This conversation no longer exists.',

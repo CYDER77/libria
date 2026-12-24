@@ -251,8 +251,11 @@
                 waiting={session.waiting}
                 canEndReasoning={session.canEndReasoning}
                 canContinue={session.canContinue}
+                unanswered={session.unanswered}
+                canRetry={session.canRetry}
                 onEndReasoning={() => session.endReasoning()}
                 onContinue={() => session.continueReply()}
+                onRetry={() => session.retryReply()}
                 onNewConversation={newConversation}
                 onOpenLink={(url) => backend.openLink(url)}
                 onCopy={(text) => backend.copyText(text)}
@@ -265,6 +268,7 @@
               <div class="error">
                 <ErrorBanner
                   failure={session.failure}
+                  thinkingOff={session.thinking === false}
                   onDismiss={() => session.dismissError()}
                   onCopy={(text) => backend.copyText(text)}
                 />

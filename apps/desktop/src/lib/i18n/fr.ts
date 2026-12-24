@@ -217,6 +217,7 @@ export const fr: Messages = {
       long: 'Durée longue',
     },
     skipToAnswer: 'Passer à la réponse',
+    answerComing: 'La réponse arrive…',
     interrupted: 'Interrompu avant la fin',
     cutByLength: (tokens) => `Coupée : longueur maximale atteinte (${tokens} tokens).`,
     cutByContext: (tokens) =>

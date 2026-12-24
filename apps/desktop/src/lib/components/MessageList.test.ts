@@ -16,7 +16,7 @@ beforeEach(() => {
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 function message(role: 'user' | 'assistant', text: string, streaming = false): ChatMessage {
-  return { ...storedMessage(role, text), streaming, thinkingSince: null }
+  return { ...storedMessage(role, text), streaming, thinkingSince: null, answerAsked: false }
 }
 
 const callbacks = {
@@ -199,6 +199,18 @@ describe('the reasoning of a reply', () => {
     await userEvent.click(screen.getByRole('button', { name: en.chat.skipToAnswer }))
 
     expect(callbacks.onEndReasoning).toHaveBeenCalledOnce()
+  })
+
+  it('says that the answer is coming once it was asked for', () => {
+    const asked = { ...thinking(3), answerAsked: true }
+    render(MessageList, {
+      props: { messages: [question, asked], canEndReasoning: true, ...callbacks },
+    })
+
+    expect(screen.queryByRole('button', { name: en.chat.skipToAnswer })).toBeNull()
+    const coming = screen.getByRole('button', { name: en.chat.answerComing })
+    expect(coming).toHaveProperty('disabled', true)
+    expect(screen.getByRole('status').textContent).toContain(en.chat.answerComing)
   })
 })
 

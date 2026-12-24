@@ -1037,6 +1037,24 @@ fn the_marks_the_server_does_not_know_of_are_told_with_the_request() {
 }
 
 #[test]
+fn a_model_whose_marks_address_the_user_answers_without_a_word_more() {
+    // Each token of that word is written at the model's speed: on Muse Glimmer,
+    // it made the user wait 4.7 s for the answer, 1.2 s without.
+    let install = FakeInstall::new();
+    let glimmer = "to=self {{ messages }}<|eom|><atem:function_calls>";
+    let model = install.model_with_template("model.gguf", glimmer);
+    let mut engine = install.engine(LlamaServerSettings::default());
+    engine.load_model(&model.descriptor()).unwrap();
+
+    let params = GenerationParams::default();
+    let body = request_for((&mut engine, &model), &question("Hi"), params);
+
+    assert_eq!(body["reasoning_control"], true);
+    // Empty, not left out: the pinned build then ends no reasoning of Muse.
+    assert_eq!(body["reasoning_budget_message"], "");
+}
+
+#[test]
 fn a_model_of_the_harmony_format_is_never_cut_short_in_its_reasoning() {
     // The pinned build breaks such replies when it ends their reasoning.
     let install = FakeInstall::new();

@@ -115,8 +115,13 @@ fn continuation(reply: &Message) -> Continuation {
 /// What the server adds to a reasoning it ends before the model does, for
 /// want of budget or because the user asked. Without it, a model may go on
 /// thinking in its answer, end mark included (Qwen3.8-27B in 1 bit: 2
-/// replies of 12, none of 8 with it), or answer at random. In English, the
-/// language most models reason in; Qwen advises such a sentence.
+/// replies of 12, none of 8 with it), or answer at random. A shorter one lets
+/// it do so too. In English, the language most models reason in; Qwen advises
+/// such a sentence.
+///
+/// The model writes it at its own speed, some 25 tokens before the answer. So
+/// one whose marks say that the answer is for the user, Muse, goes without:
+/// it answered well 15 times out of 15.
 const END_OF_REASONING: &str = "\n\nConsidering the limited time given by the user, I have to \
     answer directly now, from what I have thought so far.\n";
 
@@ -127,6 +132,8 @@ struct EarlyEnd {
     reasoning_control: bool,
     /// The most tokens the model may think for.
     reasoning_budget_tokens: u32,
+    /// Always sent, even empty: without it, the pinned build ends no reasoning
+    /// whose marks it was told.
     reasoning_budget_message: &'static str,
     /// The marks around the reasoning, when the server does not know them.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -147,7 +154,11 @@ impl EarlyEnd {
         Some(Self {
             reasoning_control: true,
             reasoning_budget_tokens: most_tokens,
-            reasoning_budget_message: END_OF_REASONING,
+            reasoning_budget_message: if marks.is_some() {
+                ""
+            } else {
+                END_OF_REASONING
+            },
             reasoning_budget_start_tag: marks.map(|marks| marks.start),
             reasoning_budget_end_tags: marks.map(|marks| [marks.end]),
         })

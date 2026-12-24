@@ -13,6 +13,8 @@
     since: number | null
     /** Whether the model can be asked to stop thinking and answer. */
     canEnd: boolean
+    /** Whether it was asked to: closing its reasoning takes it a few seconds. */
+    ending: boolean
     /** Asks it to. */
     onEnd: () => void
     /** Opens a web link in the user's browser. */
@@ -21,7 +23,7 @@
     onCopy: (text: string) => Promise<void>
   }
 
-  let { source, since, canEnd, onEnd, onOpenLink, onCopy }: Props = $props()
+  let { source, since, canEnd, ending, onEnd, onOpenLink, onCopy }: Props = $props()
 
   let open = $state(false)
   let now = $state(Date.now())
@@ -50,7 +52,9 @@
     {/if}
   </details>
   {#if since !== null && canEnd}
-    <button type="button" class="skip" onclick={onEnd}>{i18n.m.chat.skipToAnswer}</button>
+    <button type="button" class="skip" disabled={ending} onclick={onEnd}>
+      {ending ? i18n.m.chat.answerComing : i18n.m.chat.skipToAnswer}
+    </button>
   {/if}
 </div>
 
@@ -104,7 +108,13 @@
     cursor: pointer;
   }
 
-  .skip:hover {
+  .skip:hover:not(:disabled) {
     background: var(--surface-sunken);
+  }
+
+  .skip:disabled {
+    border-style: dashed;
+    color: var(--text-muted);
+    cursor: default;
   }
 </style>

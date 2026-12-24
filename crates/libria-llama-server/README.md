@@ -106,7 +106,10 @@ against someone who can change both the folder and the app.
   sampler so: it then answers `{"success": true}` when asked to end the
   reasoning, and does nothing. LibrIA gives it the marks with each request
   (`reasoning_budget_start_tag`, `reasoning_budget_end_tags`), another
-  workaround to try again with each build.
+  workaround to try again with each build. They get an empty sentence (left
+  out, the server would not end the reasoning): their marks
+  already say that the answer is for the user, and writing one took Muse
+  Glimmer 3.5 s more before each answer.
 - **Why a reply ended:** the server says `length` for both limits. When it
   wrote fewer tokens than `max_tokens`, the context window was full.
 - **Going on with a reply** its length had cut: it is sent as the last

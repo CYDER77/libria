@@ -640,3 +640,14 @@ answer" did nothing. Three causes, and one consequence:
   to this build**, to try again at each update. The rules of a model that
   thinks (`just test-thinking`) pass on the real Muse Glimmer, which had never
   been tried on them; Muse Spark was tried with the fake server only.
+- **What is left of the wait after "Skip to the answer"** is the end of the
+  reasoning, which the model writes at its own speed: the sentence of task
+  4b.7 and the marks. Muse Glimmer answered 4.7 s after the click with the
+  sentence, 2.2 s with one of 7 tokens and 1.2 s with none, and well 15 times
+  out of 15 with none, its marks saying that the answer is for the user: it
+  goes without. The field must still be sent, empty: left out, the server
+  ends nothing. The others keep the whole sentence (3.0 s on Qwen3.8
+  `UD-IQ1_S`): with the short one, 2 answers of that model out of 17 went on
+  thinking or replied to the sentence itself; with none, 4 were empty, beside
+  the question or held `</think>`; with the whole one, 1 was empty. The
+  page shows at once that the click was heard.

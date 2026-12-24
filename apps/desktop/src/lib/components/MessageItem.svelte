@@ -62,7 +62,7 @@
   /** What the model is doing, while it writes this reply. */
   const activity = $derived.by(() => {
     if (thinking) {
-      return i18n.m.chat.thinking
+      return message.answerAsked ? i18n.m.chat.answerComing : i18n.m.chat.thinking
     }
     return waiting ? i18n.m.chat.waiting : i18n.m.chat.writing
   })
@@ -88,6 +88,7 @@
           source={message.reasoning}
           since={message.thinkingSince}
           canEnd={canEndReasoning}
+          ending={message.answerAsked}
           onEnd={onEndReasoning}
           {onOpenLink}
           {onCopy}

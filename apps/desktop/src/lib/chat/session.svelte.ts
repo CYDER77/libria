@@ -59,14 +59,19 @@ export interface ChatMessage extends MessageView {
    * while it does; null before, and once it answers.
    */
   thinkingSince: number | null
+  /**
+   * Whether the user asked the model, still thinking, for its answer: it
+   * takes it a few seconds to close its reasoning.
+   */
+  answerAsked: boolean
 }
 
 function shown(message: MessageView): ChatMessage {
-  return { ...message, streaming: false, thinkingSince: null }
+  return { ...message, streaming: false, thinkingSince: null, answerAsked: false }
 }
 
 /** What a message that was just sent, or a reply not begun, is made of. */
-const PLAIN = { reasoning: null, interruption: null, thinkingSince: null }
+const PLAIN = { reasoning: null, interruption: null, thinkingSince: null, answerAsked: false }
 
 /**
  * One conversation as the page holds it: its messages, with the reply
@@ -524,6 +529,7 @@ export class ChatSession {
       for (const message of thread.messages) {
         message.streaming = false
         message.thinkingSince = null
+        message.answerAsked = false
       }
     }
   }
@@ -541,15 +547,18 @@ export class ChatSession {
     }
   }
 
-  /** Asks the model, still thinking in the conversation on screen, for its answer. */
+  /** Asks the model, still thinking in the conversation on screen, for its answer, once. */
   async endReasoning(): Promise<void> {
-    const id = this.#shown.id
-    if (id === null) {
+    const { id, messages } = this.#shown
+    const reply = messages.at(-1)
+    if (id === null || reply === undefined || reply.answerAsked) {
       return
     }
+    reply.answerAsked = true
     try {
       await this.#backend.endReasoning(id)
     } catch (rejection) {
+      reply.answerAsked = false
       this.#error = failureOf(rejection)
     }
   }

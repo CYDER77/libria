@@ -237,6 +237,8 @@ export const en = {
       long: 'Long time',
     } satisfies Record<ReasoningLimit, string>,
     skipToAnswer: 'Skip to the answer',
+    /** In its place once clicked: the model takes a few seconds to obey. */
+    answerComing: 'The answer is coming…',
     interrupted: 'Stopped before the end',
     cutByLength: (tokens: string) => `Cut: maximum length reached (${tokens} tokens).`,
     cutByContext: (tokens: string) =>

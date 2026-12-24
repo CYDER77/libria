@@ -107,6 +107,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - "Skip to the answer" and the longest reasoning work with Muse Glimmer and
   Muse Spark: the pinned llama.cpp said that it ended their reasoning and did
   nothing (a workaround, ADR 0002).
+- "Skip to the answer" shows at once that the click was heard: the model takes
+  from one to a few seconds to close its reasoning.
 - The conversations' file gains a migration: the effort and the length of the
   reasoning. Older conversations get a low effort and a medium length.
 - `just test-thinking`: the rules of a model that thinks, on real ones.

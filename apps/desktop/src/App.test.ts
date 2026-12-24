@@ -202,11 +202,13 @@ describe('chatting with a model that thinks', () => {
 
     await userEvent.click(await screen.findByRole('button', { name: en.chat.skipToAnswer }))
     expect(backend.endedReasonings).toEqual([CONVERSATION_ID])
+    expect(screen.getByRole('button', { name: en.chat.answerComing })).toBeDefined()
     backend.emit('391')
     backend.finishReply()
 
     expect(await screen.findByText('391')).toBeDefined()
     expect(screen.queryByRole('button', { name: en.chat.skipToAnswer })).toBeNull()
+    expect(screen.queryByRole('button', { name: en.chat.answerComing })).toBeNull()
     expect(screen.queryByText('17 × 20 = 340')).toBeNull()
     await userEvent.click(screen.getByText(en.chat.reasoning, { selector: 'summary *' }))
     expect(await screen.findByText('17 × 20 = 340')).toBeDefined()

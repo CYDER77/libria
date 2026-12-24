@@ -245,8 +245,8 @@ describe('sending a message', () => {
 
     expect(session.replying).toBe(true)
     expect(session.messages).toEqual([
-      { ...storedMessage('user', 'Bonjour'), streaming: false, thinkingSince: null },
-      { ...storedMessage('assistant', ''), streaming: true, thinkingSince: null },
+      { ...storedMessage('user', 'Bonjour'), streaming: false, thinkingSince: null, answerAsked: false },
+      { ...storedMessage('assistant', ''), streaming: true, thinkingSince: null, answerAsked: false },
     ])
   })
 
@@ -269,8 +269,8 @@ describe('sending a message', () => {
 
     expect(session.replying).toBe(false)
     expect(session.messages).toEqual([
-      { ...storedMessage('user', 'Bonjour'), streaming: false, thinkingSince: null },
-      { ...storedMessage('assistant', 'Salut !'), streaming: false, thinkingSince: null },
+      { ...storedMessage('user', 'Bonjour'), streaming: false, thinkingSince: null, answerAsked: false },
+      { ...storedMessage('assistant', 'Salut !'), streaming: false, thinkingSince: null, answerAsked: false },
     ])
   })
 
@@ -297,6 +297,7 @@ describe('sending a message', () => {
       ...storedMessage('assistant', 'Sal', { interruption: { kind: 'stopped' } }),
       streaming: false,
       thinkingSince: null,
+      answerAsked: false,
     })
   })
 
@@ -347,7 +348,7 @@ describe('a model that thinks', () => {
 
   it('has its reasoning kept apart from its answer, and timed until it answers', async () => {
     const { sending } = await startSending('17 × 23 ?')
-    expect(session.messages.at(-1)).toMatchObject({ reasoning: null, thinkingSince: null })
+    expect(session.messages.at(-1)).toMatchObject({ reasoning: null, thinkingSince: null, answerAsked: false })
 
     backend.emit('17 × 20', { part: 'reasoning' })
     time = 9_000
@@ -359,7 +360,7 @@ describe('a model that thinks', () => {
     })
 
     backend.emit('391')
-    expect(session.messages.at(-1)).toMatchObject({ text: '391', thinkingSince: null })
+    expect(session.messages.at(-1)).toMatchObject({ text: '391', thinkingSince: null, answerAsked: false })
 
     backend.finishReply()
     await sending
@@ -373,7 +374,7 @@ describe('a model that thinks', () => {
     backend.failReply('engine_stopped')
     await sending
 
-    expect(session.messages.at(-1)).toMatchObject({ streaming: false, thinkingSince: null })
+    expect(session.messages.at(-1)).toMatchObject({ streaming: false, thinkingSince: null, answerAsked: false })
   })
 
   it('can be asked for its answer while it thinks, when it obeys', async () => {
@@ -402,13 +403,32 @@ describe('a model that thinks', () => {
     expect(session.canEndReasoning).toBe(false)
   })
 
-  it('reports an answer that could not be asked for', async () => {
+  it('shows at once that its answer was asked for, and asks only once', async () => {
+    const { sending } = await startSending('17 × 23 ?')
+    backend.emit('17 × 20', { part: 'reasoning' })
+    expect(session.messages.at(-1)).toMatchObject({ answerAsked: false })
+
+    // The model still has to close its reasoning, which takes seconds.
+    void session.endReasoning()
+    expect(session.messages.at(-1)).toMatchObject({ answerAsked: true })
+    await session.endReasoning()
+    expect(backend.endedReasonings).toEqual([CONVERSATION_ID])
+
+    backend.emit('391')
+    backend.finishReply()
+    await sending
+    expect(session.messages.at(-1)).toMatchObject({ text: '391', answerAsked: false })
+  })
+
+  it('reports an answer that could not be asked for, which can be asked again', async () => {
     backend.endReasoning = () => Promise.reject('engine_stopped')
     await startSending('17 × 23 ?')
+    backend.emit('17 × 20', { part: 'reasoning' })
 
     await session.endReasoning()
 
     expect(session.error).toBe('engine_stopped')
+    expect(session.messages.at(-1)).toMatchObject({ answerAsked: false })
   })
 })
 
@@ -705,6 +725,7 @@ describe('when the worker cannot answer', () => {
       ...storedMessage('assistant', 'Sal'),
       streaming: false,
       thinkingSince: null,
+      answerAsked: false,
     })
   })
 

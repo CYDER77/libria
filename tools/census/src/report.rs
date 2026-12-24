@@ -47,11 +47,12 @@ const WARNINGS: [(Warning, &str, &str); 4] = [
 ];
 
 /// The facts a verdict may lack: code and name.
-const MISSING_FACTS: [(MissingFact, &str, &str); 4] = [
+const MISSING_FACTS: [(MissingFact, &str, &str); 5] = [
     (MissingFact::Files, "files", "Files"),
     (MissingFact::Architecture, "architecture", "Architecture"),
     (MissingFact::TensorTypes, "tensor_types", "Tensor types"),
     (MissingFact::ChatTemplate, "chat_template", "Chat template"),
+    (MissingFact::Access, "access", "Access"),
 ];
 
 /// How many of the architectures no engine runs the report names.
@@ -371,9 +372,11 @@ fn method(deep: bool) -> Vec<String> {
         "- What the hub answered is kept in compat/cache: `just census --offline` judges",
         "  the same facts again after a change of the code.",
         "- Gated repositories: the hub hides the checksums of their large files",
-        "  from whoever has not been granted access, as LibrIA has not, and the",
+        "  from whoever has not been granted access, as the census has not, and the",
         "  catalogue leaves out a file without its checksum. A gated repository",
-        "  without a model file is counted as gated, not as missing files.",
+        "  without a model file is counted as gated, not as missing files, and is",
+        "  not judged further: once the user is let in, LibrIA may still not run",
+        "  it, by its architecture for example (the table gives it).",
         "- Each repository is judged by its best file (`Judgement::best`, on the hub's",
         "  facts): usable, then the fewest warnings, then not judged, then the reason",
         "  checked last.",
@@ -519,7 +522,8 @@ fn reason_code(reason: &Reason) -> (&'static str, Option<&str>) {
         Reason::UnknownTensorType(name) => ("unknown_tensor_type", Some(name)),
         Reason::NoChatTemplate => ("no_chat_template", None),
         Reason::UnsupportedChatTemplate => ("unsupported_chat_template", None),
-        Reason::Gated => ("gated", None),
+        // Without a token, always for want of one.
+        Reason::AccessRefused(_) => ("gated", None),
         Reason::TooLarge(_) => ("too_large", None),
     }
 }
@@ -622,8 +626,8 @@ fn csv_field(field: &str) -> String {
 #[cfg(test)]
 mod tests {
     use libria_domain::{
-        Candidate, EngineAbilities, Judgement, MissingFact, ModelFile, ModelFormat, ModelPackage,
-        Reason, RepositoryId, Sha256, Verdict, Warning,
+        AccessRefusal, Candidate, EngineAbilities, Judgement, MissingFact, ModelFile, ModelFormat,
+        ModelPackage, Reason, RepositoryId, Sha256, Verdict, Warning,
     };
 
     use super::*;
@@ -845,6 +849,7 @@ mod tests {
             MissingFact::Architecture,
             MissingFact::TensorTypes,
             MissingFact::ChatTemplate,
+            MissingFact::Access,
         ] {
             assert!(MISSING_FACTS.iter().any(|(known, _, _)| *known == fact));
         }
@@ -863,7 +868,7 @@ mod tests {
             Reason::UnknownTensorType(name()),
             Reason::NoChatTemplate,
             Reason::UnsupportedChatTemplate,
-            Reason::Gated,
+            Reason::AccessRefused(AccessRefusal::NoToken),
             Reason::TooLarge(None),
         ] {
             let (code, _) = reason_code(&reason);

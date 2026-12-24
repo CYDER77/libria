@@ -1,19 +1,17 @@
-use std::time::Duration;
-
 use libria_application::ports::{CatalogError, ModelCatalog, Page, PageCursor, PageRequest};
 use libria_domain::{
-    ConversationMemory, FileHeader, GitBlobSha1, ModelFile, ModelFormat, RemoteFile, RemoteModel,
-    RemotePackage, RepositoryFacts, RepositoryId, Sha256,
+    AccessToken, ConversationMemory, FileHeader, GitBlobSha1, ModelFile, ModelFormat, RemoteFile,
+    RemoteModel, RemotePackage, RepositoryFacts, RepositoryId, Sha256,
 };
 use reqwest::StatusCode;
-use reqwest::header::{HeaderMap, LINK, RANGE, RETRY_AFTER};
+use reqwest::header::{HeaderMap, LINK};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::client::HubClient;
 use crate::config;
 use crate::facts::RepositoryDetails;
-use crate::failure::{Failure, describe};
+use crate::failure::Failure;
 use crate::header::{Start, read_start};
 
 /// The model catalogue of the Hugging Face hub: the repositories the hub
@@ -74,7 +72,9 @@ impl HubCatalog {
         let Some(url) = listing.next.take() else {
             return Ok(());
         };
-        let (models, next) = self.client.block_on(self.fetch_page::<HubModel>(&url))?;
+        let (models, next) = self
+            .client
+            .block_on(self.fetch_page::<HubModel>(&url, None))?;
         // An empty page ends the search even if the hub links another, so
         // that a hub that misbehaves cannot keep it going.
         if !models.is_empty() {
@@ -89,8 +89,9 @@ impl HubCatalog {
     async fn fetch_page<T: DeserializeOwned>(
         &self,
         url: &reqwest::Url,
+        token: Option<&AccessToken>,
     ) -> Result<(Vec<T>, Option<reqwest::Url>), Failure> {
-        let response = answer(self.client.http().get(url.clone())).await?;
+        let response = self.client.get(url, None, token).await?;
         let next = next_page(response.headers(), url)?;
         let entries = response
             .json()
@@ -100,11 +101,15 @@ impl HubCatalog {
     }
 
     /// Every file and folder of `repository`, following the hub's pages.
-    async fn fetch_tree(&self, repository: &RepositoryId) -> Result<Vec<TreeEntry>, Failure> {
+    async fn fetch_tree(
+        &self,
+        repository: &RepositoryId,
+        token: Option<AccessToken>,
+    ) -> Result<Vec<TreeEntry>, Failure> {
         let mut url = Some(tree_url(self.client.endpoint(), repository)?);
         let mut entries = Vec::new();
         while let Some(current) = url {
-            let (page, next) = self.fetch_page(&current).await?;
+            let (page, next) = self.fetch_page(&current, token.as_ref()).await?;
             entries.extend(page);
             url = next;
         }
@@ -119,7 +124,8 @@ impl HubCatalog {
         for field in ["siblings"].iter().chain(&RepositoryDetails::FIELDS) {
             url.query_pairs_mut().append_pair("expand", field);
         }
-        answer(self.client.http().get(url))
+        self.client
+            .get(&url, None, None)
             .await?
             .json()
             .await
@@ -134,10 +140,10 @@ impl HubCatalog {
         url: &reqwest::Url,
         prefix: &mut Vec<u8>,
         end: u64,
+        token: Option<&AccessToken>,
     ) -> Result<(), Failure> {
         let range = format!("bytes={}-{}", prefix.len(), end.saturating_sub(1));
-        let request = self.client.http().get(url.clone()).header(RANGE, range);
-        let mut response = answer(request).await?;
+        let mut response = self.client.get(url, Some(&range), token).await?;
         if response.status() != StatusCode::PARTIAL_CONTENT {
             prefix.clear();
         }
@@ -165,11 +171,13 @@ impl HubCatalog {
         &self,
         url: &reqwest::Url,
         file_bytes: u64,
+        token: Option<AccessToken>,
     ) -> Result<Option<FileHeader>, Failure> {
         let mut prefix = Vec::new();
         let mut end = FIRST_HEADER_BYTES.min(file_bytes);
         loop {
-            self.fetch_up_to(url, &mut prefix, end).await?;
+            self.fetch_up_to(url, &mut prefix, end, token.as_ref())
+                .await?;
             match read_start(&prefix, file_bytes) {
                 Start::Header(header) => return Ok(Some(*header)),
                 Start::Longer(needed) if needed > MOST_HEADER_BYTES => return Ok(None),
@@ -238,8 +246,18 @@ impl ModelCatalog for HubCatalog {
     /// and its file metadata follows the redirect to the download server,
     /// whose checksum is another one. So the listing is asked of the hub
     /// directly, with the same HTTP client `hf-hub` uses.
+    ///
+    /// The hub lists a gated repository to anyone, but masks its SHA-256s
+    /// for whoever may not read it: it is then asked again with the token.
     fn list_files(&self, repository: &RepositoryId) -> Result<Vec<ModelFile>, CatalogError> {
-        let entries = self.client.block_on(self.fetch_tree(repository))?;
+        let mut entries = self.client.block_on(self.fetch_tree(repository, None))?;
+        if entries.iter().any(hides_its_checksum)
+            && let Some(token) = self.client.token()
+        {
+            entries = self
+                .client
+                .block_on(self.fetch_tree(repository, Some(token)))?;
+        }
         Ok(entries.into_iter().filter_map(model_file).collect())
     }
 
@@ -248,6 +266,21 @@ impl ModelCatalog for HubCatalog {
     fn facts(&self, repository: &RepositoryId) -> Result<RepositoryFacts, CatalogError> {
         let model = self.client.block_on(self.fetch_details(repository))?;
         Ok(model.details.facts(&model.file_names()))
+    }
+
+    /// Asked of the address the hub's own Python client uses (`auth_check`).
+    /// The hub's API reference does not list it, but it answers for every
+    /// repository, without naming a file.
+    fn check_access(&self, repository: &RepositoryId) -> Result<(), CatalogError> {
+        let mut segments = vec!["api", "models"];
+        segments.extend(repository.as_str().split('/'));
+        segments.push("auth-check");
+        let url = hub_url(self.client.endpoint(), &segments)?;
+        self.client.ask(|token| {
+            let url = &url;
+            async move { self.client.get(url, None, token.as_ref()).await }
+        })?;
+        Ok(())
     }
 
     /// Asks for the first [`SIZES_BYTES`] bytes of a GGUF file, or for the
@@ -266,9 +299,15 @@ impl ModelCatalog for HubCatalog {
         };
         let url = file_url(self.client.endpoint(), &file)?;
         let end = file.file.size_bytes().min(most_bytes);
-        let mut start = Vec::new();
-        self.client
-            .block_on(self.fetch_up_to(&url, &mut start, end))?;
+        let start = self.client.ask(|token| {
+            let url = &url;
+            async move {
+                let mut start = Vec::new();
+                self.fetch_up_to(url, &mut start, end, token.as_ref())
+                    .await?;
+                Ok(start)
+            }
+        })?;
         Ok(match format {
             ModelFormat::Gguf => libria_gguf::read_conversation(&start),
             ModelFormat::Safetensors => config::conversation_memory(&start),
@@ -283,7 +322,7 @@ impl ModelCatalog for HubCatalog {
         let url = file_url(self.client.endpoint(), file)?;
         let header = self
             .client
-            .block_on(self.fetch_header(&url, file.file.size_bytes()))?;
+            .ask(|token| self.fetch_header(&url, file.file.size_bytes(), token))?;
         Ok(header)
     }
 }
@@ -359,7 +398,7 @@ impl HubCatalog {
 }
 
 /// The address of `segments` on the hub at `endpoint`.
-fn hub_url(endpoint: &str, segments: &[&str]) -> Result<reqwest::Url, Failure> {
+pub(crate) fn hub_url(endpoint: &str, segments: &[&str]) -> Result<reqwest::Url, Failure> {
     let mut url = reqwest::Url::parse(endpoint).map_err(|error| Failure::Hub(error.to_string()))?;
     url.path_segments_mut()
         .map_err(|()| Failure::Hub(format!("{endpoint} cannot take a path")))?
@@ -383,20 +422,6 @@ fn file_url(endpoint: &str, file: &RemoteFile) -> Result<reqwest::Url, Failure> 
     segments.extend(["resolve", "main"]);
     segments.extend(file.file.name().split('/'));
     hub_url(endpoint, &segments)
-}
-
-/// Sends `request` and gives the hub's answer, or what went wrong when it
-/// is not a success.
-async fn answer(request: reqwest::RequestBuilder) -> Result<reqwest::Response, Failure> {
-    let response = request
-        .send()
-        .await
-        .map_err(|error| Failure::from_http(&error))?;
-    if response.status().is_success() {
-        Ok(response)
-    } else {
-        Err(failure_of(response).await)
-    }
 }
 
 /// The address of the page after `current`, from the `Link` header the
@@ -427,26 +452,6 @@ fn link_to_next(headers: &HeaderMap) -> Option<reqwest::Url> {
         })
 }
 
-/// What went wrong, from an answer that is not a success.
-async fn failure_of(response: reqwest::Response) -> Failure {
-    let status = response.status().as_u16();
-    let headers = response.headers();
-    let error_code = headers
-        .get("x-error-code")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    let retry_after = headers
-        .get(RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse().ok())
-        .map(Duration::from_secs);
-    let message = response
-        .text()
-        .await
-        .unwrap_or_else(|error| describe(&error));
-    Failure::from_status(status, error_code.as_deref(), retry_after, message)
-}
-
 /// One entry of the hub's file listing: a file or a folder.
 #[derive(Debug, Deserialize)]
 struct TreeEntry {
@@ -470,6 +475,15 @@ struct LfsPointer {
     oid: String,
     /// The file's size, in bytes.
     size: u64,
+}
+
+/// Whether the hub masked the checksum of `entry` with asterisks, as it does
+/// for a gated repository's files.
+fn hides_its_checksum(entry: &TreeEntry) -> bool {
+    entry
+        .lfs
+        .as_ref()
+        .is_some_and(|lfs| lfs.oid.starts_with('*'))
 }
 
 /// The file an entry of the listing stands for, with its checksum: the

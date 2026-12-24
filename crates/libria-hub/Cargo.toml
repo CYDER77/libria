@@ -51,6 +51,8 @@ libria-application = { workspace = true, features = ["test-support"] }
 libria-gguf = { workspace = true, features = ["test-support"] }
 # A fresh models folder per test, removed afterwards.
 tempfile = "3.27.0"
+# Checks that the user's token stays out of the log, at its most talkative.
+tracing-subscriber = "0.3.23"
 
 [lints]
 workspace = true

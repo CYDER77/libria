@@ -59,6 +59,10 @@ impl ModelCatalog for ServedCatalog {
         self.catalog.facts(repository)
     }
 
+    fn check_access(&self, repository: &RepositoryId) -> Result<(), CatalogError> {
+        self.catalog.check_access(repository)
+    }
+
     fn conversation_memory(
         &self,
         package: &RemotePackage,

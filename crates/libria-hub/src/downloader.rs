@@ -7,14 +7,15 @@ use std::pin::pin;
 use std::time::{Duration, UNIX_EPOCH};
 
 use futures::StreamExt;
+use hf_hub::HFClient;
 use hf_hub::repository::download::HFByteStream;
 use libria_application::ports::{
     DownloadError, DownloadListener, DownloadOutcome, DownloadedFile, ModelDownloader,
 };
-use libria_domain::{Checksum, DownloadProgress, RemoteFile, Timestamp};
+use libria_domain::{AccessRefusal, Checksum, DownloadProgress, RemoteFile, Timestamp};
 
 use crate::client::HubClient;
-use crate::failure::Failure;
+use crate::failure::{Asked, Failure};
 use crate::hasher::FileHasher;
 use crate::header::HeaderWatch;
 use crate::saved_hash;
@@ -32,6 +33,10 @@ const READ_PIECE: usize = 1024 * 1024;
 /// an app killed in the middle of a download reads back at most this much
 /// when the download resumes.
 const SAVE_EVERY: u64 = 128 * 1024 * 1024;
+
+/// The hub's answer to a download: how many bytes it says will come, and
+/// the bytes.
+type Answer = (Option<u64>, HFByteStream);
 
 /// Downloads model files from the Hugging Face hub into LibrIA's models
 /// folder, never into the Hugging Face cache other tools share.
@@ -91,19 +96,41 @@ impl HubDownloader {
         }
     }
 
-    /// Asks the hub for the bytes of `file` from `start` to its end; gives
-    /// `None` when `listener` says to stop before the hub answers.
+    /// Asks the hub for the bytes of `file` from `start` to its end, without
+    /// a token, then with the user's when the hub wants one; gives `None`
+    /// when `listener` says to stop before the hub answers.
     fn request(
         &self,
         file: &RemoteFile,
         start: u64,
         listener: &mut dyn DownloadListener,
-    ) -> Result<Option<(Option<u64>, HFByteStream)>, DownloadError> {
-        let total = file.file.size_bytes();
-        let repository = self
+    ) -> Result<Option<Answer>, DownloadError> {
+        let anonymous = self.client.hub();
+        let answer = self.request_as(anonymous, Asked::Anonymously, file, start, listener);
+        if answer.as_ref().err() != Some(&DownloadError::AccessRefused(AccessRefusal::NoToken)) {
+            return answer;
+        }
+        let Some(token) = self.client.token() else {
+            return answer;
+        };
+        let hub = self
             .client
-            .hub()
-            .model(file.repository.owner(), file.repository.name());
+            .hub_with(&token)
+            .map_err(|error| Failure::from_hf(&error, Asked::WithToken))?;
+        self.request_as(&hub, Asked::WithToken, file, start, listener)
+    }
+
+    /// The same, through `hub`, which asks as `asked` says.
+    fn request_as(
+        &self,
+        hub: &HFClient,
+        asked: Asked,
+        file: &RemoteFile,
+        start: u64,
+        listener: &mut dyn DownloadListener,
+    ) -> Result<Option<Answer>, DownloadError> {
+        let total = file.file.size_bytes();
+        let repository = hub.model(file.repository.owner(), file.repository.name());
         let sending = repository
             .download_file_stream()
             .filename(file.file.name())
@@ -112,7 +139,7 @@ impl HubDownloader {
         match self.wait_for(sending, (start, total), listener)? {
             Some(answer) => answer
                 .map(Some)
-                .map_err(|error| Failure::from_hf(&error).into()),
+                .map_err(|error| Failure::from_hf(&error, asked).into()),
             None => Ok(None),
         }
     }
@@ -148,7 +175,9 @@ impl HubDownloader {
             let Some(piece) = next else {
                 break;
             };
-            let bytes = piece.map_err(|error| DownloadError::from(Failure::from_hf(&error)))?;
+            let bytes = piece.map_err(|error| {
+                DownloadError::from(Failure::from_hf(&error, Asked::Anonymously))
+            })?;
             if bytes.len() as u64 > total - partial.written {
                 return Err(DownloadError::Network(format!(
                     "the hub sent more than the {total} bytes of {}",

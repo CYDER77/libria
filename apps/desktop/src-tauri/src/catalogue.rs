@@ -5,13 +5,16 @@
 //! answer at once.
 
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
+use libria_application::account::TokenKeeper;
 use libria_application::ports::{
     EngineDescription, ModelCatalog, ModelDownloader, PageCursor, PageRequest, SystemMemory,
 };
 use libria_application::use_cases::{self, EngineDescriptions, FileJudge};
 use libria_domain::RepositoryId;
 
+use crate::account::token_kept;
 use crate::error_code::code_of;
 use crate::{
     CheckedFileView, DownloadRequestView, ErrorCode, FormatView, QualityView, RepositoryFilesView,
@@ -59,6 +62,7 @@ pub struct Catalogue {
     downloads: Box<dyn ModelDownloader + Send + Sync>,
     page_url: PageAddress,
     engines: Engines,
+    keeper: Arc<TokenKeeper>,
 }
 
 impl Catalogue {
@@ -66,13 +70,15 @@ impl Catalogue {
     /// they fit in `memory`, finding what earlier downloads left of them
     /// with `downloads` (on the folder the worker downloads to), naming
     /// each repository's page with `page_url`, and telling whether LibrIA
-    /// can run a model by what its `engines` run.
+    /// can run a model by what its `engines` run. Whether a gated repository
+    /// may open depends on the token `keeper` keeps.
     pub fn new(
         catalog: impl ModelCatalog + Send + Sync + 'static,
         memory: impl SystemMemory + Send + Sync + 'static,
         downloads: impl ModelDownloader + Send + Sync + 'static,
         page_url: impl Fn(&RepositoryId) -> String + Send + Sync + 'static,
         engines: Engines,
+        keeper: Arc<TokenKeeper>,
     ) -> Self {
         Self {
             catalog: Box::new(catalog),
@@ -80,7 +86,15 @@ impl Catalogue {
             downloads: Box::new(downloads),
             page_url: Box::new(page_url),
             engines,
+            keeper,
         }
+    }
+
+    /// The address of the page of `repository` ("owner/name") on the
+    /// catalogue's site, where the user accepts its terms.
+    pub fn repository_page(&self, repository: &str) -> Result<String, ErrorCode> {
+        let repository = RepositoryId::new(repository).map_err(ErrorCode::from)?;
+        Ok((self.page_url)(&repository))
     }
 
     /// One page of the repositories whose name contains `text` (every one,
@@ -102,10 +116,13 @@ impl Catalogue {
         let page = use_cases::search_models(self.catalog.as_ref(), text, format, &request)
             .map_err(code_of)?;
         let engines = self.engines.descriptions();
+        // The keychain is not opened for a search that needs no token.
+        let has_token =
+            page.items.iter().any(|model| model.facts.gated) && token_kept(&self.keeper).is_some();
         Ok(SearchPageView::new(
             page,
             &self.page_url,
-            |model, format| use_cases::judge_found(engines.of(format), model),
+            |model, format| use_cases::judge_found(engines.of(format), model, has_token),
         ))
     }
 
@@ -148,13 +165,14 @@ impl Catalogue {
 #[cfg(test)]
 mod tests {
     use libria_application::fakes::{
-        FakeEngineDescription, FakeModelCatalog, FakeModelDownloader, FakeSystemMemory,
-        gguf_abilities, gguf_chat_header,
+        FakeEngineDescription, FakeModelCatalog, FakeModelDownloader, FakeSecretStore,
+        FakeSystemMemory, gguf_abilities, gguf_chat_header,
     };
-    use libria_application::ports::CatalogError;
+    use libria_application::ports::{CatalogError, SavedToken, SecretStoreError};
     use libria_domain::{
-        CatalogTemplate, ChatTemplate, EngineAbilities, FileHeader, FormatFacts, HeaderFacts,
-        ModelFile, ModelFormat, RemoteFile, RemoteModel, RepositoryFacts, Sha256, WeightsSize,
+        AccessRefusal, AccessToken, CatalogAccount, CatalogTemplate, ChatTemplate, EngineAbilities,
+        FileHeader, FormatFacts, HeaderFacts, ModelFile, ModelFormat, RemoteFile, RemoteModel,
+        RepositoryFacts, Sha256, WeightsSize,
     };
 
     use super::*;
@@ -237,12 +255,22 @@ mod tests {
     }
 
     fn catalogue_of(catalog: FakeModelCatalog, downloads: FakeModelDownloader) -> Catalogue {
+        catalogue_with(catalog, downloads, FakeSecretStore::default())
+    }
+
+    /// The same, for a user whose token is in `keychain`.
+    fn catalogue_with(
+        catalog: FakeModelCatalog,
+        downloads: FakeModelDownloader,
+        keychain: FakeSecretStore,
+    ) -> Catalogue {
         Catalogue::new(
             catalog,
             FakeSystemMemory::with_available(10 * GIB).out_of(16 * GIB),
             downloads,
             page_url,
             engines(),
+            Arc::new(TokenKeeper::new(keychain)),
         )
     }
 
@@ -368,10 +396,75 @@ mod tests {
             unusable(ErrorCode::NotChatModel, Some("bert")),
             USABLE,
             unusable(ErrorCode::IncompleteModel, None),
-            unusable(ErrorCode::AccessDenied, None),
+            unusable(ErrorCode::TokenMissing, None),
             VerdictView::NotJudged,
         ];
         assert_eq!(found, expected.map(|verdict| (FormatView::Gguf, verdict)));
+    }
+
+    /// A keychain that keeps a token.
+    fn keychain() -> FakeSecretStore {
+        FakeSecretStore::holding(SavedToken {
+            token: AccessToken::new("hf_nico").unwrap(),
+            account: CatalogAccount {
+                name: "nico".to_owned(),
+                reads_gated: true,
+            },
+        })
+    }
+
+    #[test]
+    fn with_a_token_a_gated_repository_is_to_be_opened_to_know() {
+        let mut gated = gguf("meta-llama/Llama-GGUF", "qwen2");
+        gated.facts.gated = true;
+        let search = |keychain| {
+            let catalog = FakeModelCatalog::with_models(vec![gated.clone()]);
+            let catalogue = catalogue_with(catalog, FakeModelDownloader::default(), keychain);
+            let page = catalogue.search("", None, None).unwrap();
+            page.models[0].offers[0].verdict.clone()
+        };
+
+        assert_eq!(search(keychain()), VerdictView::NotJudged);
+        // A keychain that does not answer gives no token.
+        assert_eq!(
+            search(FakeSecretStore::failing(SecretStoreError::Locked)),
+            unusable(ErrorCode::TokenMissing, None)
+        );
+    }
+
+    #[test]
+    fn a_search_that_finds_no_gated_repository_leaves_the_keychain_alone() {
+        let keychain = keychain();
+        let catalog = FakeModelCatalog::with_models(vec![gguf("Qwen/Qwen2.5-GGUF", "qwen2")]);
+        let catalogue = catalogue_with(catalog, FakeModelDownloader::default(), keychain.clone());
+
+        catalogue.search("", None, None).unwrap();
+
+        assert_eq!(keychain.reads(), 0);
+    }
+
+    #[test]
+    fn opening_a_gated_repository_says_why_it_is_closed_before_any_download() {
+        let catalog = FakeModelCatalog::default()
+            .with_files(repository(), vec![file("small-q4_k_m.gguf", 4 * GIB)])
+            .with_facts(
+                repository(),
+                RepositoryFacts {
+                    gated: true,
+                    ..RepositoryFacts::default()
+                },
+            )
+            .with_access(repository(), Err(AccessRefusal::TermsNotAccepted));
+        let catalogue = catalogue_of(catalog, FakeModelDownloader::default());
+
+        assert_eq!(
+            catalogue.list_files(repository().as_str()).map(drop),
+            Err(ErrorCode::TermsNotAccepted)
+        );
+        assert_eq!(
+            catalogue.repository_page(repository().as_str()),
+            Ok("https://hub.example/Qwen/Qwen2.5-7B-Instruct-GGUF".to_owned())
+        );
     }
 
     #[test]

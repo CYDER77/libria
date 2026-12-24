@@ -4,7 +4,8 @@
   found (the most downloaded ones while the field is empty), each with its
   formats, its author, its downloads, its licence and its architecture. One
   LibrIA cannot use is greyed, with the reason, and still opens; one nothing
-  is known of is marked. Or the repository opened, to choose one of its
+  is known of is marked, and a gated one that only opening tells the access
+  to. Or the repository opened, to choose one of its
   models.
 -->
 <script lang="ts">
@@ -24,9 +25,10 @@
     /** Asks to accept the licence of `model`, then downloads `file`. */
     onDownload: (model: RemoteModelView, file: FileChoice) => void
     onOpenLink: (url: string) => void
+    onOpenSettings: () => void
   }
 
-  let { catalogue, models, onDownload, onOpenLink }: Props = $props()
+  let { catalogue, models, onDownload, onOpenLink, onOpenSettings }: Props = $props()
 
   const m = $derived(i18n.m.models)
 
@@ -36,6 +38,7 @@
   // Not an `$effect`: what `start` reads must not make it run again.
   onMount(() => {
     void catalogue.start()
+    return () => catalogue.hide()
   })
 </script>
 
@@ -48,6 +51,7 @@
     onRetry={() => catalogue.retryFiles()}
     onDownload={(file) => onDownload(opened.model, file)}
     {onOpenLink}
+    {onOpenSettings}
   />
 {:else}
   <div class="discover">
@@ -106,7 +110,9 @@
                 {#each model.offers as { format } (format)}
                   <span class="badge">{m.formats[format]}</span>
                 {/each}
-                {#if standing === 'not_judged'}
+                {#if standing === 'not_judged' && model.gated}
+                  <span class="badge" title={m.gatedToOpen}>{m.gated}</span>
+                {:else if standing === 'not_judged'}
                   <span class="badge" title={m.notJudgedHint}>{m.notJudged}</span>
                 {/if}
               </span>

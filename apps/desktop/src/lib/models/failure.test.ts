@@ -39,7 +39,9 @@ describe('failureMessage', () => {
 
   it.each([
     'offline',
-    'access_denied',
+    'token_missing',
+    'token_refused',
+    'terms_not_accepted',
     'timed_out',
     'remote_file_not_found',
     'network_failure',

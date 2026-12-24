@@ -19,8 +19,8 @@
 use std::num::NonZeroUsize;
 
 use libria_domain::{
-    CatalogTemplate, ChatTemplate, FormatFacts, GitBlobSha1, ModelFile, ModelFormat, ModelPackage,
-    RemoteFile, RemoteModel, RemotePackage, RepositoryFacts, RepositoryId, Sha256,
+    AccessRefusal, CatalogTemplate, ChatTemplate, FormatFacts, GitBlobSha1, ModelFile, ModelFormat,
+    ModelPackage, RemoteFile, RemoteModel, RemotePackage, RepositoryFacts, RepositoryId, Sha256,
 };
 
 use crate::ports::{CatalogError, ModelCatalog, Page, PageRequest};
@@ -76,7 +76,10 @@ macro_rules! model_catalog_contract {
             the_files_of_a_repository_come_with_their_size_and_checksum,
             a_small_file_kept_in_git_comes_with_its_git_blob_id,
             a_file_in_a_folder_is_listed_with_its_path,
-            the_files_of_a_gated_repository_are_listed,
+            a_repository_that_is_not_gated_is_open_to_the_user,
+            a_gated_repository_is_refused_for_want_of_a_token,
+            the_access_to_an_unknown_repository_is_not_found,
+            listing_a_gated_repository_the_user_may_not_read_is_not_an_error,
             listing_the_files_of_an_unknown_repository_is_not_found,
             a_result_names_its_files_and_gives_what_is_known_of_its_models,
             the_facts_of_a_repository_are_those_its_search_gives,
@@ -511,20 +514,66 @@ pub fn a_file_in_a_folder_is_listed_with_its_path<C: ModelCatalog>(
     assert_eq!(files, split.files);
 }
 
-/// A gated repository lists its files like any other: only downloading
-/// them needs the publisher's approval.
-pub fn the_files_of_a_gated_repository_are_listed<C: ModelCatalog>(
-    new_catalog: &impl Fn(CatalogContent) -> C,
-) {
+/// A gated repository, in a catalogue that knows no account of the user's.
+fn gated_repository() -> CatalogRepository {
     let mut gated = repository("meta-llama/Llama-3.2-1B-Instruct-GGUF");
     gated.model.facts.gated = true;
+    gated
+}
+
+/// Anyone may download the files of a repository that is not gated.
+pub fn a_repository_that_is_not_gated_is_open_to_the_user<C: ModelCatalog>(
+    new_catalog: &impl Fn(CatalogContent) -> C,
+) {
+    let catalog = new_catalog(six_repositories());
+
+    for repository in six_repositories().repositories {
+        assert_eq!(catalog.check_access(&repository.model.repository), Ok(()));
+    }
+}
+
+/// Without a token, no account can be let into a gated repository: the user
+/// learns that a token is what they lack.
+pub fn a_gated_repository_is_refused_for_want_of_a_token<C: ModelCatalog>(
+    new_catalog: &impl Fn(CatalogContent) -> C,
+) {
+    let gated = gated_repository();
+    let catalog = new_catalog(CatalogContent {
+        repositories: vec![gated.clone()],
+    });
+
+    assert_eq!(
+        catalog.check_access(&gated.model.repository),
+        Err(CatalogError::AccessRefused(AccessRefusal::NoToken))
+    );
+}
+
+/// Asking about a repository the catalogue does not have is
+/// [`CatalogError::RepositoryNotFound`], not a refusal.
+pub fn the_access_to_an_unknown_repository_is_not_found<C: ModelCatalog>(
+    new_catalog: &impl Fn(CatalogContent) -> C,
+) {
+    let catalog = new_catalog(six_repositories());
+
+    assert_eq!(
+        catalog.check_access(&repository_id("nobody/Nothing-GGUF")),
+        Err(CatalogError::RepositoryNotFound)
+    );
+}
+
+/// Listing the files of a gated repository works for who may not download
+/// them: the catalogue may leave out those whose checksum it hides.
+pub fn listing_a_gated_repository_the_user_may_not_read_is_not_an_error<C: ModelCatalog>(
+    new_catalog: &impl Fn(CatalogContent) -> C,
+) {
+    let gated = gated_repository();
     let catalog = new_catalog(CatalogContent {
         repositories: vec![gated.clone()],
     });
 
     let files = catalog.list_files(&gated.model.repository).unwrap();
 
-    assert_eq!(files, gated.files);
+    assert!(files.iter().all(|file| gated.files.contains(file)));
 }
 
 /// Listing the files of a repository the catalogue does not have is

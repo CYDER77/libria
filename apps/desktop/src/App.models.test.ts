@@ -43,7 +43,7 @@ const UNREAD = remoteModel('someone/Unread-GGUF', { offers: [ggufOffer(null, NOT
 const GATED = remoteModel('meta-llama/Llama-3.2-1B-Instruct-GGUF', {
   gated: true,
   licence: 'llama3.2',
-  offers: [ggufOffer('llama', unusable('access_denied'))],
+  offers: [ggufOffer('llama', unusable('token_missing'))],
 })
 const UNLICENSED = remoteModel('someone/Unlicensed-GGUF', { licence: null })
 const SMALL = fileChoice('qwen2.5-0.5b-instruct-q4_k_m.gguf', 400_000_000, {
@@ -305,7 +305,7 @@ describe('Discover', () => {
     expect(usable.classList.contains('unusable')).toBe(false)
     const reasons = [
       [INKLING, en.models.unsupportedArchitectureShort('inkling2_loop')],
-      [GATED, en.models.reasons.access_denied],
+      [GATED, en.models.reasons.token_missing],
       [MAMBA, en.models.unsupportedArchitectureShort('mamba')],
       [cut, en.models.reasons.incomplete_model],
     ] as const
@@ -1040,14 +1040,36 @@ describe('a download', () => {
     expect(backend.resumes).toEqual([`${QWEN.repository}/${SMALL.name}`])
   })
 
-  it('says when Hugging Face refuses it', async () => {
+  it('refused by Hugging Face says why, and leads to where the user gets access', async () => {
     renderApp()
     await openRepository()
     await download()
 
-    backend.failDownload({ code: 'access_denied' })
+    backend.failDownload({ code: 'terms_not_accepted' })
 
-    expect(await within(fileRow(SMALL.name)).findByText(en.errors.access_denied)).toBeDefined()
+    const row = within(fileRow(SMALL.name))
+    expect(await row.findByText(en.errors.terms_not_accepted)).toBeDefined()
+    await userEvent.click(row.getByRole('button', { name: en.models.readTerms }))
+    expect(backend.opened).toEqual([QWEN.pageUrl])
+
+    // The same in My models, which only knows the repository's name.
+    await userEvent.click(tab(en.models.mine))
+    const downloads = within(screen.getByRole('region', { name: en.models.downloadsTitle }))
+    await userEvent.click(downloads.getByRole('button', { name: en.models.readTerms }))
+    await waitFor(() => expect(backend.opened).toEqual([QWEN.pageUrl, QWEN.pageUrl]))
+  })
+
+  it('refused for want of a token leads to the settings', async () => {
+    renderApp()
+    await openRepository()
+    await download()
+    await userEvent.click(tab(en.models.mine))
+
+    backend.failDownload({ code: 'token_missing' })
+
+    const downloads = within(screen.getByRole('region', { name: en.models.downloadsTitle }))
+    await userEvent.click(await downloads.findByRole('button', { name: en.models.openSettings }))
+    expect(screen.getByRole('heading', { name: en.settings.title })).toBeDefined()
   })
 
   it('stopped at its first bytes says why, and can only be removed', async () => {

@@ -44,7 +44,13 @@ export const ERROR_CODES = [
   'rate_limited',
   'repository_not_found',
   'remote_file_not_found',
-  'access_denied',
+  'token_missing',
+  'token_refused',
+  'terms_not_accepted',
+  'invalid_token',
+  'keychain_unavailable',
+  'keychain_locked',
+  'keychain_failure',
   'catalogue_unavailable',
   'network_failure',
   'download_storage_failure',
@@ -205,7 +211,9 @@ export type ReasonCode = Extract<
   | 'unsupported_quantization'
   | 'missing_chat_template'
   | 'unsupported_chat_template'
-  | 'access_denied'
+  | 'token_missing'
+  | 'token_refused'
+  | 'terms_not_accepted'
   | 'not_enough_memory'
 >
 
@@ -218,6 +226,24 @@ export interface Reason {
   neededBytes: number | null
   /** For too little memory: the bytes the computer has in all. */
   availableBytes: number | null
+}
+
+/**
+ * The user's account on Hugging Face, by the token LibrIA keeps, which never
+ * comes back to the page. Mirrors `AccountView` in src-tauri/src/account.rs.
+ */
+export interface AccountView {
+  name: string
+  /** Whether the token may read gated repositories. */
+  readsGated: boolean
+}
+
+/** The pages of Hugging Face about the user's tokens. Mirrors `TokenPagesView`. */
+export interface TokenPages {
+  /** Makes a token that can only read. */
+  create: string
+  /** Lists the user's tokens, to revoke one or change what it may do. */
+  manage: string
 }
 
 /** One page of a search. Mirrors `SearchPageView`. */
@@ -635,6 +661,46 @@ export function checkModelFile(file: DownloadRequest): Promise<CheckedFile | nul
   return invoke('check_model_file', { file })
 }
 
+/** The address of the page of `repository` on Hugging Face, where its terms are accepted. */
+export function repositoryPage(repository: string): Promise<string> {
+  return invoke('repository_page', { repository })
+}
+
+/**
+ * The user's account on Hugging Face, as it was when last checked, or null
+ * when they gave no token. Goes nowhere online, but the system's keychain
+ * may ask to be unlocked.
+ */
+export function account(): Promise<AccountView | null> {
+  return invoke('account')
+}
+
+/** The addresses where the user makes and revokes tokens. */
+export function tokenPages(): Promise<TokenPages> {
+  return invoke('token_pages')
+}
+
+/**
+ * Keeps `token` in the system's keychain once Hugging Face said whose it
+ * is; resolves with that account.
+ */
+export function saveToken(token: string): Promise<AccountView> {
+  return invoke('save_token', { token })
+}
+
+/**
+ * Asks Hugging Face whether it still accepts the token kept; resolves with
+ * its account as it is now, or null when there is no token.
+ */
+export function checkToken(): Promise<AccountView | null> {
+  return invoke('check_token')
+}
+
+/** Deletes the token from the system's keychain; Hugging Face still accepts it. */
+export function deleteToken(): Promise<void> {
+  return invoke('delete_token')
+}
+
 /** Every download not ended yet, in the order asked. */
 export function listDownloads(): Promise<DownloadView[]> {
   return invoke('list_downloads')
@@ -812,6 +878,12 @@ export const tauriBackend: Backend = {
   searchModels,
   listModelFiles,
   checkModelFile,
+  repositoryPage,
+  account,
+  tokenPages,
+  saveToken,
+  checkToken,
+  deleteToken,
   listDownloads,
   startDownload,
   pauseDownload,

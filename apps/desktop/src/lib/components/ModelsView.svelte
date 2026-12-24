@@ -29,6 +29,9 @@
     onRemove: (model: LocalModelView) => void
     onDownload: (model: RemoteModelView, file: FileChoice) => void
     onOpenLink: (url: string) => void
+    /** Opens the page of a repository, by its name, on Hugging Face. */
+    onOpenPage: (repository: string) => void
+    onOpenSettings: () => void
     /** Puts text on the clipboard. */
     onCopy: (text: string) => Promise<void>
   }
@@ -45,6 +48,8 @@
     onRemove,
     onDownload,
     onOpenLink,
+    onOpenPage,
+    onOpenSettings,
     onCopy,
   }: Props = $props()
 
@@ -77,9 +82,18 @@
 
     <div class="panel" id="models-panel" role="tabpanel" aria-labelledby="models-tab-{tab}">
       {#if tab === 'mine'}
-        <MyModels {models} {model} {canChooseModel} {onUse} {onRemove} {onCopy} />
+        <MyModels
+          {models}
+          {model}
+          {canChooseModel}
+          {onUse}
+          {onRemove}
+          {onOpenPage}
+          {onOpenSettings}
+          {onCopy}
+        />
       {:else}
-        <Discover {catalogue} {models} {onDownload} {onOpenLink} />
+        <Discover {catalogue} {models} {onDownload} {onOpenLink} {onOpenSettings} />
       {/if}
     </div>
   </div>

@@ -61,6 +61,12 @@ test-both-formats: engine
 test-hub:
     cargo test -p libria-hub --test real_hub -- --ignored
 
+# On the system's own keychain, unlocked: each test makes an entry of its own
+# and deletes it. GNOME Keyring asks for its password when it is locked.
+# Run the tests that need the operating system's keychain.
+test-keychain:
+    cargo test -p libria-keychain --test real_keychain -- --ignored
+
 # The hub's answers are kept in compat/cache: `just census --offline` judges
 # the same facts again after a change of the code, `--refresh` asks for them
 # again; `--deep` also reads one file header per GGUF repository, some 2 GB

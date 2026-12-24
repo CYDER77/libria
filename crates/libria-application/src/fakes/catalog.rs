@@ -1,8 +1,8 @@
 use std::sync::{Mutex, PoisonError};
 
 use libria_domain::{
-    ConversationMemory, FileHeader, ModelFile, ModelFormat, RemoteFile, RemoteModel, RemotePackage,
-    RepositoryFacts, RepositoryId,
+    AccessRefusal, ConversationMemory, FileHeader, ModelFile, ModelFormat, RemoteFile, RemoteModel,
+    RemotePackage, RepositoryFacts, RepositoryId,
 };
 
 use crate::ports::{CatalogError, ModelCatalog, Page, PageCursor, PageRequest};
@@ -21,6 +21,7 @@ pub struct FakeModelCatalog {
     // A `Mutex` lets a method that only borrows the catalogue note the
     // call, whatever thread it comes from.
     headers_read: Mutex<Vec<RemoteFile>>,
+    access: Vec<(RepositoryId, Result<(), AccessRefusal>)>,
     conversations: Vec<(String, ConversationMemory)>,
     memories_read: Mutex<Vec<String>>,
     memory_failure: Option<CatalogError>,
@@ -54,6 +55,18 @@ impl FakeModelCatalog {
     /// asked for the facts of a repository.
     pub fn without_facts(mut self, error: CatalogError) -> Self {
         self.facts_failure = Some(error);
+        self
+    }
+
+    /// The same catalogue, which answers `access` when asked whether the user
+    /// may download the files of `repository`. Without it, a gated repository
+    /// is refused for want of a token, and any other is open.
+    pub fn with_access(
+        mut self,
+        repository: RepositoryId,
+        access: Result<(), AccessRefusal>,
+    ) -> Self {
+        self.access.push((repository, access));
         self
     }
 
@@ -163,6 +176,18 @@ impl ModelCatalog for FakeModelCatalog {
             (None, Some(model)) => Ok(model.facts.clone()),
             (None, None) if listed => Ok(RepositoryFacts::default()),
             (None, None) => Err(CatalogError::RepositoryNotFound),
+        }
+    }
+
+    fn check_access(&self, repository: &RepositoryId) -> Result<(), CatalogError> {
+        self.check_reachable()?;
+        let told = self.access.iter().find(|(id, _)| id == repository);
+        match told {
+            Some((_, access)) => access.map_err(CatalogError::AccessRefused),
+            None if self.facts(repository)?.gated => {
+                Err(CatalogError::AccessRefused(AccessRefusal::NoToken))
+            }
+            None => Ok(()),
         }
     }
 

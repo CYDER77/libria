@@ -1,8 +1,9 @@
 use libria_application::ApplicationError;
 use libria_application::ports::{
     CatalogError, DownloadError, DownloadListError, InferenceError, LibraryError, RepositoryError,
+    SecretStoreError,
 };
-use libria_domain::{DomainError, Reason};
+use libria_domain::{AccessRefusal, DomainError, Reason};
 use serde::Serialize;
 
 /// Why a command failed, as a stable code the frontend translates into the
@@ -97,9 +98,24 @@ pub enum ErrorCode {
     RepositoryNotFound,
     /// The catalogue has no such file any more, or it is private.
     RemoteFileNotFound,
-    /// The repository is gated: its publisher asks users to accept terms,
-    /// and LibrIA cannot use a catalogue account yet.
-    AccessDenied,
+    /// The repository is gated, its publisher asking users to accept terms,
+    /// and the user gave no token of an account that did.
+    TokenMissing,
+    /// The catalogue does not accept the user's token, or the token may not
+    /// read gated repositories.
+    TokenRefused,
+    /// The repository is gated, and the user's account did not accept its
+    /// terms, or was not approved yet.
+    TermsNotAccepted,
+    /// The text given as a token cannot be one.
+    InvalidToken,
+    /// The system has no keychain to keep the token in; details go to the
+    /// logs.
+    KeychainUnavailable,
+    /// The system's keychain stayed locked.
+    KeychainLocked,
+    /// The system's keychain failed; details go to the logs.
+    KeychainFailure,
     /// The catalogue failed, or gave an answer that could not be read;
     /// details go to the logs.
     CatalogueUnavailable,
@@ -160,6 +176,12 @@ pub(crate) fn code_of(error: ApplicationError) -> ErrorCode {
         ApplicationError::DownloadList(DownloadListError::Storage(details)) => {
             tracing::error!("list of downloads failure: {details}");
         }
+        ApplicationError::SecretStore(SecretStoreError::Unavailable(details)) => {
+            tracing::warn!("no keychain to keep the token in: {details}");
+        }
+        ApplicationError::SecretStore(SecretStoreError::Failure(details)) => {
+            tracing::error!("keychain failure: {details}");
+        }
         _ => {}
     }
     error.into()
@@ -183,6 +205,8 @@ impl From<ApplicationError> for ErrorCode {
             ApplicationError::Unusable(reason) => reason.into(),
             ApplicationError::NotEnoughDiskSpace { .. } => Self::NotEnoughDiskSpace,
             ApplicationError::ChecksumMismatch => Self::ChecksumMismatch,
+            ApplicationError::SecretStore(error) => error.into(),
+            ApplicationError::TokenRefused => Self::TokenRefused,
             // A bug in the downloader, which the transfer thread logs.
             ApplicationError::TransferStopped => Self::Internal,
             // Kept in the same database file as the library, beside it.
@@ -223,6 +247,7 @@ impl From<DomainError> for ErrorCode {
             // no repository id, or no file name, names nothing there.
             DomainError::InvalidRepositoryId => Self::RepositoryNotFound,
             DomainError::EmptyFileName => Self::RemoteFileNotFound,
+            DomainError::InvalidToken => Self::InvalidToken,
             // The page sends back the files and checksums the catalogue
             // gave it, and the downloader checks the progress it reports:
             // only a bug breaks these.
@@ -275,8 +300,30 @@ impl From<Reason> for ErrorCode {
             }
             Reason::NoChatTemplate => Self::MissingChatTemplate,
             Reason::UnsupportedChatTemplate => Self::UnsupportedChatTemplate,
-            Reason::Gated => Self::AccessDenied,
+            Reason::AccessRefused(refusal) => refusal.into(),
             Reason::TooLarge(_) => Self::NotEnoughMemory,
+        }
+    }
+}
+
+/// The same code whether the catalogue refused a listing or a download.
+impl From<AccessRefusal> for ErrorCode {
+    fn from(refusal: AccessRefusal) -> Self {
+        match refusal {
+            AccessRefusal::NoToken => Self::TokenMissing,
+            AccessRefusal::TokenRefused => Self::TokenRefused,
+            AccessRefusal::TermsNotAccepted => Self::TermsNotAccepted,
+        }
+    }
+}
+
+impl From<SecretStoreError> for ErrorCode {
+    fn from(error: SecretStoreError) -> Self {
+        match error {
+            // The caller logs the details before they are dropped here.
+            SecretStoreError::Unavailable(_) => Self::KeychainUnavailable,
+            SecretStoreError::Locked => Self::KeychainLocked,
+            SecretStoreError::Failure(_) => Self::KeychainFailure,
         }
     }
 }
@@ -285,6 +332,7 @@ impl From<CatalogError> for ErrorCode {
     fn from(error: CatalogError) -> Self {
         match error {
             CatalogError::RepositoryNotFound => Self::RepositoryNotFound,
+            CatalogError::AccessRefused(refusal) => refusal.into(),
             CatalogError::Offline => Self::Offline,
             CatalogError::TimedOut => Self::TimedOut,
             CatalogError::RateLimited { .. } => Self::RateLimited,
@@ -297,7 +345,7 @@ impl From<CatalogError> for ErrorCode {
 impl From<DownloadError> for ErrorCode {
     fn from(error: DownloadError) -> Self {
         match error {
-            DownloadError::AccessDenied => Self::AccessDenied,
+            DownloadError::AccessRefused(refusal) => refusal.into(),
             DownloadError::NotFound => Self::RemoteFileNotFound,
             DownloadError::Offline => Self::Offline,
             DownloadError::TimedOut => Self::TimedOut,
@@ -336,7 +384,17 @@ mod tests {
 
     #[test]
     fn the_details_a_code_drops_are_logged_first() {
-        let cases: [(ApplicationError, ErrorCode, &str); 17] = [
+        let cases: [(ApplicationError, ErrorCode, &str); 19] = [
+            (
+                SecretStoreError::Unavailable("no session bus".to_owned()).into(),
+                ErrorCode::KeychainUnavailable,
+                "no session bus",
+            ),
+            (
+                SecretStoreError::Failure("the bus hung up".to_owned()).into(),
+                ErrorCode::KeychainFailure,
+                "the bus hung up",
+            ),
             (
                 InferenceError::EngineFailure("out of memory".to_owned()).into(),
                 ErrorCode::EngineFailure,
@@ -534,7 +592,29 @@ mod tests {
                 CatalogError::Unavailable("502 Bad Gateway".to_owned()).into(),
                 ErrorCode::CatalogueUnavailable,
             ),
-            (DownloadError::AccessDenied.into(), ErrorCode::AccessDenied),
+            (
+                CatalogError::AccessRefused(AccessRefusal::NoToken).into(),
+                ErrorCode::TokenMissing,
+            ),
+            (
+                DownloadError::AccessRefused(AccessRefusal::TokenRefused).into(),
+                ErrorCode::TokenRefused,
+            ),
+            (
+                DownloadError::AccessRefused(AccessRefusal::TermsNotAccepted).into(),
+                ErrorCode::TermsNotAccepted,
+            ),
+            (ApplicationError::TokenRefused, ErrorCode::TokenRefused),
+            (DomainError::InvalidToken.into(), ErrorCode::InvalidToken),
+            (
+                SecretStoreError::Unavailable("no bus".to_owned()).into(),
+                ErrorCode::KeychainUnavailable,
+            ),
+            (SecretStoreError::Locked.into(), ErrorCode::KeychainLocked),
+            (
+                SecretStoreError::Failure("the bus hung up".to_owned()).into(),
+                ErrorCode::KeychainFailure,
+            ),
             (
                 DownloadError::NotFound.into(),
                 ErrorCode::RemoteFileNotFound,
@@ -622,7 +702,18 @@ mod tests {
                 Reason::UnsupportedChatTemplate,
                 ErrorCode::UnsupportedChatTemplate,
             ),
-            (Reason::Gated, ErrorCode::AccessDenied),
+            (
+                Reason::AccessRefused(AccessRefusal::NoToken),
+                ErrorCode::TokenMissing,
+            ),
+            (
+                Reason::AccessRefused(AccessRefusal::TokenRefused),
+                ErrorCode::TokenRefused,
+            ),
+            (
+                Reason::AccessRefused(AccessRefusal::TermsNotAccepted),
+                ErrorCode::TermsNotAccepted,
+            ),
             (Reason::TooLarge(None), ErrorCode::NotEnoughMemory),
         ];
 
@@ -678,7 +769,13 @@ mod tests {
             (ErrorCode::RateLimited, "rate_limited"),
             (ErrorCode::RepositoryNotFound, "repository_not_found"),
             (ErrorCode::RemoteFileNotFound, "remote_file_not_found"),
-            (ErrorCode::AccessDenied, "access_denied"),
+            (ErrorCode::TokenMissing, "token_missing"),
+            (ErrorCode::TokenRefused, "token_refused"),
+            (ErrorCode::TermsNotAccepted, "terms_not_accepted"),
+            (ErrorCode::InvalidToken, "invalid_token"),
+            (ErrorCode::KeychainUnavailable, "keychain_unavailable"),
+            (ErrorCode::KeychainLocked, "keychain_locked"),
+            (ErrorCode::KeychainFailure, "keychain_failure"),
             (ErrorCode::CatalogueUnavailable, "catalogue_unavailable"),
             (ErrorCode::NetworkFailure, "network_failure"),
             (
@@ -696,7 +793,7 @@ mod tests {
     }
 
     /// Every code, in declaration order.
-    const EVERY_CODE: [ErrorCode; 40] = [
+    const EVERY_CODE: [ErrorCode; 46] = [
         ErrorCode::EmptyMessage,
         ErrorCode::InvalidModelPath,
         ErrorCode::ModelNotFound,
@@ -730,7 +827,13 @@ mod tests {
         ErrorCode::RateLimited,
         ErrorCode::RepositoryNotFound,
         ErrorCode::RemoteFileNotFound,
-        ErrorCode::AccessDenied,
+        ErrorCode::TokenMissing,
+        ErrorCode::TokenRefused,
+        ErrorCode::TermsNotAccepted,
+        ErrorCode::InvalidToken,
+        ErrorCode::KeychainUnavailable,
+        ErrorCode::KeychainLocked,
+        ErrorCode::KeychainFailure,
         ErrorCode::CatalogueUnavailable,
         ErrorCode::NetworkFailure,
         ErrorCode::DownloadStorageFailure,
@@ -777,7 +880,13 @@ mod tests {
             | ErrorCode::RateLimited
             | ErrorCode::RepositoryNotFound
             | ErrorCode::RemoteFileNotFound
-            | ErrorCode::AccessDenied
+            | ErrorCode::TokenMissing
+            | ErrorCode::TokenRefused
+            | ErrorCode::TermsNotAccepted
+            | ErrorCode::InvalidToken
+            | ErrorCode::KeychainUnavailable
+            | ErrorCode::KeychainLocked
+            | ErrorCode::KeychainFailure
             | ErrorCode::CatalogueUnavailable
             | ErrorCode::NetworkFailure
             | ErrorCode::DownloadStorageFailure

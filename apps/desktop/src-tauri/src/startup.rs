@@ -109,6 +109,17 @@ pub(crate) fn models_folder(data_folder: &Path, development: bool) -> PathBuf {
     data_folder.join(if development { "models-dev" } else { "models" })
 }
 
+/// The name of the app's entry in the system's keychain, which the user sees
+/// in its manager. Development builds keep their own token, as they keep
+/// their own database.
+pub(crate) fn keychain_name(development: bool) -> &'static str {
+    if development {
+        "LibrIA (development)"
+    } else {
+        "LibrIA"
+    }
+}
+
 /// What the app keeps in its database file: the conversations, the
 /// library of model files and the downloads not ended, each through a
 /// connection of its own.

@@ -6,6 +6,7 @@
 //! conversation's state changes as [`GENERATION_STATE_EVENT`] events, what
 //! it takes of the model's context window as [`CONTEXT_USE_EVENT`] ones.
 
+mod account;
 mod catalogue;
 mod commands;
 mod error_code;
@@ -16,6 +17,7 @@ mod system;
 mod views;
 mod worker;
 
+pub use account::{Account, AccountView, TokenPagesView};
 pub use catalogue::{Catalogue, Engines};
 pub use error_code::ErrorCode;
 pub use startup::StartupError;
@@ -37,9 +39,11 @@ pub use worker::{ChatWorker, Shutdown, WorkerEvents, WorkerPorts};
 use std::sync::Arc;
 use std::time::Duration;
 
+use libria_application::account::TokenKeeper;
 use libria_application::queue::StateChange;
 use libria_candle::CandleDescription;
-use libria_hub::{HubCatalog, HubClient, HubDownloader, HubOptions};
+use libria_hub::{HubAccounts, HubCatalog, HubClient, HubDownloader, HubOptions};
+use libria_keychain::KeychainStore;
 use libria_llama_server::LlamaServerDescription;
 use tauri::{App, AppHandle, Emitter, Manager, RunEvent};
 
@@ -73,6 +77,12 @@ fn start() -> Result<(), StartupError> {
             commands::search_models,
             commands::list_model_files,
             commands::check_model_file,
+            commands::repository_page,
+            commands::account,
+            commands::token_pages,
+            commands::save_token,
+            commands::check_token,
+            commands::delete_token,
             commands::list_downloads,
             commands::start_download,
             commands::pause_download,
@@ -128,9 +138,21 @@ fn start() -> Result<(), StartupError> {
 fn start_worker(app: &App) -> Result<ChatWorker, StartupError> {
     let data_folder = app.path().app_data_dir()?;
     let mut storage = startup::open_storage(&data_folder)?;
+    // The keychain is not read before the token is needed.
+    let keychain = KeychainStore::new(startup::keychain_name(cfg!(debug_assertions)));
+    let keeper = Arc::new(TokenKeeper::new(keychain));
     // One connection to the hub for the catalogue and every downloader. It
     // sends nothing until the user searches or downloads.
-    let client = HubClient::new(&HubOptions::default())?;
+    let client = HubClient::new(&HubOptions::default())?.with_token({
+        let keeper = Arc::clone(&keeper);
+        move || account::token_kept(&keeper)
+    });
+    let accounts = HubAccounts::new(client.clone());
+    let pages = TokenPagesView {
+        create: accounts.new_token_url(),
+        manage: accounts.tokens_url(),
+    };
+    app.manage(Arc::new(Account::new(Arc::clone(&keeper), accounts, pages)));
     let models = startup::models_folder(&data_folder, cfg!(debug_assertions));
     // Several downloaders on the same folder: one fetches files on the
     // worker's transfer thread while the others measure or delete what
@@ -154,6 +176,7 @@ fn start_worker(app: &App) -> Result<ChatWorker, StartupError> {
             gguf: Box::new(gguf_engine.clone()),
             safetensors: Box::new(CandleDescription::new()),
         },
+        keeper,
     )));
     let ports = WorkerPorts {
         engine: Box::new(engines(server)),

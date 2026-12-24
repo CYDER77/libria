@@ -26,11 +26,23 @@
     onUse: (model: LocalModelView) => void
     /** Asks to confirm the removal of `model`. */
     onRemove: (model: LocalModelView) => void
+    /** Opens the page of a repository, by its name, on Hugging Face. */
+    onOpenPage: (repository: string) => void
+    onOpenSettings: () => void
     /** Puts text on the clipboard. */
     onCopy: (text: string) => Promise<void>
   }
 
-  let { models, model, canChooseModel, onUse, onRemove, onCopy }: Props = $props()
+  let {
+    models,
+    model,
+    canChooseModel,
+    onUse,
+    onRemove,
+    onOpenPage,
+    onOpenSettings,
+    onCopy,
+  }: Props = $props()
 
   const m = $derived(i18n.m.models)
   const loadedPath = $derived(model.status === 'none' ? null : model.path)
@@ -76,6 +88,8 @@
               onPause={() => models.pause(download)}
               onResume={() => models.resume(download)}
               onCancel={() => models.cancel(download)}
+              onOpenPage={() => onOpenPage(download.repository)}
+              {onOpenSettings}
             />
           </li>
         {/each}

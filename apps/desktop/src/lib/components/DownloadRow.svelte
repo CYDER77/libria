@@ -2,8 +2,8 @@
   One download of My models: the model (a GGUF file, or a safetensors
   model named after its repository, with its number of files), its
   progress over all its files, its speed and the time it has left while it
-  runs, or why it failed, and the buttons that pause, resume, retry or
-  cancel it. Cancelling asks for no confirmation:
+  runs, or why it failed, with where to get the access that is missing, and
+  the buttons that pause, resume, retry or cancel it. Cancelling asks for no confirmation:
   what is lost is only a download, which can be asked again. One stopped at
   its first bytes, its model being one LibrIA cannot run, has nothing on
   disk: only why, and the button that takes it off the list.
@@ -15,6 +15,7 @@
   import { formatBytes, formatDuration, formatSpeed } from '../models/format'
   import { choiceName } from '../models/names'
   import { reasonText } from '../models/verdict'
+  import AccessRemedy from './AccessRemedy.svelte'
 
   interface Props {
     download: DownloadView
@@ -25,9 +26,21 @@
     onPause: () => void
     onResume: () => void
     onCancel: () => void
+    /** Opens the page of its repository on Hugging Face. */
+    onOpenPage: () => void
+    onOpenSettings: () => void
   }
 
-  let { download, speed, remaining, onPause, onResume, onCancel }: Props = $props()
+  let {
+    download,
+    speed,
+    remaining,
+    onPause,
+    onResume,
+    onCancel,
+    onOpenPage,
+    onOpenSettings,
+  }: Props = $props()
 
   const m = $derived(i18n.m.models)
   const locale = $derived(i18n.locale)
@@ -112,7 +125,10 @@
   </div>
 
   {#if download.failure !== null}
-    <p class="failure">{failureMessage(download.failure)}</p>
+    <div class="line">
+      <p class="failure">{failureMessage(download.failure)}</p>
+      <AccessRemedy code={download.failure.code} {onOpenSettings} {onOpenPage} />
+    </div>
   {/if}
 {/snippet}
 

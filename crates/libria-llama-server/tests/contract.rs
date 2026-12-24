@@ -63,8 +63,8 @@ mod description {
 
     use libria_application::ports::EngineDescription;
     use libria_domain::{
-        Candidate, ChatTemplate, ConversationMemory, EngineAbilities, ModelFacts, ModelFile,
-        Reason, Sha256, TemplateFact, Verdict, judge,
+        Access, Candidate, ChatTemplate, ConversationMemory, EngineAbilities, ModelFacts,
+        ModelFile, Reason, Sha256, TemplateFact, Verdict, judge,
     };
 
     use super::*;
@@ -126,7 +126,7 @@ mod description {
                 tensor_types: None,
                 quality: None,
                 quantization_method: None,
-                gated: false,
+                access: Access::Granted,
                 conversation: ConversationMemory::default(),
                 total_memory: None,
                 available_memory: None,

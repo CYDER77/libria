@@ -1,4 +1,6 @@
-use libria_domain::{EngineAbilities, Judgement, ModelFormat, Reason, RepositoryId, Verdict};
+use libria_domain::{
+    AccessRefusal, EngineAbilities, Judgement, ModelFormat, Reason, RepositoryId, Verdict,
+};
 
 /// The list a repository was judged for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,11 +77,11 @@ impl Row {
     /// gated: the hub hides the checksums of a gated repository's large
     /// files from whoever has not been granted access, and the catalogue
     /// leaves out a file without its checksum, so its models' files only
-    /// seem missing.
+    /// seem missing. The census has no token, like a user who gave none.
     pub(crate) fn verdict(&self) -> Verdict {
         match &self.best {
             Some(best) => best.verdict.clone(),
-            None if self.gated => Verdict::Unusable(Reason::Gated),
+            None if self.gated => Verdict::Unusable(Reason::AccessRefused(AccessRefusal::NoToken)),
             None => Verdict::Unusable(Reason::MissingFiles(None)),
         }
     }
@@ -167,7 +169,7 @@ mod tests {
     fn a_gated_repository_without_a_model_file_is_gated() {
         assert_eq!(
             row_without_model(true).verdict(),
-            Verdict::Unusable(Reason::Gated)
+            Verdict::Unusable(Reason::AccessRefused(AccessRefusal::NoToken))
         );
     }
 }

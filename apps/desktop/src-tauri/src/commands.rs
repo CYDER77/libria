@@ -20,10 +20,10 @@ use tauri::ipc::Channel;
 use crate::startup::StartupReport;
 use crate::views::{parse_id, parse_key};
 use crate::{
-    Catalogue, ChatWorker, CheckedFileView, ChunkView, ConversationSummaryView, ConversationView,
-    DownloadRequestView, DownloadView, ErrorCode, FormatView, LoadFailureView, LoadedModelView,
-    LocalModelView, ModelFailureView, RepositoryFilesView, SearchPageView, StartupProblemView,
-    ThinkingChoiceView,
+    Account, AccountView, Catalogue, ChatWorker, CheckedFileView, ChunkView,
+    ConversationSummaryView, ConversationView, DownloadRequestView, DownloadView, ErrorCode,
+    FormatView, LoadFailureView, LoadedModelView, LocalModelView, ModelFailureView,
+    RepositoryFilesView, SearchPageView, StartupProblemView, ThinkingChoiceView, TokenPagesView,
 };
 
 /// Resolves with why the app opened without its conversations, or `null`
@@ -113,6 +113,60 @@ pub async fn check_model_file(
 ) -> Result<Option<CheckedFileView>, ErrorCode> {
     let catalogue = Arc::clone(catalogue.inner());
     in_blocking_pool(move || catalogue.check_file(&file)).await
+}
+
+/// Resolves with the address of the page of `repository` ("owner/name") on
+/// the catalogue's site, where the user accepts its terms.
+#[tauri::command]
+pub fn repository_page(
+    repository: String,
+    catalogue: State<'_, Arc<Catalogue>>,
+) -> Result<String, ErrorCode> {
+    catalogue.repository_page(&repository)
+}
+
+/// Resolves with the user's account on the catalogue, or null when they gave
+/// no token. Nothing goes online, but the keychain may ask to be unlocked.
+#[tauri::command]
+pub async fn account(account: State<'_, Arc<Account>>) -> Result<Option<AccountView>, ErrorCode> {
+    let account = Arc::clone(account.inner());
+    in_blocking_pool(move || account.read()).await
+}
+
+/// Resolves with the addresses where the user makes and revokes tokens.
+#[tauri::command]
+pub fn token_pages(account: State<'_, Arc<Account>>) -> TokenPagesView {
+    account.token_pages()
+}
+
+/// Keeps `token`, which the user pasted, in the system's keychain, once the
+/// catalogue said whose it is; resolves with that account. Waits for the
+/// catalogue, over the network.
+#[tauri::command]
+pub async fn save_token(
+    token: String,
+    account: State<'_, Arc<Account>>,
+) -> Result<AccountView, ErrorCode> {
+    let account = Arc::clone(account.inner());
+    in_blocking_pool(move || account.save_token(&token)).await
+}
+
+/// Resolves with the account of the token kept, as the catalogue describes it
+/// now, or null when there is none. Waits for the catalogue, over the
+/// network.
+#[tauri::command]
+pub async fn check_token(
+    account: State<'_, Arc<Account>>,
+) -> Result<Option<AccountView>, ErrorCode> {
+    let account = Arc::clone(account.inner());
+    in_blocking_pool(move || account.check_token()).await
+}
+
+/// Deletes the user's token from the system's keychain.
+#[tauri::command]
+pub async fn delete_token(account: State<'_, Arc<Account>>) -> Result<(), ErrorCode> {
+    let account = Arc::clone(account.inner());
+    in_blocking_pool(move || account.delete_token()).await
 }
 
 /// Resolves with every download not ended yet, in the order asked.

@@ -1,4 +1,4 @@
-use crate::{Candidate, MemoryShortage};
+use crate::{AccessRefusal, Candidate, MemoryShortage};
 
 /// Whether LibrIA can run a model, as [`judge`](crate::judge) decides it
 /// from what is known of the model and of the engine of its format.
@@ -51,9 +51,9 @@ pub enum Reason {
     NoChatTemplate,
     /// The engine cannot apply the model's chat template.
     UnsupportedChatTemplate,
-    /// The repository asks users to accept terms or to be approved before
-    /// they may download its files, which LibrIA cannot do.
-    Gated,
+    /// The repository is gated, and the catalogue does not let the user
+    /// download its files, for the reason given here.
+    AccessRefused(AccessRefusal),
     /// The machine has too little memory for the model, by these sizes when
     /// they are known: the engine may say so without giving any.
     TooLarge(Option<MemoryShortage>),
@@ -73,7 +73,7 @@ impl Reason {
             Self::UnknownTensorType(_) => 7,
             Self::NoChatTemplate => 8,
             Self::UnsupportedChatTemplate => 9,
-            Self::Gated => 10,
+            Self::AccessRefused(_) => 10,
             Self::TooLarge(_) => 11,
         }
     }
@@ -112,6 +112,9 @@ pub enum MissingFact {
     TensorTypes,
     /// Whether the model has a chat template, and which.
     ChatTemplate,
+    /// Whether the catalogue lets the user's account download the files of
+    /// a gated repository.
+    Access,
 }
 
 /// A candidate and its verdict.
@@ -306,7 +309,7 @@ mod tests {
             Reason::UnknownTensorType("F8_E5M2".to_owned()),
             Reason::NoChatTemplate,
             Reason::UnsupportedChatTemplate,
-            Reason::Gated,
+            Reason::AccessRefused(AccessRefusal::NoToken),
             Reason::TooLarge(None),
         ];
 

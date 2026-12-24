@@ -1,7 +1,7 @@
 use libria_domain::{
-    Candidate, CandidateForm, ConversationMemory, Judgement, MemoryFit, ModelFormat, ModelPackage,
-    Quality, RemotePackage, RepositoryId, Verdict, estimate_memory_fit, estimate_memory_needed,
-    memory_margin,
+    Access, Candidate, CandidateForm, ConversationMemory, Judgement, MemoryFit, ModelFormat,
+    ModelPackage, Quality, RemotePackage, RepositoryId, Verdict, estimate_memory_fit,
+    estimate_memory_needed, memory_margin,
 };
 
 use super::download::bytes_on_disk;
@@ -86,6 +86,11 @@ impl FileChoice {
 /// file. When the catalogue lists the files and fails to say the rest, the
 /// models are not judged: the download will check them.
 ///
+/// A gated repository is listed only when it lets the user in, since the
+/// catalogue hides what a download needs of it from the others: the error is
+/// then `CatalogError::AccessRefused`, with the reason, before any
+/// download.
+///
 /// A file on disk that cannot be measured counts as none: the download
 /// itself will say what is wrong.
 pub fn list_model_files(
@@ -96,8 +101,11 @@ pub fn list_model_files(
     repository: &RepositoryId,
 ) -> Result<RepositoryFiles, ApplicationError> {
     let available_memory = memory.available_bytes();
-    let listed = catalog.list_files(repository)?;
     let facts = catalog.facts(repository).unwrap_or_default();
+    if facts.gated {
+        catalog.check_access(repository)?;
+    }
+    let listed = catalog.list_files(repository)?;
     let packages = ModelPackage::in_repository(&listed);
     let gguf = conversation_memory(catalog, repository, &packages, ModelFormat::Gguf);
     let safetensors = conversation_memory(catalog, repository, &packages, ModelFormat::Safetensors);
@@ -110,7 +118,14 @@ pub fn list_model_files(
             .into_iter()
             .flat_map(|format| {
                 let conversation = conversation_in(format);
-                judge_repository(engines.of(format), memory, &listed, &facts, conversation)
+                judge_repository(
+                    engines.of(format),
+                    memory,
+                    &listed,
+                    &facts,
+                    Access::Granted,
+                    conversation,
+                )
             })
             .partition(|judgement| judgement.candidate.form() == CandidateForm::Model);
     let mut files: Vec<FileChoice> = packages
@@ -184,8 +199,9 @@ fn verdict_on(package: &ModelPackage, judgements: &[Judgement]) -> Verdict {
 #[cfg(test)]
 mod tests {
     use libria_domain::{
-        CatalogTemplate, ChatTemplate, EngineAbilities, FormatFacts, GitBlobSha1, MissingFact,
-        ModelFile, ModelFormat, Quantization, Reason, RemoteFile, RepositoryFacts, Sha256, Warning,
+        AccessRefusal, CatalogTemplate, ChatTemplate, EngineAbilities, FormatFacts, GitBlobSha1,
+        MissingFact, ModelFile, ModelFormat, Quantization, Reason, RemoteFile, RepositoryFacts,
+        Sha256, Warning,
     };
 
     use super::*;
@@ -585,9 +601,57 @@ mod tests {
         ));
         assert!(!of("m-Q4_K_M.gguf", Verdict::Usable));
         assert!(!of("m-Q4_K_M.gguf", warned(Warning::ReasoningModel)));
-        assert!(!of("m-UD-IQ1_S.gguf", Verdict::Unusable(Reason::Gated)));
+        assert!(!of(
+            "m-UD-IQ1_S.gguf",
+            Verdict::Unusable(Reason::MissingFiles(None))
+        ));
         // It has no header of the kind.
         assert!(!of("model.safetensors", not_judged()));
+    }
+
+    /// A gated repository of one model, whose access is `access`.
+    fn gated_with(access: Result<(), AccessRefusal>) -> FakeModelCatalog {
+        let gated = RepositoryFacts {
+            gated: true,
+            ..qwen2()
+        };
+        catalog_with(vec![file("qwen-q4_k_m.gguf", 4 * GIB)])
+            .with_facts(repository(), gated)
+            .with_access(repository(), access)
+    }
+
+    #[test]
+    fn a_gated_repository_the_user_may_not_read_is_refused_with_the_catalogue_s_reason() {
+        let memory = FakeSystemMemory::with_available(16 * GIB);
+
+        for refusal in [
+            AccessRefusal::NoToken,
+            AccessRefusal::TokenRefused,
+            AccessRefusal::TermsNotAccepted,
+        ] {
+            let listed = list_with(
+                &gated_with(Err(refusal)),
+                &memory,
+                &FakeModelDownloader::default(),
+            );
+
+            assert_eq!(
+                listed,
+                Err(CatalogError::AccessRefused(refusal).into()),
+                "{refusal:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_gated_repository_that_let_the_user_in_lists_its_models_like_any_other() {
+        let listed = list(
+            &gated_with(Ok(())),
+            FakeSystemMemory::with_available(16 * GIB),
+            &FakeModelDownloader::default(),
+        );
+
+        assert_eq!(listed.files[0].verdict, Verdict::Usable);
     }
 
     #[test]

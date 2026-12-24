@@ -161,12 +161,12 @@ Version 0.4.0 is deliberately small. In particular:
 - **The model is not reloaded at start.** The conversation open last is
   shown again, but a model must be chosen before writing: click **Use**
   beside it in **My models**.
-- **Some models cannot be downloaded from the app.** Models published
-  in several files (`…-00001-of-00003.gguf`) are shown but greyed, and
-  repositories with restricted access, whose terms must be accepted on
-  Hugging Face, are refused: LibrIA uses no Hugging Face account, not
-  even one you logged in to with other tools. Download those yourself
-  and import them.
+- **Models with restricted access need a Hugging Face account.** Accept
+  their terms on their page, then give LibrIA a token of your account in
+  **Settings**. The official repositories of Llama, and most of Gemma's, hold
+  safetensors models of architectures LibrIA cannot run yet (only Qwen2 and
+  Qwen2.5 in that format), token or not: look for a GGUF version, such as
+  `google/gemma-3-1b-it-qat-q4_0-gguf`.
 - **An unfinished download is kept for three days.** A download left
   paused (or failed) after a restart waits for you to resume it; once no
   byte was written to it for three days, LibrIA deletes what arrived and
@@ -242,17 +242,24 @@ It goes online only when you ask it to, and only to Hugging Face:
   **Discover**, searching, opening a repository (the first 64 KiB of one of
   its GGUF files, or its `config.json`, tell the memory a conversation
   takes), choosing a file to
-  download (its first megabytes may be read to check it), and downloading
-  or resuming it are the only actions that reach the network.
+  download (its first megabytes may be read to check it), downloading
+  or resuming it, and saving or checking your token in **Settings** are
+  the only actions that reach the network.
 - **What Hugging Face receives**: your search text, the repositories you
   open, the files you download, and the names and versions of LibrIA
   and of the libraries it downloads with, as their user agent. Like any
   web server, it also sees your IP address. Most files come from its
   Xet storage service, also run by Hugging Face.
-- **No account, no telemetry.** LibrIA sends no token, even when you
-  logged in to Hugging Face with other tools (`HF_TOKEN`, or
-  `~/.cache/huggingface/token`), and tells the transfer library
-  (`hf-xet`) not to report statistics.
+- **Your token, only if you give one, and only where it is needed.** Some
+  models ask you to accept their terms on Hugging Face first. In
+  **Settings**, you can give LibrIA a token of your account, read-only, to
+  download them. It is kept in your system's keychain and nowhere else, and
+  sent only to Hugging Face, when you save it, have it checked, or open or
+  download a model with restricted access: Hugging Face then knows it is you.
+  Your searches and every other download stay anonymous. LibrIA never uses
+  the token of another tool (`HF_TOKEN`, or `~/.cache/huggingface/token`).
+- **No telemetry.** LibrIA tells the transfer library (`hf-xet`) not to
+  report statistics.
 - **The window loads nothing from the internet**: its Content Security
   Policy allows only the app's own files. A model's page opens in your
   browser.
@@ -283,7 +290,8 @@ The code follows a hexagonal (ports and adapters) architecture:
   memory at a time), the judgement of a repository's models, and ports
   (traits: inference engine, engine description, conversation repository, clock, id
   generator, reply listener, model catalogue, model downloader, model
-  library, list of downloads, system memory), depends on the domain
+  library, list of downloads, system memory, secret store, catalogue
+  accounts), depends on the domain
   only. In-memory
   fakes of the ports, and contract test suites that every implementation
   of a port runs, sit behind the `test-support` feature.
@@ -306,6 +314,10 @@ The code follows a hexagonal (ports and adapters) architecture:
   into a models folder, resuming an interrupted download and checking
   each file's SHA-256 (or Git blob id for the small files kept in Git).
   See its [README](crates/libria-hub/README.md).
+- `crates/libria-keychain`: secret store adapter that keeps the user's
+  Hugging Face token in the operating system's keychain (Secret Service on
+  Linux, Credential Manager on Windows). See its
+  [README](crates/libria-keychain/README.md).
 - `apps/desktop`: the Tauri desktop app. One thread owns the
   conversations, the library of models and the downloads (stored by
   `libria-store`), the generation and download queues, and always
@@ -343,6 +355,7 @@ just test-thinking     # tests with real models that think, read from
 just test-both-formats  # chats with a GGUF model, then a safetensors
                         # one, in the desktop worker (both variables)
 just test-hub     # tests against the real Hugging Face hub (network)
+just test-keychain  # tests on the system's own keychain, unlocked
 just census       # how many of the hub's most downloaded models LibrIA
                   # can run (network the first time, then compat/cache)
 ```

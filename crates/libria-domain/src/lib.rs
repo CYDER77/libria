@@ -7,6 +7,7 @@
 // The domain must never need unsafe code; `forbid` cannot be overridden.
 #![forbid(unsafe_code)]
 
+mod access;
 mod candidate;
 mod chat_template;
 mod checksum;
@@ -34,6 +35,7 @@ mod time;
 mod title;
 mod verdict;
 
+pub use access::{Access, AccessRefusal, AccessToken, CatalogAccount};
 pub use candidate::{Candidate, CandidateForm};
 pub use chat_template::ChatTemplate;
 pub use checksum::{Checksum, GitBlobSha1, Sha256};

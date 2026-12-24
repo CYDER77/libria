@@ -203,12 +203,20 @@ their own, llama-server: "the server check" means running
     HF_HUB_DISABLE_IMPLICIT_TOKEN`. (Hugging Face accepts an invalid
     token on public models, so a working Discover would prove nothing;
     `crates/libria-hub/tests/privacy.rs` checks that no token is sent.)
-27. **Damaged database.** Close the app, then replace the database:
+27. **A token given in Settings.** Start the app again and open, in
+    Discover, a GGUF model with restricted access
+    (`google/gemma-3-1b-it-qat-q4_0-gguf`): it says that a token is missing,
+    before any download, and leads to Settings. Give it a read-only token of
+    an account that accepted the terms: Settings shows the account's name,
+    and the model now downloads. `grep -r` finds the token's text nowhere in
+    `$XDG_DATA_HOME`. Delete the token in Settings: the system's keychain
+    manager (Seahorse, for GNOME) no longer shows LibrIA's entry.
+28. **Damaged database.** Close the app, then replace the database:
     `printf 'not a database' > "$XDG_DATA_HOME/org.libria.desktop/libria.db"`.
     Start the app: the window says "LibrIA cannot open its
     conversations", with the file's path and what to do, in the system's
     language; the terminal says why. The file is left as it was.
-28. **Clean up.** `rm -rf "$XDG_DATA_HOME"`.
+29. **Clean up.** `rm -rf "$XDG_DATA_HOME"`.
 
 Development builds (`just dev`) keep their conversations in
 `libria-dev.db`, so trying them never touches the built app's

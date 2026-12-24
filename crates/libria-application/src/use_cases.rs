@@ -40,6 +40,7 @@ mod search_models;
 mod set_thinking;
 mod submit_message;
 mod suggestion;
+mod token;
 
 pub use check_remote_file::check_remote_file;
 pub use continue_reply::continue_reply;
@@ -67,3 +68,4 @@ pub use search_models::search_models;
 pub use set_thinking::set_thinking;
 pub use submit_message::submit_message;
 pub use suggestion::Suggestion;
+pub use token::{check_token, delete_token, save_token, saved_account};

@@ -1,11 +1,11 @@
 # libria-hub
 
-The LibrIA model catalogue adapter. It implements the `ModelCatalog` and
-`ModelDownloader` ports of `libria-application` on the
+The LibrIA model catalogue adapter. It implements the `ModelCatalog`,
+`ModelDownloader` and `CatalogAccounts` ports of `libria-application` on the
 [Hugging Face hub](https://huggingface.co), through the official
 [`hf-hub`](https://crates.io/crates/hf-hub) crate (version 1). No type of
 hf-hub, reqwest or tokio appears in its public API: callers only see
-`HubClient`, `HubOptions`, `HubCatalog`, `HubDownloader`, `HubError`,
+`HubClient`, `HubOptions`, `HubCatalog`, `HubDownloader`, `HubAccounts`, `HubError`,
 `PRIVATE_ENVIRONMENT`, `RepositoryDetails` (what the hub says of a
 repository, for the census) and the ports' own types.
 
@@ -113,13 +113,27 @@ repository's page, where the user reads its licence.
   | The hub stops answering                         | `TimedOut`           | `TimedOut`            |
   | 429, too many requests                          | `RateLimited`        | `RateLimited`         |
   | Missing or private repository or file           | `RepositoryNotFound` | `NotFound`            |
-  | Gated repository, access not granted            | (listing works)      | `AccessDenied`        |
+  | Gated repository, no token to send              | `AccessRefused(NoToken)`          | the same |
+  | Gated repository, the token sent is not accepted, or may not read gated repositories | `AccessRefused(TokenRefused)` | the same |
+  | Gated repository, the token's account not let in | `AccessRefused(TermsNotAccepted)` | the same |
   | Connection dropped, other server error          | `Unavailable`        | `Network`             |
   | Disk error, unsafe file name                    |                      | `Storage`             |
 
   Without a token the hub answers 401 both for a missing repository and
   for a private one, so they cannot be told apart. A gated file is told
-  apart by the hub's `X-Error-Code: GatedRepo`.
+  apart by the hub's `X-Error-Code: GatedRepo`. The hub answers a token it
+  does not know as it answers none (401, seen on 2026-12-24): that one was
+  sent makes it refused. A 403 with `GatedRepo` is an account that was not let
+  in, a 403 without it a token whose permissions lack gated repositories
+  (from Hugging Face's own client and forum, not seen here yet).
+- **Whether a gated repository lets the user in** (`check_access`) is asked of
+  `GET /api/models/{id}/auth-check`, which hf-hub's Python sibling uses for
+  it, before anything is listed.
+- **The user's account** (`HubAccounts`) is asked of `GET /api/whoami-v2`:
+  its name, and whether the token may read gated repositories, as every token
+  does but a fine-grained one without that permission. The rest of the answer,
+  an email address among it, is not read. It also gives the addresses of the
+  pages where the user makes a read-only token and revokes theirs.
 
 ## Design choices
 
@@ -194,7 +208,15 @@ repository's page, where the user reads its licence.
   workaround, to replace with builder settings once hf-hub offers them;
   the telemetry opt-out was read in hf-xet 1.8.1's source
   (`TELEMETRY_OPT_OUT_VARS`), which calls it temporary, so check it at
-  each update. The file listing never sends a token.
+  each update.
+- **The user's own token, only where it is needed.** The app gives
+  `HubClient::with_token` a function that finds the token the user saved.
+  Every request first goes without it; only one the hub refuses for want of
+  it (401 `GatedRepo`) goes a second time with it, so that searches and public
+  repositories stay anonymous. A gated repository costs one more request for
+  that. The token is looked up on the caller's thread, outside async code,
+  since a keychain may block. It is sent to the hub's own address only, never
+  to the servers it redirects downloads to, and never written to the log.
 - **Weight.** hf-hub always includes its Xet transfer crates (`hf-xet`)
   and a TLS stack compiled from C (`aws-lc-sys`, with cmake): about 280
   crates, which lengthens a clean build.
@@ -223,6 +245,9 @@ repository's page, where the user reads its licence.
   fit, never costing a download, deleted with its file), every failure as a typed error, and which files
   the deletion of abandoned downloads leaves alone (it dates them with
   their real modification time).
+- `tests/token.rs` covers the user's token: sent only for a gated
+  repository, after an anonymous refusal, and never to the server a download
+  is redirected to; each refusal; whose it is, and the pages about it.
 - `tests/privacy.rs`, alone in its test binary because it changes the
   environment, sets `HF_TOKEN` and `PRIVATE_ENVIRONMENT`, then checks
   that neither a search nor a download sends an `Authorization` header.

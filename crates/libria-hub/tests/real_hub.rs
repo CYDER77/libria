@@ -2,7 +2,8 @@
 //! of llama.cpp's maintainers: `ggml-org/tiny-llamas`, whose
 //! `stories260K.gguf` weighs about 1 MB; and on the small files of a
 //! public safetensors model, `Qwen/Qwen2.5-0.5B-Instruct`, and the headers
-//! of a small split one, `ngxson/tinyllama_split_test`. They need the
+//! of a small split one, `ngxson/tinyllama_split_test`; and on what the hub
+//! tells of a gated repository to who has no token. They need the
 //! network, so they are ignored by default: run them with `just test-hub`.
 //!
 //! They check what the fake hub of the other tests cannot: that the real
@@ -14,13 +15,15 @@ use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 
 use libria_application::ports::{
-    DownloadError, DownloadOutcome, ModelCatalog, ModelDownloader, PageRequest,
+    CatalogAccounts, CatalogError, DownloadError, DownloadOutcome, ModelCatalog, ModelDownloader,
+    PageRequest,
 };
 use libria_domain::{
-    CandidateForm, CatalogTemplate, Checksum, ConversationMemory, DownloadProgress, FileHeader,
-    ModelFile, ModelFormat, ModelPackage, RemoteFile, RemotePackage, RepositoryId, Sha256,
+    AccessRefusal, AccessToken, CandidateForm, CatalogTemplate, Checksum, ConversationMemory,
+    DownloadProgress, FileHeader, ModelFile, ModelFormat, ModelPackage, RemoteFile, RemotePackage,
+    RepositoryId, Sha256,
 };
-use libria_hub::{HubCatalog, HubClient, HubDownloader, HubOptions};
+use libria_hub::{HubAccounts, HubCatalog, HubClient, HubDownloader, HubOptions};
 use tempfile::TempDir;
 
 const REPOSITORY: &str = "ggml-org/tiny-llamas";
@@ -30,6 +33,9 @@ const FILE_SHA256: &str = "047bf46455a544931cff6fef14d7910154c56afbc23ab1c5e56a7
 
 /// A public safetensors model of the `qwen2` architecture.
 const SAFETENSORS_REPOSITORY: &str = "Qwen/Qwen2.5-0.5B-Instruct";
+
+/// A gated repository of GGUF files.
+const GATED_REPOSITORY: &str = "google/gemma-3-1b-it-qat-q4_0-gguf";
 
 fn client() -> HubClient {
     HubClient::new(&HubOptions::default()).unwrap()
@@ -330,4 +336,31 @@ fn what_a_conversation_takes_is_read_without_downloading_the_model() {
     };
     assert_eq!(safetensors, expected);
     assert_eq!(gguf, expected);
+}
+
+/// What the hub answers with a good token is not tested here: no token may
+/// be written in a test. The fake hub plays it.
+#[test]
+#[ignore = "needs the network: run with `just test-hub`"]
+fn a_gated_repository_is_refused_without_a_token_and_with_one_the_hub_does_not_know() {
+    let gated = RepositoryId::new(GATED_REPOSITORY).unwrap();
+    let unknown = AccessToken::new("hf_NotATokenOfAnyone").unwrap();
+    let anonymous = HubCatalog::new(client());
+    let token = unknown.clone();
+    let refused = HubCatalog::new(client().with_token(move || Some(token.clone())));
+
+    assert_eq!(anonymous.check_access(&repository()), Ok(()));
+    assert_eq!(
+        anonymous.check_access(&gated),
+        Err(CatalogError::AccessRefused(AccessRefusal::NoToken))
+    );
+    assert_eq!(
+        refused.check_access(&gated),
+        Err(CatalogError::AccessRefused(AccessRefusal::TokenRefused))
+    );
+    assert!(anonymous.facts(&gated).unwrap().gated);
+    // Its checksums are masked, so none of its models can be offered.
+    let files = refused.list_files(&gated).unwrap();
+    assert!(files.iter().all(|file| !file.name().ends_with(".gguf")));
+    assert_eq!(HubAccounts::new(client()).account_of(&unknown), Ok(None));
 }

@@ -110,6 +110,10 @@ export const fr: Messages = {
     downloads: (count) => `${count} téléchargements`,
     gated: 'Accès restreint',
     gatedHint: 'Son éditeur demande d’accepter ses conditions sur Hugging Face.',
+    gatedToOpen:
+      'Ouvrez-le pour le savoir : LibrIA demande alors à Hugging Face si votre compte y a accès.',
+    openSettings: 'Ouvrir les réglages',
+    readTerms: 'Lire les conditions sur la page du modèle',
     architecture: (architecture) => `Architecture : ${architecture}`,
     notJudged: 'Non vérifié',
     notJudgedHint:
@@ -125,7 +129,9 @@ export const fr: Messages = {
       unsupported_quantization: 'Poids d’une forme que LibrIA ne sait pas lire',
       missing_chat_template: 'Sans gabarit de conversation : sans doute un modèle de base',
       unsupported_chat_template: 'Gabarit de conversation non pris en charge',
-      access_denied: 'Accès restreint',
+      token_missing: 'Accès restreint : il faut un jeton de votre compte Hugging Face',
+      token_refused: 'Accès restreint : Hugging Face refuse votre jeton',
+      terms_not_accepted: 'Accès restreint : votre compte n’a pas accepté ses conditions',
       not_enough_memory: 'Trop gros pour cet ordinateur',
     },
     missingFileShort: (name) => `Modèle incomplet : il manque ${name}`,
@@ -208,6 +214,37 @@ export const fr: Messages = {
     },
     accept: (licence) => `J’ai pris connaissance de la licence ${licence} et je m’engage à la respecter.`,
     acceptNoLicence: 'J’ai lu la page du modèle et je m’engage à respecter ses conditions.',
+  },
+  settings: {
+    title: 'Réglages',
+    open: 'Réglages',
+    backToModels: 'Retour aux modèles',
+    account: 'Compte Hugging Face',
+    accountIntro:
+      'Certains modèles (Llama, Gemma…) demandent d’accepter leurs conditions sur Hugging Face. Avec un jeton de votre compte, LibrIA peut télécharger ceux dont vous avez accepté les conditions.',
+    readingAccount: 'Lecture du trousseau…',
+    token: 'Jeton',
+    checkAndSave: 'Vérifier et enregistrer',
+    readOnly: 'Un jeton en lecture seule suffit.',
+    createToken: 'Créer un jeton sur Hugging Face',
+    kept: 'Le jeton est gardé dans le trousseau de votre système, et envoyé seulement à Hugging Face, seulement pour les modèles en accès restreint.',
+    refusedOnSave:
+      'Hugging Face refuse ce jeton. Vérifiez que vous l’avez copié en entier, ou créez-en un autre.',
+    notSaved: 'Le jeton n’a pas été enregistré.',
+    connectedAs: 'Connecté en tant que',
+    checkAgain: 'Vérifier à nouveau',
+    checking: 'Question à Hugging Face…',
+    accepted: 'Hugging Face accepte ce jeton.',
+    refusedSince: (name) =>
+      `Hugging Face n’accepte plus le jeton de ${name} : il a expiré ou a été révoqué. Collez-en un autre, ou supprimez-le.`,
+    cannotReadGated:
+      'Ce jeton n’a pas le droit de lire les modèles en accès restreint. Sur Hugging Face, autorisez-le à lire les dépôts publics restreints auxquels vous avez accès, puis vérifiez à nouveau.',
+    manageTokens: 'Voir mes jetons sur Hugging Face',
+    deleteToken: 'Supprimer le jeton',
+    deleteQuestion: 'Supprimer le jeton de cet ordinateur ?',
+    deleteForgets: 'LibrIA ne téléchargera plus de modèle en accès restreint.',
+    deleteStillValid: 'Le jeton reste valide sur Hugging Face tant que vous ne l’y révoquez pas.',
+    cancel: 'Annuler',
   },
   chat: {
     conversation: 'Conversation',
@@ -350,8 +387,19 @@ export const fr: Messages = {
     rate_limited: 'Hugging Face limite les requêtes pour l’instant. Réessayez dans un moment.',
     repository_not_found: 'Ce dépôt (ou ce fichier) n’existe pas ou est privé.',
     remote_file_not_found: 'Ce dépôt (ou ce fichier) n’existe pas ou est privé.',
-    access_denied:
-      'Ce modèle est en accès restreint : son éditeur demande d’accepter ses conditions sur Hugging Face, et LibrIA ne sait pas encore utiliser un compte Hugging Face. Cherchez une autre publication de ce modèle.',
+    token_missing:
+      'Ce modèle est en accès restreint : son éditeur demande d’accepter ses conditions sur Hugging Face. Pour le télécharger, acceptez-les avec votre compte, puis donnez à LibrIA un jeton de ce compte dans les réglages.',
+    token_refused:
+      'Ce modèle est en accès restreint, et Hugging Face refuse votre jeton : il a expiré, a été révoqué, ou n’a pas le droit de lire ces modèles. Vérifiez-le dans les réglages.',
+    terms_not_accepted:
+      'Ce modèle est en accès restreint, et votre compte Hugging Face n’y a pas encore accès. Acceptez les conditions sur la page du modèle, puis réessayez ; certains éditeurs répondent eux-mêmes à chaque demande, ce qui peut prendre du temps.',
+    invalid_token:
+      'Ce texte ne peut pas être un jeton. Copiez à nouveau le jeton, en entier, depuis Hugging Face.',
+    keychain_unavailable:
+      'Aucun trousseau du système ne répond, et LibrIA ne garde un jeton nulle part ailleurs. Sous Linux, installez et démarrez-en un (GNOME Keyring ou KWallet, par exemple), puis relancez LibrIA.',
+    keychain_locked: 'Le trousseau du système est verrouillé. Déverrouillez-le, puis réessayez.',
+    keychain_failure:
+      'Le trousseau du système a échoué. Les détails sont dans les journaux.',
     catalogue_unavailable:
       'Hugging Face n’a pas répondu comme prévu. Les détails sont dans les journaux.',
     network_failure:

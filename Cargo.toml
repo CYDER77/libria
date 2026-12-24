@@ -27,6 +27,7 @@ libria-gguf = { path = "crates/libria-gguf" }
 libria-llama-server = { path = "crates/libria-llama-server" }
 libria-store = { path = "crates/libria-store" }
 libria-hub = { path = "crates/libria-hub" }
+libria-keychain = { path = "crates/libria-keychain" }
 libria-candle = { path = "crates/libria-candle" }
 
 # External crates shared by several members, pinned here once.

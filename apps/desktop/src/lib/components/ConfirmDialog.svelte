@@ -10,6 +10,8 @@
     question: string
     /** What will happen, one paragraph each. */
     details: readonly string[]
+    /** A web page to read first, if any: the text of its link, and what opens it. */
+    link?: { text: string; onOpen: () => void } | null
     /** The label of the button that goes ahead. */
     confirm: string
     /** The label of the button that gives up. */
@@ -20,7 +22,7 @@
     onCancel: () => void
   }
 
-  let { question, details, confirm, cancel, onConfirm, onCancel }: Props = $props()
+  let { question, details, link = null, confirm, cancel, onConfirm, onCancel }: Props = $props()
 
   /** Focuses Cancel as the dialog opens; gives the focus back to what had it once closed. */
   function focusCancel(button: HTMLButtonElement): () => void {
@@ -65,6 +67,14 @@
         <p>{detail}</p>
       {/each}
     </div>
+    {#if link !== null}
+      <p>
+        <button type="button" class="link" onclick={link.onOpen}>
+          {link.text}
+          <span aria-hidden="true">↗</span>
+        </button>
+      </p>
+    {/if}
     <div class="buttons">
       <button type="button" class="cancel" onclick={onCancel} {@attach focusCancel}>
         {cancel}
@@ -119,7 +129,7 @@
     margin-top: 1rem;
   }
 
-  button {
+  .buttons button {
     padding: 0.45rem 1rem;
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-small);
@@ -129,17 +139,17 @@
     cursor: pointer;
   }
 
-  .cancel:hover {
+  .buttons .cancel:hover {
     background: var(--surface-sunken);
   }
 
-  .confirm {
+  .buttons .confirm {
     border-color: var(--danger);
     background: var(--danger);
     color: var(--surface);
   }
 
-  .confirm:hover {
+  .buttons .confirm:hover {
     filter: brightness(1.1);
   }
 </style>

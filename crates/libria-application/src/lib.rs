@@ -12,6 +12,7 @@ mod error;
 
 pub use error::ApplicationError;
 
+pub mod account;
 pub mod downloads;
 pub mod engines;
 

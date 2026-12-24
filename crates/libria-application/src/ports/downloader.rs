@@ -2,7 +2,7 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use libria_domain::{Checksum, DownloadProgress, FileHeader, RemoteFile, Timestamp};
+use libria_domain::{AccessRefusal, Checksum, DownloadProgress, FileHeader, RemoteFile, Timestamp};
 
 /// The port through which the application downloads model files from the
 /// catalogue onto the user's disk, one file per call: a model of several
@@ -119,10 +119,10 @@ pub struct DownloadedFile {
 /// text goes through the i18n layer, keyed on the variant.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DownloadError {
-    /// The catalogue refused the file: the repository is gated and the
-    /// user has not been granted access.
-    #[error("access to the file was refused")]
-    AccessDenied,
+    /// The file's repository is gated, and the catalogue does not let the
+    /// user download it, for this reason.
+    #[error("access to the file was refused: {0:?}")]
+    AccessRefused(AccessRefusal),
     /// The catalogue has no such file, or its repository is private: a
     /// catalogue asked without the user's credentials may answer both the
     /// same way.

@@ -1,8 +1,8 @@
 <!--
   The thin bar at the top: the button that shows or hides the list of
   conversations, the app's logo and name, the model in use with a button to change
-  it, how the downloads go, the button to the models screen, and the
-  language switch.
+  it, how the downloads go, the buttons to the models and settings screens,
+  and the language switch.
 -->
 <script lang="ts">
   import type { ModelState } from '../chat/session.svelte'
@@ -29,6 +29,8 @@
     onOpenDownloads: () => void
     /** Opens the models screen. */
     onOpenModels: () => void
+    /** Opens the settings screen. */
+    onOpenSettings: () => void
   }
 
   let {
@@ -40,6 +42,7 @@
     indicator,
     onOpenDownloads,
     onOpenModels,
+    onOpenSettings,
   }: Props = $props()
 
   const percent = $derived(
@@ -104,6 +107,7 @@
     </button>
   {/if}
   <button type="button" class="quiet" onclick={onOpenModels}>{i18n.m.models.open}</button>
+  <button type="button" class="quiet" onclick={onOpenSettings}>{i18n.m.settings.open}</button>
 
   <LanguageSwitch />
 </header>
@@ -197,5 +201,22 @@
   .failed {
     border-color: var(--danger-border);
     color: var(--danger);
+  }
+
+  /* Down to the narrowest window (400 px), every button stays in reach. */
+  @media (max-width: 35rem) {
+    .top {
+      gap: 0.35rem;
+      padding: 0.5rem;
+    }
+
+    .toggle,
+    .indicator {
+      margin-right: 0;
+    }
+
+    .quiet {
+      padding: 0.2rem 0.45rem;
+    }
   }
 </style>

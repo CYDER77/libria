@@ -109,6 +109,14 @@ Svelte page ──invoke──▶ Tauri command ──request──▶ coordinat
   of it. `check_model_file` reads the header of the one file the user
   chose, when it may tell more (`worthChecking`): its verdict is "not judged",
   or its name says it is coarse. A few megabytes, 32 MiB at most.
+- **The user's Hugging Face account** (`Account`, in `account.rs`) saves,
+  checks and deletes the token of the settings screen, on the same thread
+  pool. Hugging Face is asked first, and only a token it accepts is kept, in
+  the system's keychain ([libria-keychain](../../crates/libria-keychain/README.md)),
+  under "LibrIA", or "LibrIA (development)" for a debug build. The page gives
+  the token once and never gets it back: only the account's name. The keychain
+  is read when the settings open, or when a gated repository is met; Hugging
+  Face is sent the token only for such a repository.
 - **Online only when asked.** One Hugging Face client (`HubClient`),
   shared by the catalogue and the downloaders, is set up at start-up but
   sends nothing until the user opens Discover or resumes a download.
@@ -207,6 +215,12 @@ of the model's main file in it.
 | `search_models`       | `text`: string, `format`: `gguf`, `safetensors` or null, `after`: the previous page's `next` | a page of repositories |
 | `list_model_files`    | `repository`: string                                  | the repository's models         |
 | `check_model_file`    | `file`: as for `start_download`                       | `{ verdict, quality }`, or null |
+| `repository_page`     | `repository`: string                                  | the address of its page         |
+| `account`             | none                                                  | `{ name, readsGated }`, or null without a token |
+| `token_pages`         | none                                                  | `{ create, manage }`, addresses |
+| `save_token`          | `token`: string, as pasted                            | the account, once accepted and kept |
+| `check_token`         | none                                                  | the account, asked again, or null |
+| `delete_token`        | none                                                  | nothing                         |
 | `list_downloads`      | none                                                  | the downloads not ended         |
 | `start_download`      | `file`: `{ repository, format, files, licence }`      | nothing, at once                |
 | `pause_download`      | `repository`, `file`                                  | nothing, at once                |
@@ -293,7 +307,9 @@ A failed command rejects with a stable code, never a text: `empty_message`,
 `library_failure`, `empty_title`, `title_too_long`, `engine_failure`,
 `engine_stopped`, `model_loaded`, `offline`, `timed_out`,
 `rate_limited`, `repository_not_found`, `remote_file_not_found`,
-`access_denied`, `catalogue_unavailable`, `network_failure`,
+`token_missing`, `token_refused`, `terms_not_accepted`, `invalid_token`,
+`keychain_unavailable`, `keychain_locked`, `keychain_failure`,
+`catalogue_unavailable`, `network_failure`,
 `download_storage_failure`, `not_enough_disk_space`,
 `checksum_mismatch`, `internal`. The UI translates each one. The list
 lives in `src-tauri/src/error_code.rs` and is mirrored by hand in
@@ -375,8 +391,9 @@ is.
 
 ```
 src/
-  App.svelte               the window: top bar, then the chat or the models
-                           screen, and the confirmation dialogs
+  App.svelte               the window: top bar, then the chat, the models
+                           screen or the settings, and the confirmation
+                           dialogs
   main.ts                  mounts App with the real backend
   styles/theme.css         colours (light and dark), fonts, focus ring
   lib/
@@ -384,6 +401,8 @@ src/
     backend.ts             Backend: what the screen asks of the system
     chat/session.svelte.ts ChatSession: the screen's state and actions
     chat/grouping.ts       the list cut into today, yesterday, earlier
+    account/account.svelte.ts  AccountSession: the user's Hugging Face token
+    account/access.ts      where to get the access a repository refuses
     models/models.svelte.ts    ModelsSession: the library and the downloads
     models/catalogue.svelte.ts CatalogueSearch: Discover's search and repository
     models/format.ts       sizes, speeds, durations, counts, per language
@@ -402,7 +421,7 @@ src/
                            Reasoning, Markdown, ErrorBanner, Composer,
                            StartupProblem, ModelsView, MyModels,
                            DownloadRow, Discover, RepositoryView,
-                           LicenceDialog
+                           LicenceDialog, SettingsView, AccessRemedy
     testing/               FakeBackend, a fake matchMedia, test setup
 ```
 
@@ -478,9 +497,18 @@ src/
 - **The licence** dialog shows the model (and the warnings above, again), the
   repository's licence and a link to its page,
   the reminder that LibrIA's licence does not cover models, and a box to
-  tick before Download can be clicked. A repository with restricted
-  access is warned about: without a Hugging Face account, its download
-  is likely refused.
+  tick before Download can be clicked.
+- **Restricted access.** A gated repository is asked, as it opens, whether it
+  lets the user in. If not, the reason takes the place of its models: no
+  token or a token refused, with a button to the settings, or terms not
+  accepted, with one to its page. When LibrIA could run none of its models
+  anyway, that is said instead. A failed download has the same buttons. Once
+  the token changes, Discover asks for the gated repositories again.
+- **Settings** (top bar) takes the place of the conversations too, and goes
+  back to the screen it was opened from. Its one section is the Hugging Face
+  account: a field hidden like a password to paste a token, then "Connected
+  as", with Check again and Delete the token. Opening it asks only the
+  keychain, never Hugging Face.
 - **My models** lists the downloads (progress, speed, time left, pause,
   resume, retry, cancel without confirmation; one stopped because the
   file cannot be used says why, and can only be removed) and the models on the

@@ -13,9 +13,9 @@ use libria_application::contract::model_catalog::{CatalogContent, CatalogReposit
 use libria_application::contract::model_downloader::ServedFile;
 use libria_application::ports::{CatalogError, ModelCatalog, PageCursor, PageRequest};
 use libria_domain::{
-    CandidateForm, ChatTemplate, ConversationMemory, FileHeader, FormatFacts, GitBlobSha1,
-    HeaderFacts, ModelFile, ModelFormat, ModelPackage, RemoteFile, RemoteModel, RemotePackage,
-    RepositoryFacts, RepositoryId, Sha256, WeightsSize,
+    AccessRefusal, CandidateForm, ChatTemplate, ConversationMemory, FileHeader, FormatFacts,
+    GitBlobSha1, HeaderFacts, ModelFile, ModelFormat, ModelPackage, RemoteFile, RemoteModel,
+    RemotePackage, RepositoryFacts, RepositoryId, Sha256, WeightsSize,
 };
 use libria_gguf::test_support::GgufBytes;
 use libria_hub::{HubCatalog, HubClient, HubOptions};
@@ -686,6 +686,6 @@ fn the_failures_of_the_hub_reach_whoever_asks_for_a_header_or_the_facts() {
     );
     assert_eq!(
         catalog_of(&gated).read_header(&served.file),
-        Err(CatalogError::RepositoryNotFound)
+        Err(CatalogError::AccessRefused(AccessRefusal::NoToken))
     );
 }

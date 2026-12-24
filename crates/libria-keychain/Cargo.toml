@@ -1,0 +1,30 @@
+[package]
+name = "libria-keychain"
+description = "LibrIA secrets in the operating system's keychain: the SecretStore adapter."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libria-application.workspace = true
+libria-domain.workspace = true
+# The operating system's keychain, with blocking calls like the port's: the
+# Secret Service on Linux (GNOME Keyring, KWallet, KeePassXC), Credential
+# Manager on Windows, Keychain on macOS. Its default feature, `v1`, picks the
+# one of the system it is built for.
+keyring = "4.2.0"
+# Write the token and its account as the one text a keychain entry holds.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+# Says that an entry could not be read, without what it holds.
+tracing = "0.1.44"
+
+[dev-dependencies]
+# The contract suite of `SecretStore`.
+libria-application = { workspace = true, features = ["test-support"] }
+# Checks that the token stays out of the log, at its most talkative.
+tracing-subscriber = "0.3.23"
+
+[lints]
+workspace = true

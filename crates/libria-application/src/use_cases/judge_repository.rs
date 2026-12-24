@@ -1,5 +1,5 @@
 use libria_domain::{
-    Candidate, CatalogTemplate, ConversationMemory, FileHeader, HeaderFacts, Judgement,
+    Access, Candidate, CatalogTemplate, ConversationMemory, FileHeader, HeaderFacts, Judgement,
     MissingFact, ModelFacts, ModelFile, ModelFormat, Quality, Reason, RemoteFile, RemoteModel,
     RemotePackage, RepositoryFacts, TemplateFact, Verdict, judge, judge_header,
 };
@@ -33,17 +33,26 @@ impl<'a> EngineDescriptions<'a> {
 /// [`Candidate::in_repository`]), with the facts the catalogue gives,
 /// the chat template tried by the engine once for all of them, and the
 /// memory `memory` says, beside which a conversation takes `conversation`.
-/// In the order the candidates are listed;
+/// Whether the user may download them is `access`: the facts only say
+/// whether the repository is gated. In the order the candidates are listed;
 /// [`Judgement::best`] picks the one to report.
 pub fn judge_repository(
     engine: &dyn EngineDescription,
     memory: &dyn SystemMemory,
     files: &[ModelFile],
     facts: &RepositoryFacts,
+    access: Access,
     conversation: ConversationMemory,
 ) -> Vec<Judgement> {
     let candidates = Candidate::in_repository(files);
-    judge_candidates(engine, Some(memory), candidates, facts, conversation)
+    judge_candidates(
+        engine,
+        Some(memory),
+        candidates,
+        facts,
+        access,
+        conversation,
+    )
 }
 
 /// What a search tells of a repository's models in one format.
@@ -61,8 +70,15 @@ pub struct FoundModels {
 
 /// Use case: judges the models of `repository`, as a search found it, in
 /// the format `engine` runs. The search gives the names of the files and
-/// not their sizes, so the memory is not looked at.
-pub fn judge_found(engine: &dyn EngineDescription, repository: &RemoteModel) -> FoundModels {
+/// not their sizes, so the memory is not looked at. Nor does it tell whether
+/// a gated repository lets the user in: without a token (`has_token`) it does
+/// not, with one that is not known until the repository is opened.
+pub fn judge_found(
+    engine: &dyn EngineDescription,
+    repository: &RemoteModel,
+    has_token: bool,
+) -> FoundModels {
+    let access = Access::before_asking(repository.facts.gated, has_token);
     let abilities = engine.abilities();
     let candidates: Vec<Candidate> = Candidate::named(&repository.file_names)
         .into_iter()
@@ -74,10 +90,10 @@ pub fn judge_found(engine: &dyn EngineDescription, repository: &RemoteModel) -> 
         .of_models_among(&candidates, &abilities)
         .architecture;
     let unknown = ConversationMemory::default();
-    let judgements = judge_candidates(engine, None, candidates, &repository.facts, unknown);
+    let judgements = judge_candidates(engine, None, candidates, &repository.facts, access, unknown);
     let verdict = match Judgement::best(&judgements) {
         Some(judgement) => judgement.verdict.clone(),
-        None if repository.facts.gated => Verdict::Unusable(Reason::Gated),
+        None if repository.facts.gated => without_a_model(access),
         None if repository.file_names.is_empty() => Verdict::NotJudged(vec![MissingFact::Files]),
         None => Verdict::Unusable(Reason::MissingFiles(None)),
     };
@@ -87,14 +103,24 @@ pub fn judge_found(engine: &dyn EngineDescription, repository: &RemoteModel) -> 
     }
 }
 
+/// The verdict on a gated repository found without a model file: its access
+/// is what the user can do something about.
+fn without_a_model(access: Access) -> Verdict {
+    match access {
+        Access::Refused(refusal) => Verdict::Unusable(Reason::AccessRefused(refusal)),
+        Access::NotChecked | Access::Granted => Verdict::NotJudged(vec![MissingFact::Access]),
+    }
+}
+
 /// Judges those of `candidates` in the format `engine` runs, which share
-/// `facts` and what a conversation takes; without a `memory`, their size is
-/// not looked at.
+/// `facts`, their `access` and what a conversation takes; without a
+/// `memory`, their size is not looked at.
 fn judge_candidates(
     engine: &dyn EngineDescription,
     memory: Option<&dyn SystemMemory>,
     candidates: Vec<Candidate>,
     facts: &RepositoryFacts,
+    access: Access,
     conversation: ConversationMemory,
 ) -> Vec<Judgement> {
     let abilities = engine.abilities();
@@ -122,7 +148,7 @@ fn judge_candidates(
                 tensor_types: of_format.tensor_types.clone(),
                 quality: None,
                 quantization_method: of_format.quantization_method.clone(),
-                gated: facts.gated,
+                access,
                 conversation,
                 total_memory,
                 available_memory,
@@ -189,7 +215,7 @@ impl FileJudge<'_> {
             quality: None,
             quantization_method: None,
             // Whoever reads the file was given access to it.
-            gated: false,
+            access: Access::Granted,
             conversation: header.conversation,
             total_memory: self.memory.total_bytes(),
             available_memory: self.memory.available_bytes(),
@@ -288,8 +314,8 @@ fn template_fact(engine: &dyn EngineDescription, template: &CatalogTemplate) -> 
 #[cfg(test)]
 mod tests {
     use libria_domain::{
-        ChatTemplate, EngineAbilities, FormatFacts, HeaderFacts, MemoryShortage, MissingFact,
-        ModelFormat, Reason, RepositoryId, Sha256, Warning,
+        AccessRefusal, ChatTemplate, EngineAbilities, FormatFacts, HeaderFacts, MemoryShortage,
+        MissingFact, ModelFormat, Reason, RepositoryId, Sha256, Warning,
     };
 
     use super::*;
@@ -359,7 +385,8 @@ mod tests {
         files: &[ModelFile],
         facts: &RepositoryFacts,
     ) -> Vec<Judgement> {
-        super::judge_repository(engine, memory, files, facts, ConversationMemory::default())
+        let conversation = ConversationMemory::default();
+        super::judge_repository(engine, memory, files, facts, Access::Granted, conversation)
     }
 
     #[test]
@@ -372,7 +399,14 @@ mod tests {
         let verdict = |memory: u64| {
             let files = [file("qwen-Q4_K_M.gguf", 4 * GIB)];
             let memory = FakeSystemMemory::with_available(memory);
-            let judged = super::judge_repository(&llama(), &memory, &files, &qwen(), hungry);
+            let judged = super::judge_repository(
+                &llama(),
+                &memory,
+                &files,
+                &qwen(),
+                Access::Granted,
+                hungry,
+            );
             judged[0].verdict.clone()
         };
 
@@ -463,19 +497,24 @@ mod tests {
     #[test]
     fn the_shared_facts_and_the_memory_reach_every_verdict() {
         let files = [file("qwen-Q4_K_M.gguf", 4 * GIB)];
-        let gated = RepositoryFacts {
-            gated: true,
-            ..qwen()
-        };
         let unknown_type = holding(FormatFacts {
             tensor_types: Some(vec!["Q4_K".to_owned(), "Q1_9".to_owned()]),
             ..qwen_facts()
         });
         let memory = FakeSystemMemory::with_available(16 * GIB);
 
+        let refusal = AccessRefusal::TermsNotAccepted;
+        let refused = super::judge_repository(
+            &llama(),
+            &memory,
+            &files,
+            &qwen(),
+            Access::Refused(refusal),
+            ConversationMemory::default(),
+        );
         assert_eq!(
-            judge_repository(&llama(), &memory, &files, &gated)[0].verdict,
-            Verdict::Unusable(Reason::Gated)
+            refused[0].verdict,
+            Verdict::Unusable(Reason::AccessRefused(refusal))
         );
         assert_eq!(
             judge_repository(&llama(), &memory, &files, &unknown_type)[0].verdict,
@@ -529,7 +568,7 @@ mod tests {
 
     /// The verdict on `repository`, as a search found it.
     fn verdict_found(repository: &RemoteModel) -> Verdict {
-        judge_found(&llama(), repository).verdict
+        judge_found(&llama(), repository, false).verdict
     }
 
     /// A repository a search found, holding `names`, whose GGUF models
@@ -634,7 +673,7 @@ mod tests {
             ..qwen_facts()
         };
         let architecture =
-            |names: &[&str], facts| judge_found(&llama(), &found(names, facts)).architecture;
+            |names: &[&str], facts| judge_found(&llama(), &found(names, facts), false).architecture;
 
         assert_eq!(
             architecture(&["qwen-Q4_K_M.gguf"], qwen_facts()).as_deref(),
@@ -654,8 +693,6 @@ mod tests {
     fn a_repository_found_without_a_model_file_lacks_it_or_is_not_judged() {
         let no_model = found(&["README.md"], qwen_facts());
         let silent = found(&[], qwen_facts());
-        let mut gated = found(&[], qwen_facts());
-        gated.facts.gated = true;
 
         assert_eq!(
             verdict_found(&no_model),
@@ -665,7 +702,33 @@ mod tests {
             verdict_found(&silent),
             Verdict::NotJudged(vec![MissingFact::Files])
         );
-        assert_eq!(verdict_found(&gated), Verdict::Unusable(Reason::Gated));
+    }
+
+    #[test]
+    fn a_gated_repository_found_lacks_a_token_or_is_to_be_opened_to_know() {
+        let mut gated = found(&["qwen-Q4_K_M.gguf"], qwen_facts());
+        gated.facts.gated = true;
+        let mut without_files = found(&[], qwen_facts());
+        without_files.facts.gated = true;
+
+        for repository in [&gated, &without_files] {
+            assert_eq!(
+                judge_found(&llama(), repository, false).verdict,
+                Verdict::Unusable(Reason::AccessRefused(AccessRefusal::NoToken))
+            );
+            assert_eq!(
+                judge_found(&llama(), repository, true).verdict,
+                Verdict::NotJudged(vec![MissingFact::Access])
+            );
+        }
+        // What LibrIA could not run anyway says so first, token or not.
+        let mut mamba = found(&["mamba-Q4_K_M.gguf"], qwen_facts());
+        mamba.facts.gguf.architecture = Some("mamba".to_owned());
+        mamba.facts.gated = true;
+        assert_eq!(
+            judge_found(&llama(), &mamba, true).verdict,
+            Verdict::Unusable(Reason::UnknownArchitecture("mamba".to_owned()))
+        );
     }
 
     /// The header of a Qwen2 chat model.

@@ -1,6 +1,6 @@
 use crate::{
-    Candidate, CandidateForm, ConversationMemory, HeaderFacts, MemoryFit, MissingFact, ModelFormat,
-    Quality, Reason, Verdict, Warning, estimate_memory_fit,
+    Access, Candidate, CandidateForm, ConversationMemory, HeaderFacts, MemoryFit, MissingFact,
+    ModelFormat, Quality, Reason, Verdict, Warning, estimate_memory_fit,
 };
 
 /// What the engine of one format can run, as plain data its adapter
@@ -88,9 +88,8 @@ pub struct ModelFacts {
     pub quality: Option<Quality>,
     /// The method its safetensors weights are compressed by, if they are.
     pub quantization_method: Option<String>,
-    /// Whether its repository asks users to accept terms or to be
-    /// approved before downloading.
-    pub gated: bool,
+    /// Whether the user may download it, its repository being gated or not.
+    pub access: Access,
     /// What a conversation takes in memory beside its weights.
     pub conversation: ConversationMemory,
     /// The whole memory of the machine that would run it, in bytes: a model
@@ -250,12 +249,12 @@ fn chat_template(facts: &ModelFacts, _: &EngineAbilities) -> Outcome {
     }
 }
 
-/// Whether LibrIA may download the model.
+/// Whether the user may download the model.
 fn access(facts: &ModelFacts, _: &EngineAbilities) -> Outcome {
-    if facts.gated {
-        Outcome::Fails(Reason::Gated)
-    } else {
-        Outcome::Passes
+    match facts.access {
+        Access::Granted => Outcome::Passes,
+        Access::NotChecked => Outcome::NotKnown(MissingFact::Access),
+        Access::Refused(refusal) => Outcome::Fails(Reason::AccessRefused(refusal)),
     }
 }
 
@@ -313,7 +312,7 @@ fn warnings(facts: &ModelFacts) -> Vec<Warning> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ChatTemplate, MemoryShortage, ModelFile, Sha256, WeightsSize};
+    use crate::{AccessRefusal, ChatTemplate, MemoryShortage, ModelFile, Sha256, WeightsSize};
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -368,7 +367,7 @@ mod tests {
             tensor_types: None,
             quality: None,
             quantization_method: None,
-            gated: false,
+            access: Access::Granted,
             conversation: ConversationMemory::default(),
             total_memory: Some(16 * GIB),
             available_memory: Some(16 * GIB),
@@ -552,13 +551,35 @@ mod tests {
     }
 
     #[test]
-    fn a_gated_repository_s_model_is_unusable() {
-        let gated = ModelFacts {
-            gated: true,
+    fn a_model_the_user_may_not_download_is_unusable_for_the_catalogue_s_reason() {
+        for refusal in [
+            AccessRefusal::NoToken,
+            AccessRefusal::TokenRefused,
+            AccessRefusal::TermsNotAccepted,
+        ] {
+            let refused = ModelFacts {
+                access: Access::Refused(refusal),
+                ..qwen()
+            };
+
+            assert_eq!(
+                judge(&refused, &llama()),
+                Verdict::Unusable(Reason::AccessRefused(refusal))
+            );
+        }
+    }
+
+    #[test]
+    fn a_model_whose_access_was_not_checked_is_not_judged() {
+        let not_checked = ModelFacts {
+            access: Access::NotChecked,
             ..qwen()
         };
 
-        assert_eq!(judge(&gated, &llama()), Verdict::Unusable(Reason::Gated));
+        assert_eq!(
+            judge(&not_checked, &llama()),
+            Verdict::NotJudged(vec![MissingFact::Access])
+        );
     }
 
     #[test]
@@ -700,7 +721,7 @@ mod tests {
             ..qwen()
         };
         let gated = ModelFacts {
-            gated: true,
+            access: Access::Refused(AccessRefusal::NoToken),
             ..qwen()
         };
         let not_tried = ModelFacts {
@@ -714,7 +735,7 @@ mod tests {
         );
         assert_eq!(
             once_read(&gated, qwen_header()),
-            Verdict::Unusable(Reason::Gated)
+            Verdict::Unusable(Reason::AccessRefused(AccessRefusal::NoToken))
         );
         assert_eq!(
             once_read(&not_tried, qwen_header()),
@@ -793,11 +814,11 @@ mod tests {
             candidate: candidate("mmproj-F16.gguf", 100 * GIB),
             architecture: Some("lfm3".to_owned()),
             chat_template: TemplateFact::Refused,
-            gated: true,
+            access: Access::Refused(AccessRefusal::NoToken),
             ..qwen()
         };
         let gated_and_large = ModelFacts {
-            gated: true,
+            access: Access::Refused(AccessRefusal::NoToken),
             total_memory: Some(GIB),
             ..qwen()
         };
@@ -808,7 +829,7 @@ mod tests {
         );
         assert_eq!(
             judge(&gated_and_large, &llama()),
-            Verdict::Unusable(Reason::Gated)
+            Verdict::Unusable(Reason::AccessRefused(AccessRefusal::NoToken))
         );
     }
 
@@ -830,11 +851,14 @@ mod tests {
     fn a_fact_not_known_does_not_hide_a_reason_proven_after_it() {
         let gated = ModelFacts {
             architecture: None,
-            gated: true,
+            access: Access::Refused(AccessRefusal::NoToken),
             ..qwen()
         };
 
-        assert_eq!(judge(&gated, &llama()), Verdict::Unusable(Reason::Gated));
+        assert_eq!(
+            judge(&gated, &llama()),
+            Verdict::Unusable(Reason::AccessRefused(AccessRefusal::NoToken))
+        );
     }
 
     #[test]

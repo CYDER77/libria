@@ -27,7 +27,9 @@ const EVERY_REASON: ReasonCode[] = [
   'unsupported_quantization',
   'missing_chat_template',
   'unsupported_chat_template',
-  'access_denied',
+  'token_missing',
+  'token_refused',
+  'terms_not_accepted',
   'not_enough_memory',
 ]
 
@@ -119,13 +121,13 @@ describe('a repository found by a search', () => {
   it('is unusable when every format is, each reason said once', () => {
     const one = offering(ggufOffer('qwen2', unusable('companion_file')))
     const same = offering(
-      ggufOffer('qwen2', unusable('access_denied')),
-      safetensorsOffer('qwen2', unusable('access_denied')),
+      ggufOffer('qwen2', unusable('token_missing')),
+      safetensorsOffer('qwen2', unusable('token_missing')),
     )
 
     expect(repositoryStanding(one)).toBe('unusable')
     expect(offerProblems(one)).toEqual([en.models.reasons.companion_file])
     expect(repositoryStanding(same)).toBe('unusable')
-    expect(offerProblems(same)).toEqual([en.models.reasons.access_denied])
+    expect(offerProblems(same)).toEqual([en.models.reasons.token_missing])
   })
 })

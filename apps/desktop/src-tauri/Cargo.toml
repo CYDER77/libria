@@ -20,6 +20,9 @@ libria-domain.workspace = true
 # Face hub; at start-up, deletes the downloads abandoned in the models
 # folder.
 libria-hub.workspace = true
+# Keeps the token of the user's Hugging Face account, for gated models, in
+# the operating system's keychain.
+libria-keychain.workspace = true
 # Run the safetensors models, with candle (ADR 0001), and the GGUF models,
 # with llama.cpp's server (ADR 0002), and name the architectures they run,
 # which the catalogue shows.

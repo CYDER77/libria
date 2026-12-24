@@ -452,7 +452,7 @@ fn name_in(reason: &Reason) -> Option<&str> {
         | Reason::DamagedFile
         | Reason::NoChatTemplate
         | Reason::UnsupportedChatTemplate
-        | Reason::Gated
+        | Reason::AccessRefused(_)
         | Reason::TooLarge(_) => None,
     }
 }
@@ -1428,10 +1428,10 @@ mod tests {
         self, FileChoice, FileJudge, FoundModels, RepositoryFiles,
     };
     use libria_domain::{
-        Candidate, FileHeader, GitBlobSha1, HeaderFacts, Judgement, LocalModel, MaxTokens,
-        MemoryFit, MemoryShortage, MissingFact, ModelFile, ModelFormat, ModelPackage, Reason,
-        RemoteFile, RemoteModel, RemotePackage, Reply, RepositoryFacts, RepositoryId, Sha256,
-        Timestamp, Title, Warning,
+        AccessRefusal, Candidate, FileHeader, GitBlobSha1, HeaderFacts, Judgement, LocalModel,
+        MaxTokens, MemoryFit, MemoryShortage, MissingFact, ModelFile, ModelFormat, ModelPackage,
+        Reason, RemoteFile, RemoteModel, RemotePackage, Reply, RepositoryFacts, RepositoryId,
+        Sha256, Timestamp, Title, Warning,
     };
 
     use super::*;
@@ -1575,7 +1575,9 @@ mod tests {
                 architecture: model.architecture(format).map(str::to_owned),
                 verdict: match format {
                     ModelFormat::Gguf => Verdict::Usable,
-                    ModelFormat::Safetensors => Verdict::Unusable(Reason::Gated),
+                    ModelFormat::Safetensors => {
+                        Verdict::Unusable(Reason::AccessRefused(AccessRefusal::NoToken))
+                    }
                 },
             },
         );
@@ -1602,7 +1604,7 @@ mod tests {
                             "verdict": {
                                 "kind": "unusable",
                                 "reason": {
-                                    "code": "access_denied",
+                                    "code": "token_missing",
                                     "name": null,
                                     "neededBytes": null,
                                     "availableBytes": null,
@@ -2116,9 +2118,9 @@ mod tests {
                 }),
             ),
             (
-                DownloadError::AccessDenied.into(),
+                DownloadError::AccessRefused(AccessRefusal::TermsNotAccepted).into(),
                 serde_json::json!({
-                    "code": "access_denied",
+                    "code": "terms_not_accepted",
                     "neededBytes": null,
                     "availableBytes": null,
                     "retryAfterSeconds": null,

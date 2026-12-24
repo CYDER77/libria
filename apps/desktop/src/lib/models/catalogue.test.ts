@@ -234,3 +234,58 @@ describe('a repository', () => {
     expect(catalogue.opened).toBeNull()
   })
 })
+
+describe('once the access of the user changed', () => {
+  const GATED = remoteModel('meta-llama/Llama-3.2-1B', { gated: true })
+
+  beforeEach(() => {
+    backend.repositoryFiles.set(GATED.repository, FILES)
+  })
+
+  it('asks for the gated repositories again, but only once shown', async () => {
+    backend.catalogue = [QWEN, GATED]
+    await catalogue.start()
+    backend.filesFailure = 'token_missing'
+    await catalogue.open(GATED)
+    expect(catalogue.opened?.error).toBe('token_missing')
+    catalogue.hide()
+    backend.filesFailure = null
+
+    catalogue.accessChanged()
+    await wait(0)
+    expect(backend.searches).toHaveLength(1)
+    expect(backend.fileListings).toHaveLength(1)
+
+    await catalogue.start()
+    expect(backend.searches).toHaveLength(2)
+    expect(catalogue.opened?.error).toBeNull()
+    expect(catalogue.opened?.files).toEqual(FILES.files)
+
+    // Once is enough.
+    catalogue.hide()
+    await catalogue.start()
+    expect(backend.searches).toHaveLength(2)
+    expect(backend.fileListings).toHaveLength(2)
+  })
+
+  it('asks at once when it changes while shown', async () => {
+    backend.catalogue = [GATED]
+    await catalogue.start()
+
+    catalogue.accessChanged()
+    await wait(0)
+
+    expect(backend.searches).toHaveLength(2)
+  })
+
+  it('asks for nothing when nothing shown is gated', async () => {
+    await catalogue.start()
+    await catalogue.open(QWEN)
+
+    catalogue.accessChanged()
+    await wait(0)
+
+    expect(backend.searches).toHaveLength(1)
+    expect(backend.fileListings).toHaveLength(1)
+  })
+})

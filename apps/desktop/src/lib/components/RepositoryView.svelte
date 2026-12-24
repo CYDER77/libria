@@ -11,9 +11,12 @@
   the licence, which the App asks), follow its download, resume what an
   earlier one left, or nothing, being in My models already. Last, the files
   LibrIA cannot use, greyed, each with its reason, folded when they are
-  many.
+  many. A gated repository that does not let the user in lists nothing: why,
+  and where to get access, take the place of its models, unless LibrIA could
+  run none of them anyway.
 -->
 <script lang="ts">
+  import { accessRemedy, uselessWithAccess } from '../account/access'
   import type { FileChoice, SetAsideFile } from '../api'
   import { i18n } from '../i18n'
   import type { OpenedRepository } from '../models/catalogue.svelte'
@@ -23,10 +26,12 @@
   import { choiceName } from '../models/names'
   import {
     architectureNames,
+    offerProblems,
     reasonText,
     tooLargeUnquantized,
     warningTexts,
   } from '../models/verdict'
+  import AccessRemedy from './AccessRemedy.svelte'
 
   interface Props {
     opened: OpenedRepository
@@ -38,9 +43,11 @@
     /** Asks to accept the licence, then downloads `file`. */
     onDownload: (file: FileChoice) => void
     onOpenLink: (url: string) => void
+    onOpenSettings: () => void
   }
 
-  let { opened, models, onBack, onRetry, onDownload, onOpenLink }: Props = $props()
+  let { opened, models, onBack, onRetry, onDownload, onOpenLink, onOpenSettings }: Props =
+    $props()
 
   const m = $derived(i18n.m.models)
   const locale = $derived(i18n.locale)
@@ -68,6 +75,8 @@
   const suggested = $derived(
     opened.suggestion.kind === 'model' ? opened.suggestion.name : null,
   )
+  /** Where the user gets access to the repository, when it did not let them in. */
+  const remedy = $derived(opened.error === null ? null : accessRemedy(opened.error))
   const offersSafetensors = $derived(choices.some(({ format }) => format === 'safetensors'))
 
   /** `file` with the reason why LibrIA cannot use it, if there is one. */
@@ -104,10 +113,23 @@
     {/if}
   </p>
 
-  {#if opened.error !== null}
+  {#if remedy !== null && uselessWithAccess(model)}
+    <p class="muted">{m.noUsableFiles}</p>
+    {#each offerProblems(model) as problem (problem)}
+      <p class="muted">{problem}</p>
+    {/each}
+  {:else if opened.error !== null}
     <div class="problem">
       <p>{i18n.m.errors[opened.error]}</p>
-      <button type="button" class="button" onclick={onRetry}>{m.tryAgain}</button>
+      <AccessRemedy
+        code={opened.error}
+        {onOpenSettings}
+        onOpenPage={() => onOpenLink(model.pageUrl)}
+      />
+      <!-- Without another token, asking again gives the same answer. -->
+      {#if remedy !== 'settings'}
+        <button type="button" class="button" onclick={onRetry}>{m.tryAgain}</button>
+      {/if}
     </div>
   {:else if opened.files === null}
     <p class="muted" role="status">
@@ -263,7 +285,14 @@
           {/if}
 
           {#if status.kind === 'download' && status.download.failure !== null}
-            <p class="failure">{failureMessage(status.download.failure)}</p>
+            <div class="problem">
+              <p class="failure">{failureMessage(status.download.failure)}</p>
+              <AccessRemedy
+                code={status.download.failure.code}
+                {onOpenSettings}
+                onOpenPage={() => onOpenLink(model.pageUrl)}
+              />
+            </div>
           {/if}
         </li>
       {/each}
@@ -346,6 +375,11 @@
 
   .problem p {
     margin: 0;
+  }
+
+  /* Under the model whose download failed, over the whole width. */
+  .file .problem {
+    flex-basis: 100%;
   }
 
   .files {

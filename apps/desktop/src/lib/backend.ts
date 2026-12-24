@@ -3,6 +3,7 @@
 // a fake. The same idea as the ports of libria-application, on the UI side.
 
 import type {
+  AccountView,
   CheckedFile,
   ContextUse,
   ConversationSummary,
@@ -18,6 +19,7 @@ import type {
   SearchPage,
   StartupProblem,
   ThinkingChoice,
+  TokenPages,
 } from './api'
 
 /** Everything the screens ask of the system around them. */
@@ -58,6 +60,24 @@ export interface Backend {
    * it; null when they tell nothing.
    */
   checkModelFile(file: DownloadRequest): Promise<CheckedFile | null>
+  /** The address of the page of `repository` on Hugging Face, where its terms are accepted. */
+  repositoryPage(repository: string): Promise<string>
+  /**
+   * The user's account on Hugging Face as it was when last checked, or null
+   * when they gave no token. Goes nowhere online.
+   */
+  account(): Promise<AccountView | null>
+  /** The addresses where the user makes and revokes tokens. */
+  tokenPages(): Promise<TokenPages>
+  /** Keeps `token` once Hugging Face accepted it; resolves with its account. */
+  saveToken(token: string): Promise<AccountView>
+  /**
+   * Asks Hugging Face whether it still accepts the token kept; resolves with
+   * its account as it is now, or null when there is no token.
+   */
+  checkToken(): Promise<AccountView | null>
+  /** Deletes the token kept; Hugging Face still accepts it. */
+  deleteToken(): Promise<void>
   /** Every download not ended yet, in the order asked. */
   listDownloads(): Promise<DownloadView[]>
   /** Queues the download of the model `file`, all its files, whose licence the user accepted. */

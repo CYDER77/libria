@@ -4,8 +4,8 @@
 use libria_application::ports::{EngineDescription, SystemMemory};
 use libria_application::use_cases::{FileJudge, judge_repository};
 use libria_domain::{
-    Candidate, ConversationMemory, FileHeader, Judgement, ModelFile, ModelFormat, ModelPackage,
-    RemoteFile, RemotePackage, RepositoryFacts, RepositoryId,
+    Access, Candidate, ConversationMemory, FileHeader, Judgement, ModelFile, ModelFormat,
+    ModelPackage, RemoteFile, RemotePackage, RepositoryFacts, RepositoryId,
 };
 use libria_hub::RepositoryDetails;
 use serde::Deserialize;
@@ -237,6 +237,8 @@ fn judge_in(
         judges.memory,
         files,
         facts,
+        // As for a user who gave no token: the census has none.
+        Access::before_asking(facts.gated, false),
         // Not asked, one more request for each repository.
         ConversationMemory::default(),
     );
@@ -327,7 +329,8 @@ mod tests {
 
     use libria_application::fakes::{FakeEngineDescription, FakeSystemMemory, gguf_chat_header};
     use libria_domain::{
-        CandidateForm, EngineAbilities, HeaderFacts, MissingFact, Reason, Sha256, Verdict,
+        AccessRefusal, CandidateForm, EngineAbilities, HeaderFacts, MissingFact, Reason, Sha256,
+        Verdict,
     };
     use serde_json::{Value, json};
 
@@ -700,7 +703,10 @@ mod tests {
         let (rows, _) = run(&hub, 200, &[]);
 
         assert_eq!(rows[0].verdict(), Verdict::Usable);
-        assert_eq!(rows[1].verdict(), Verdict::Unusable(Reason::Gated));
+        assert_eq!(
+            rows[1].verdict(),
+            Verdict::Unusable(Reason::AccessRefused(AccessRefusal::NoToken))
+        );
         assert_eq!(
             rows[2].verdict(),
             Verdict::NotJudged(vec![MissingFact::ChatTemplate])

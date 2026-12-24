@@ -143,6 +143,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   download, as one not judged has: its real bits per weight then replace
   what the name says. Qwen3.8-27B `UD-Q2_K_XL`, which mixes types and keeps
   2.8 bits, loses its warning.
+- Models with restricted access, whose publisher asks users to accept terms
+  on Hugging Face, can be downloaded with a token of the user's account, given
+  in the new **Settings** screen (paste it, check it, see whose it is, delete
+  it; a read-only one is enough). It is kept in the system's keychain and
+  nowhere else, by the new adapter `libria-keychain`, and sent only to Hugging
+  Face, only for a repository that refuses an anonymous request: searches and
+  other downloads stay anonymous. Without a keychain, LibrIA says so and keeps
+  no token.
+- A repository with restricted access says why it cannot be downloaded, before
+  the download, and leads to where that is solved: no token, a token refused,
+  or terms not accepted yet.
 - LibrIA has its logo: as the app's icon, beside its name in the top bar,
   and on the first screen. On Linux, `just install-launcher` adds the app
   to the desktop's applications, which Wayland needs to show the icon of
@@ -155,6 +166,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   needs the margin is said to be tight. What a conversation takes is read in
   the first 64 KiB of the repository's smallest GGUF file, or in its
   `config.json`, when the repository is opened.
+- In `libria-domain`: the reason `Gated` is `AccessRefused`, with why
+  (`AccessRefusal`), and `ModelFacts` takes an `Access`. In
+  `libria-application`: `CatalogError` and `DownloadError` have the same
+  `AccessRefused`, `ModelCatalog` gains `check_access`, and the ports
+  `SecretStore` and `CatalogAccounts` are new. In the desktop app: the error
+  code `access_denied` gives way to `token_missing`, `token_refused` and
+  `terms_not_accepted`.
 - The reason `split_model` is gone: a split model without all its parts is
   an `incomplete_model`. In `libria-domain`, `SplitPart` replaces
   `ModelFile::is_split_part` and `split_model_name`, and

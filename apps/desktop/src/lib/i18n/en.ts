@@ -130,6 +130,10 @@ export const en = {
     downloads: (count: string) => `${count} downloads`,
     gated: 'Restricted access',
     gatedHint: 'Its publisher asks users to accept terms on Hugging Face first.',
+    gatedToOpen:
+      'Open it to know: LibrIA then asks Hugging Face whether your account has access to it.',
+    openSettings: 'Open the settings',
+    readTerms: 'Read the terms on the model page',
     architecture: (architecture: string) => `Architecture: ${architecture}`,
     notJudged: 'Not checked',
     notJudgedHint:
@@ -145,7 +149,9 @@ export const en = {
       unsupported_quantization: 'Weights in a form LibrIA cannot read',
       missing_chat_template: 'No chat template: probably a base model',
       unsupported_chat_template: 'Chat template not supported',
-      access_denied: 'Restricted access',
+      token_missing: 'Restricted access: LibrIA needs a token of your Hugging Face account',
+      token_refused: 'Restricted access: Hugging Face refuses your token',
+      terms_not_accepted: 'Restricted access: its terms are not accepted by your account',
       not_enough_memory: 'Too large for this computer',
     } satisfies Record<ReasonCode, string>,
     missingFileShort: (name: string) => `Incomplete model: ${name} is missing`,
@@ -227,6 +233,38 @@ export const en = {
     } satisfies Record<ModelFormat, string>,
     accept: (licence: string) => `I have read the licence ${licence} and agree to respect it.`,
     acceptNoLicence: 'I have read the model page and agree to respect its terms.',
+  },
+  settings: {
+    title: 'Settings',
+    open: 'Settings',
+    backToModels: 'Back to models',
+    // The Hugging Face account
+    account: 'Hugging Face account',
+    accountIntro:
+      'Some models (Llama, Gemma…) ask users to accept their terms on Hugging Face. With a token of your account, LibrIA can download those whose terms you accepted.',
+    readingAccount: 'Reading the keychain…',
+    token: 'Token',
+    checkAndSave: 'Check and save',
+    readOnly: 'A read-only token is enough.',
+    createToken: 'Create a token on Hugging Face',
+    kept: 'The token is kept in your system’s keychain, and sent only to Hugging Face, only for models with restricted access.',
+    refusedOnSave:
+      'Hugging Face refuses this token. Check that you copied it whole, or create another one.',
+    notSaved: 'The token was not saved.',
+    connectedAs: 'Connected as',
+    checkAgain: 'Check again',
+    checking: 'Asking Hugging Face…',
+    accepted: 'Hugging Face accepts this token.',
+    refusedSince: (name: string) =>
+      `Hugging Face no longer accepts the token of ${name}: it has expired or was revoked. Paste another one, or delete it.`,
+    cannotReadGated:
+      'This token may not read models with restricted access. On Hugging Face, allow it to read the public gated repositories you can access, then check again.',
+    manageTokens: 'See my tokens on Hugging Face',
+    deleteToken: 'Delete the token',
+    deleteQuestion: 'Delete the token from this computer?',
+    deleteForgets: 'LibrIA will no longer download models with restricted access.',
+    deleteStillValid: 'The token stays valid on Hugging Face until you revoke it there.',
+    cancel: 'Cancel',
   },
   chat: {
     conversation: 'Conversation',
@@ -374,8 +412,17 @@ export const en = {
     rate_limited: 'Hugging Face is limiting requests for now. Try again in a moment.',
     repository_not_found: 'This repository (or this file) does not exist or is private.',
     remote_file_not_found: 'This repository (or this file) does not exist or is private.',
-    access_denied:
-      'This model has restricted access: its publisher asks users to accept terms on Hugging Face, and LibrIA cannot use a Hugging Face account yet. Look for another publication of this model.',
+    token_missing:
+      'This model has restricted access: its publisher asks users to accept terms on Hugging Face. To download it, accept them with your account, then give LibrIA a token of this account in the settings.',
+    token_refused:
+      'This model has restricted access, and Hugging Face refuses your token: it has expired, was revoked, or may not read such models. Check it in the settings.',
+    terms_not_accepted:
+      'This model has restricted access, and your Hugging Face account does not have it yet. Accept the terms on the model page, then try again; some publishers answer each request themselves, which can take a while.',
+    invalid_token: 'This text cannot be a token. Copy the token again, whole, from Hugging Face.',
+    keychain_unavailable:
+      'No system keychain answers, and LibrIA keeps a token nowhere else. On Linux, install and start one (GNOME Keyring or KWallet, for example), then restart LibrIA.',
+    keychain_locked: 'The system’s keychain is locked. Unlock it, then try again.',
+    keychain_failure: 'The system’s keychain failed. See the logs for details.',
     catalogue_unavailable: 'Hugging Face did not answer as expected. See the logs for details.',
     network_failure:
       'The connection was cut. What arrived is kept: Retry continues where the download stopped.',

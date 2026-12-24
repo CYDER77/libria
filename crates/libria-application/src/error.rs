@@ -2,6 +2,7 @@ use libria_domain::{DomainError, Reason};
 
 use crate::ports::{
     CatalogError, DownloadError, DownloadListError, InferenceError, LibraryError, RepositoryError,
+    SecretStoreError,
 };
 
 /// Why a use case failed: a domain rule was broken, a port failed, or the
@@ -55,6 +56,14 @@ pub enum ApplicationError {
     /// read or written.
     #[error(transparent)]
     DownloadList(#[from] DownloadListError),
+    /// The keychain that keeps the token of the user's account on the
+    /// catalogue failed, or there is none.
+    #[error(transparent)]
+    SecretStore(#[from] SecretStoreError),
+    /// The catalogue does not accept the token the user gave: it is not one,
+    /// it expired, or it was revoked.
+    #[error("the catalogue refused the token")]
+    TokenRefused,
     /// The disk has too little free space for the rest of the model's
     /// files, so the download was not started.
     #[error("{needed_bytes} bytes are needed on disk but only {available_bytes} are free")]

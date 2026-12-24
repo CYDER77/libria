@@ -7,6 +7,7 @@
 // downloads, one at a time, which move on only when the test says.
 
 import type {
+  AccountView,
   CheckedFile,
   ContextUse,
   ConversationSummary,
@@ -42,6 +43,7 @@ import type {
   ThinkingChoice,
   ThinkingControls,
   Verdict,
+  TokenPages,
 } from '../api'
 import { USUAL_THINKING } from '../api'
 import type { Backend } from '../backend'
@@ -222,6 +224,12 @@ export function setAsideFile(name: string, sizeBytes: number, code: ReasonCode):
   return { name, format: 'gguf', sizeBytes, reason: reason(code) }
 }
 
+/** Where the user makes and revokes tokens. */
+export const TOKEN_PAGES: TokenPages = {
+  create: 'https://huggingface.co/settings/tokens/new',
+  manage: 'https://huggingface.co/settings/tokens',
+}
+
 /** Names a download in the records: "owner/name/file". */
 function keyOf(repository: string, file: string): string {
   return `${repository}/${file}`
@@ -356,6 +364,16 @@ export class FakeBackend implements Backend {
   readonly fileListings: string[] = []
   /** Every file it was asked to check, oldest first. */
   readonly checks: DownloadRequest[] = []
+  /** The account of each token Hugging Face accepts, by token. */
+  readonly accounts = new Map<string, AccountView>()
+  /** The token kept in the keychain, with its account when last checked. */
+  keptToken: { token: string; account: AccountView } | null = null
+  /** When set, everything asked of the keychain fails with this code. */
+  keychainFailure: ErrorCode | null = null
+  /** When set, everything asked of Hugging Face about a token fails with this code. */
+  accountsFailure: ErrorCode | null = null
+  /** How many times Hugging Face was asked whose a token is. */
+  tokenChecks = 0
   /** The downloads not ended, in the order asked: the first one waiting runs. */
   downloads: DownloadView[] = []
   /** Every download asked, oldest first. */
@@ -533,6 +551,49 @@ export class FakeBackend implements Backend {
   failCheck(code: ErrorCode): void {
     this.#check?.reject(code)
     this.#check = null
+  }
+
+  repositoryPage(repository: string): Promise<string> {
+    return Promise.resolve(`https://huggingface.co/${repository}`)
+  }
+
+  account(): Promise<AccountView | null> {
+    if (this.keychainFailure !== null) {
+      return Promise.reject(this.keychainFailure)
+    }
+    return Promise.resolve(this.keptToken === null ? null : { ...this.keptToken.account })
+  }
+
+  tokenPages(): Promise<TokenPages> {
+    return Promise.resolve({ ...TOKEN_PAGES })
+  }
+
+  saveToken(token: string): Promise<AccountView> {
+    this.tokenChecks += 1
+    const account = this.accounts.get(token.trim())
+    if (this.accountsFailure !== null) {
+      return Promise.reject(this.accountsFailure)
+    }
+    if (account === undefined) {
+      return Promise.reject('token_refused')
+    }
+    if (this.keychainFailure !== null) {
+      return Promise.reject(this.keychainFailure)
+    }
+    this.keptToken = { token: token.trim(), account }
+    return Promise.resolve({ ...account })
+  }
+
+  checkToken(): Promise<AccountView | null> {
+    return this.keptToken === null ? Promise.resolve(null) : this.saveToken(this.keptToken.token)
+  }
+
+  deleteToken(): Promise<void> {
+    if (this.keychainFailure !== null) {
+      return Promise.reject(this.keychainFailure)
+    }
+    this.keptToken = null
+    return Promise.resolve()
   }
 
   listDownloads(): Promise<DownloadView[]> {

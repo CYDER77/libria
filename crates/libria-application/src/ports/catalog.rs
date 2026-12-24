@@ -2,8 +2,8 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use libria_domain::{
-    ConversationMemory, FileHeader, ModelFile, ModelFormat, RemoteFile, RemoteModel, RemotePackage,
-    RepositoryFacts, RepositoryId,
+    AccessRefusal, ConversationMemory, FileHeader, ModelFile, ModelFormat, RemoteFile, RemoteModel,
+    RemotePackage, RepositoryFacts, RepositoryId,
 };
 
 /// The port through which the application browses a catalogue of models
@@ -33,13 +33,23 @@ pub trait ModelCatalog {
     /// checksum, or [`CatalogError::RepositoryNotFound`] when there is no
     /// such repository. Which of them make up a model is the domain's
     /// rule (`ModelPackage::in_repository`). A file whose checksum the
-    /// catalogue does not give is left out.
+    /// catalogue does not give is left out: it may hide those of a gated
+    /// repository from who may not download them (see
+    /// [`Self::check_access`]).
     fn list_files(&self, repository: &RepositoryId) -> Result<Vec<ModelFile>, CatalogError>;
 
     /// What the catalogue says of the models of `repository`, as a search
     /// gives it, or [`CatalogError::RepositoryNotFound`] when there is no
     /// such repository.
     fn facts(&self, repository: &RepositoryId) -> Result<RepositoryFacts, CatalogError>;
+
+    /// Checks that the user may download the files of `repository`: passes
+    /// when anyone may, or when the publisher of a gated one let their
+    /// account in. Fails with [`CatalogError::AccessRefused`] and the reason
+    /// when they may not, and [`CatalogError::RepositoryNotFound`] when there
+    /// is no such repository. A small request, to make for the one gated
+    /// repository the user opened.
+    fn check_access(&self, repository: &RepositoryId) -> Result<(), CatalogError>;
 
     /// What a conversation takes in the memory of `package`, read from the
     /// first bytes of its GGUF file or from its configuration: a small
@@ -114,6 +124,10 @@ pub enum CatalogError {
     /// asked without the user's credentials may answer both the same way.
     #[error("repository not found in the catalogue, or private")]
     RepositoryNotFound,
+    /// The repository is gated, and the catalogue does not let the user read
+    /// its files, for this reason.
+    #[error("access to the repository was refused: {0:?}")]
+    AccessRefused(AccessRefusal),
     /// The catalogue could not be reached at all: no network, its address
     /// could not be found, or nothing answered there.
     #[error("the catalogue could not be reached")]

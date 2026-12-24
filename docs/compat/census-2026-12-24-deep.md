@@ -5,7 +5,7 @@ verdict the app uses (`libria_domain::judge`) from the facts the hub gives,
 then, for GGUF, from the header of each repository's best file. Written by
 `just census --deep`; the table of every repository is [census-2026-12-24-deep.csv](census-2026-12-24-deep.csv).
 
-- Commit: c796afe, with changes not committed
+- Commit: 1034457, with changes not committed
 - Engines:
   - GGUF: llama.cpp b13368 (llama-server), 153 chat architectures, 35 known as no chat model's, 37 tensor types
   - safetensors: candle 0.11.1, 1 chat architectures, 0 known as no chat model's, 11 tensor types
@@ -109,6 +109,7 @@ What the repositories not judged lack.
 | Architecture | 0 (0.0 %) | 0 (0.0 %) | 0 (0.0 %) |
 | Tensor types | 0 (0.0 %) | 0 (0.0 %) | 0 (0.0 %) |
 | Chat template | 0 (0.0 %) | 0 (0.0 %) | 0 (0.0 %) |
+| Access | 0 (0.0 %) | 0 (0.0 %) | 0 (0.0 %) |
 
 ## Architectures no engine runs
 
@@ -168,9 +169,11 @@ The 20 that make the most repositories unusable, most often first.
 - What the hub answered is kept in compat/cache: `just census --offline` judges
   the same facts again after a change of the code.
 - Gated repositories: the hub hides the checksums of their large files
-  from whoever has not been granted access, as LibrIA has not, and the
+  from whoever has not been granted access, as the census has not, and the
   catalogue leaves out a file without its checksum. A gated repository
-  without a model file is counted as gated, not as missing files.
+  without a model file is counted as gated, not as missing files, and is
+  not judged further: once the user is let in, LibrIA may still not run
+  it, by its architecture for example (the table gives it).
 - Each repository is judged by its best file (`Judgement::best`, on the hub's
   facts): usable, then the fewest warnings, then not judged, then the reason
   checked last.

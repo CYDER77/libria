@@ -78,6 +78,9 @@ one `--memory-gib` gives.
   does not look.
 - The hub hides the checksums of a gated repository's large files from
   anyone not granted access, and the catalogue leaves such files out: a
-  gated repository without a model file is counted as gated.
+  gated repository without a model file is counted as gated. The census asks
+  as a user without a token, and judges such a repository no further: once
+  the user is let in, LibrIA may still not run it, by its architecture for
+  example (the table gives it).
 - The lists are the hub's at the time of the first run, then kept: use
   `--refresh` for today's.

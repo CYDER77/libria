@@ -137,6 +137,18 @@ struct HostedFile {
     drops_at: Option<u64>,
 }
 
+/// A token the hub accepts, and what it opens.
+#[derive(Debug, Clone)]
+struct Account {
+    token: String,
+    name: String,
+    /// The gated repositories whose publisher let the account in.
+    let_into: Vec<String>,
+    /// For a token whose permissions were chosen one by one: whether it may
+    /// read gated repositories. A token made to read may.
+    fine_grained: Option<bool>,
+}
+
 /// How the hub answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mood {
@@ -159,6 +171,10 @@ struct State {
     ignores_ranges: bool,
     /// The byte of every file after which the hub stops sending.
     stalls_at: Option<u64>,
+    accounts: Vec<Account>,
+    /// The server the hub sends downloads to, when it does not serve the
+    /// files itself.
+    files_at: Option<String>,
     requests: Vec<Request>,
 }
 
@@ -182,6 +198,8 @@ impl FakeHub {
             mood: Mood::Normal,
             ignores_ranges: false,
             stalls_at: None,
+            accounts: Vec::new(),
+            files_at: None,
             requests: Vec::new(),
         }));
         let stopping = Arc::new(AtomicBool::new(false));
@@ -326,6 +344,47 @@ impl FakeHub {
         self
     }
 
+    /// The same hub, which accepts `token`, made to read, of the account
+    /// `name`, let into the gated repositories `let_into`.
+    pub fn accepting(self, token: &str, name: &str, let_into: &[&str]) -> Self {
+        self.with_account(token, name, let_into, None)
+    }
+
+    /// The same, for a token whose permissions were chosen one by one, among
+    /// which reading gated repositories, or not.
+    pub fn accepting_fine_grained(
+        self,
+        token: &str,
+        name: &str,
+        let_into: &[&str],
+        reads_gated: bool,
+    ) -> Self {
+        self.with_account(token, name, let_into, Some(reads_gated))
+    }
+
+    fn with_account(
+        self,
+        token: &str,
+        name: &str,
+        let_into: &[&str],
+        fine_grained: Option<bool>,
+    ) -> Self {
+        self.state().accounts.push(Account {
+            token: token.to_owned(),
+            name: name.to_owned(),
+            let_into: let_into.iter().map(|id| (*id).to_owned()).collect(),
+            fine_grained,
+        });
+        self
+    }
+
+    /// The same hub, which sends whoever downloads a file to the same path at
+    /// `endpoint`, as the real one does to its storage servers.
+    pub fn sending_downloads_to(self, endpoint: &str) -> Self {
+        self.state().files_at = Some(endpoint.to_owned());
+        self
+    }
+
     /// The same hub, where the hub files `repository` under `task` (its
     /// `pipeline_tag`, such as "text-to-speech").
     pub fn filing(self, repository: &str, task: &str) -> Self {
@@ -369,6 +428,15 @@ impl FakeHub {
     /// Every request received so far, oldest first.
     pub fn requests(&self) -> Vec<Request> {
         self.state().requests.clone()
+    }
+
+    /// The paths asked for with a token, oldest first, with the
+    /// `Authorization` header sent.
+    pub fn authorized(&self) -> Vec<(String, String)> {
+        self.requests()
+            .into_iter()
+            .filter_map(|request| Some((request.path, request.authorization?)))
+            .collect()
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -470,6 +538,10 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
 fn route(stream: &mut TcpStream, request: &Request, state: &Mutex<State>) {
     let segments: Vec<&str> = request.path.split('/').filter(|s| !s.is_empty()).collect();
     match (request.method.as_str(), segments.as_slice()) {
+        ("GET", ["api", "whoami-v2"]) => tell_account(stream, request, state),
+        ("GET", ["api", "models", owner, name, "auth-check"]) => {
+            check_access(stream, request, &format!("{owner}/{name}"), state);
+        }
         ("GET", ["api", "models"]) => list_models(stream, request, state),
         ("GET", ["api", "models", owner, name]) => {
             give_details(stream, request, &format!("{owner}/{name}"), state);
@@ -667,21 +739,111 @@ fn give_details(stream: &mut TcpStream, request: &Request, id: &str, state: &Mut
     drop(state);
     match details {
         Some(details) => respond_json(stream, 200, &details),
-        None => unauthorized(stream, None),
+        None => unauthorized(stream),
+    }
+}
+
+/// A refusal: its status, the hub's error code when it gives one, and its
+/// message.
+type Refusal = (u16, Option<&'static str>, &'static str);
+
+/// Whether the hub lets whoever sent `request` read the files of
+/// `repository`, as the real hub answered on 2026-12-24 for the first two
+/// refusals, and as its own Python client expects for the others.
+fn refusal(state: &State, repository: &Repository, request: &Request) -> Option<Refusal> {
+    if !repository.facts.gated {
+        // Even with a token it does not know.
+        return None;
+    }
+    let Some(account) = account_of(state, request) else {
+        return Some((
+            401,
+            Some("GatedRepo"),
+            "Access to this model is restricted.",
+        ));
+    };
+    if account.fine_grained == Some(false) {
+        return Some((
+            403,
+            None,
+            "Please enable access to public gated repositories in your fine-grained token settings.",
+        ));
+    }
+    if !account.let_into.contains(&repository.id) {
+        return Some((
+            403,
+            Some("GatedRepo"),
+            "Access to this model is restricted and you are not in the authorized list.",
+        ));
+    }
+    None
+}
+
+/// The account whose token `request` carries, if the hub accepts it.
+fn account_of<'a>(state: &'a State, request: &Request) -> Option<&'a Account> {
+    let sent = request.authorization.as_deref()?.strip_prefix("Bearer ")?;
+    state.accounts.iter().find(|account| account.token == sent)
+}
+
+/// `GET /api/whoami-v2`: the account of the token sent, with fields LibrIA
+/// has no use for, as on the real hub.
+fn tell_account(stream: &mut TcpStream, request: &Request, state: &Mutex<State>) {
+    let account = account_of(&state.lock().unwrap(), request).cloned();
+    let Some(account) = account else {
+        return unauthorized(stream);
+    };
+    let mut token = json!({
+        "displayName": "LibrIA",
+        "role": if account.fine_grained.is_some() { "fineGrained" } else { "read" },
+        "createdAt": "2026-12-24T10:00:00.000Z",
+    });
+    if let Some(reads_gated) = account.fine_grained {
+        token["fineGrained"] = json!({ "scoped": [], "global": [] });
+        if reads_gated {
+            token["fineGrained"]["canReadGatedRepos"] = json!(true);
+        }
+    }
+    let told = json!({
+        "type": "user",
+        "id": "0".repeat(24),
+        "name": account.name,
+        "fullname": "Someone",
+        "email": "someone@example.org",
+        "orgs": [],
+        "auth": { "type": "access_token", "accessToken": token },
+    });
+    respond_json(stream, 200, &told);
+}
+
+/// `GET /api/models/{id}/auth-check`: whether the files of the repository
+/// may be downloaded, without downloading any.
+fn check_access(stream: &mut TcpStream, request: &Request, id: &str, state: &Mutex<State>) {
+    let state = state.lock().unwrap();
+    let Some(repository) = state.repositories.iter().find(|r| r.id == id) else {
+        drop(state);
+        return unauthorized(stream);
+    };
+    let refused = refusal(&state, repository, request);
+    drop(state);
+    match refused {
+        Some(refusal) => refuse(stream, refusal),
+        None => respond(stream, 200, &[], b"OK"),
     }
 }
 
 /// `GET /api/models/{id}/tree/main`: the repository's files, and the
 /// folders they are in. Only the top level without `recursive=true`. A
 /// repository the hub does not have gets 401, as on the real hub without a
-/// token.
+/// token. The SHA-256 of a gated one's files is masked for who may not read
+/// them.
 fn list_tree(stream: &mut TcpStream, request: &Request, id: &str, state: &Mutex<State>) {
     let recursive = request.parameter("recursive") == Some("true");
     let state = state.lock().unwrap();
     let Some(repository) = state.repositories.iter().find(|r| r.id == id) else {
         drop(state);
-        return unauthorized(stream, None);
+        return unauthorized(stream);
     };
+    let masked = refusal(&state, repository, request).is_some();
     let mut entries = Vec::new();
     let mut folders: Vec<&str> = Vec::new();
     for file in &repository.files {
@@ -706,6 +868,11 @@ fn list_tree(stream: &mut TcpStream, request: &Request, id: &str, state: &Mutex<
             "path": file.path,
         });
         if let Some(sha256) = &file.lfs_sha256 {
+            let sha256 = if masked {
+                "*".repeat(64)
+            } else {
+                sha256.clone()
+            };
             entry["lfs"] = json!({ "oid": sha256, "size": file.size, "pointerSize": 135 });
         }
         entries.push(entry);
@@ -727,14 +894,20 @@ fn resolve(
     let mut state = state.lock().unwrap();
     let ignores_ranges = state.ignores_ranges;
     let stalls_at = state.stalls_at;
-    let Some(repository) = state.repositories.iter_mut().find(|r| r.id == id) else {
+    let Some(position) = state.repositories.iter().position(|r| r.id == id) else {
         drop(state);
-        return unauthorized(stream, None);
+        return unauthorized(stream);
     };
-    if repository.facts.gated {
+    if let Some(refused) = refusal(&state, &state.repositories[position], request) {
         drop(state);
-        return unauthorized(stream, Some("GatedRepo"));
+        return refuse(stream, refused);
     }
+    if let Some(endpoint) = state.files_at.as_ref().filter(|_| !head) {
+        let location = format!("{endpoint}{}", request.path);
+        drop(state);
+        return respond(stream, 302, &[("Location", location)], b"");
+    }
+    let repository = &mut state.repositories[position];
     let Some(file) = repository.files.iter_mut().find(|f| f.path == path) else {
         drop(state);
         return not_found(stream, "Entry not found");
@@ -829,21 +1002,22 @@ fn parse_range(range: &str, total: usize) -> (usize, usize) {
     (start, end.min(total))
 }
 
-/// The hub's answer to a missing or private repository, or to a gated
-/// file when `error_code` says so.
-fn unauthorized(stream: &mut TcpStream, error_code: Option<&str>) {
-    let mut headers = vec![(
-        "X-Error-Message",
-        "Invalid username or password.".to_owned(),
-    )];
+/// The hub's answer to a missing or private repository, or to a token it
+/// does not accept.
+fn unauthorized(stream: &mut TcpStream) {
+    refuse(stream, (401, None, "Invalid username or password."));
+}
+
+fn refuse(stream: &mut TcpStream, (status, error_code, message): Refusal) {
+    let mut headers = vec![("X-Error-Message", message.to_owned())];
     if let Some(code) = error_code {
         headers.push(("X-Error-Code", code.to_owned()));
     }
     respond(
         stream,
-        401,
+        status,
         &headers,
-        br#"{"error":"Invalid username or password."}"#,
+        json!({ "error": message }).to_string().as_bytes(),
     );
 }
 
@@ -878,7 +1052,9 @@ fn write_head(
     let reason = match status {
         200 => "OK",
         206 => "Partial Content",
+        302 => "Found",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         429 => "Too Many Requests",
         _ => "Other",

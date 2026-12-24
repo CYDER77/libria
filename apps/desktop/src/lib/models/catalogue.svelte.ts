@@ -55,6 +55,10 @@ export class CatalogueSearch {
   #timer: ReturnType<typeof setTimeout> | undefined
   /** The text of the latest search asked, to ask it only once. */
   #requestedText: string | null = null
+  /** Whether the tab shows. */
+  #shown = false
+  /** Whether the user's access changed since the tab was last shown. */
+  #accessIsOld = false
   /** Counts the searches, so that only the latest answer is kept. */
   #searches = 0
   /** Counts the listings, so that only the latest answer is kept. */
@@ -104,10 +108,18 @@ export class CatalogueSearch {
     return this.#opened
   }
 
-  /** Shows the most downloaded repositories, unless a search was already made. */
+  /**
+   * Shows the most downloaded repositories, unless a search was already
+   * made; called each time the tab shows.
+   */
   async start(): Promise<void> {
+    this.#shown = true
+    const accessIsOld = this.#accessIsOld
+    this.#accessIsOld = false
     if (this.#requestedText === null) {
       await this.#search(this.#text.trim())
+    } else if (accessIsOld) {
+      await this.#askGatedAgain()
     }
   }
 
@@ -230,6 +242,33 @@ export class CatalogueSearch {
   close(): void {
     this.#listings += 1
     this.#opened = null
+  }
+
+  /** Tells that the tab no longer shows. */
+  hide(): void {
+    this.#shown = false
+  }
+
+  /**
+   * Tells that the user gave, changed or deleted the token of their
+   * account: what Hugging Face said of the gated repositories is old. They
+   * are asked for again once the tab shows, since nothing goes online
+   * before.
+   */
+  accessChanged(): void {
+    if (this.#shown) {
+      void this.#askGatedAgain()
+    } else {
+      this.#accessIsOld = true
+    }
+  }
+
+  /** Asks again for the results, and for the repository opened, when there is a gated one. */
+  async #askGatedAgain(): Promise<void> {
+    await Promise.all([
+      this.#results.some(({ gated }) => gated) ? this.#search(this.#text.trim()) : null,
+      this.#opened?.model.gated ? this.retryFiles() : null,
+    ])
   }
 
   /** Drops the search waiting for the user to stop typing. */

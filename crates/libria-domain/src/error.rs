@@ -47,6 +47,10 @@ pub enum DomainError {
     /// A fixed seed used the value reserved to mean "random".
     #[error("seed {} is reserved to mean a random seed", u32::MAX)]
     ReservedSeed,
+    /// A text given as the token of a catalogue account cannot be one. The
+    /// text is not repeated: it may hold part of a real one.
+    #[error("this text cannot be an access token")]
+    InvalidToken,
     /// A model display name was empty or only whitespace.
     #[error("model display name is empty or only whitespace")]
     EmptyModelName,

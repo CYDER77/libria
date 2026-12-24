@@ -24,8 +24,8 @@ use libria_application::ports::{
 };
 use libria_application::use_cases::{FileJudge, finish_download, request_download, run_download};
 use libria_domain::{
-    DownloadProgress, FileHeader, GitBlobSha1, HeaderFacts, ModelFile, ModelFormat, ModelPackage,
-    Reason, RemoteFile, RemotePackage, RepositoryId, Sha256, Timestamp,
+    AccessRefusal, DownloadProgress, FileHeader, GitBlobSha1, HeaderFacts, ModelFile, ModelFormat,
+    ModelPackage, Reason, RemoteFile, RemotePackage, RepositoryId, Sha256, Timestamp,
 };
 use libria_gguf::test_support::GgufBytes;
 use libria_hub::{HubClient, HubDownloader, HubOptions};
@@ -280,7 +280,7 @@ fn discarding_a_complete_file_deletes_it() {
 }
 
 #[test]
-fn a_file_of_a_gated_repository_is_access_denied_and_nothing_is_written() {
+fn a_file_of_a_gated_repository_is_refused_for_want_of_a_token_and_nothing_is_written() {
     let served = served();
     let hub = FakeHub::start()
         .serving(std::slice::from_ref(&served))
@@ -289,7 +289,7 @@ fn a_file_of_a_gated_repository_is_access_denied_and_nothing_is_written() {
 
     assert_eq!(
         setup.download(&served.file),
-        Err(DownloadError::AccessDenied)
+        Err(DownloadError::AccessRefused(AccessRefusal::NoToken))
     );
     assert_eq!(setup.downloader.bytes_on_disk(&served.file), Ok(0));
 }

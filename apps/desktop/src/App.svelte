@@ -2,15 +2,16 @@
   The app's window: the top bar; below it, the list of conversations
   beside the conversation (over it on a narrow window), then the
   conversation, or the invitation to choose a model, and the field to write
-  in; or, in their place, the models screen. When the app opened without
-  its conversations, the reason instead. Every action goes through a
-  ChatSession, a ModelsSession or a CatalogueSearch; the Backend they use
-  is passed in, so tests can fake it. The confirmations are asked here,
+  in; or, in their place, the models screen or the settings. When the app
+  opened without its conversations, the reason instead. Every action goes
+  through a ChatSession, a ModelsSession, a CatalogueSearch or an
+  AccountSession; the Backend they use is passed in, so tests can fake it. The confirmations are asked here,
   over a window made inert meanwhile.
 -->
 <script lang="ts">
   import { onMount } from 'svelte'
 
+  import { AccountSession } from './lib/account/account.svelte'
   import type { FileChoice, LocalModelView, RemoteModelView } from './lib/api'
   import type { Backend } from './lib/backend'
   import { ChatSession } from './lib/chat/session.svelte'
@@ -22,6 +23,7 @@
   import MessageList from './lib/components/MessageList.svelte'
   import ModelEmptyState from './lib/components/ModelEmptyState.svelte'
   import ModelsView from './lib/components/ModelsView.svelte'
+  import SettingsView from './lib/components/SettingsView.svelte'
   import Sidebar from './lib/components/Sidebar.svelte'
   import StartupProblem from './lib/components/StartupProblem.svelte'
   import TopBar from './lib/components/TopBar.svelte'
@@ -46,13 +48,17 @@
   const models = new ModelsSession(backend)
   // svelte-ignore state_referenced_locally
   const catalogue = new CatalogueSearch(backend)
+  // svelte-ignore state_referenced_locally
+  const account = new AccountSession(backend, () => catalogue.accessChanged())
   const layout = new SidebarLayout()
   const apple = isApple(navigator.userAgent)
 
   /** The field to write in, to give it the focus. */
   let composer = $state<ReturnType<typeof Composer>>()
   /** What fills the window under the top bar. */
-  let screen = $state<'chat' | 'models'>('chat')
+  let screen = $state<'chat' | 'models' | 'settings'>('chat')
+  /** The screen the settings were opened from, where they go back to. */
+  let beforeSettings = $state<'chat' | 'models'>('chat')
   /** The tab of the models screen. */
   let tab = $state<ModelsTab>('mine')
   /** The conversation the user asked to delete, until they confirm or cancel. */
@@ -62,7 +68,11 @@
   let removing = $state<LocalModelView | null>(null)
   /** The model the user asked to download, until they accept its licence or cancel. */
   let confirming = $state<{ model: RemoteModelView; file: FileChoice } | null>(null)
-  const asking = $derived(deleting !== null || removing !== null || confirming !== null)
+  /** Whether the user asked to delete their token, until they confirm or cancel. */
+  let deletingToken = $state(false)
+  const asking = $derived(
+    deleting !== null || removing !== null || confirming !== null || deletingToken,
+  )
   // Taken again each time the list changes, so that "today" follows the date.
   const now = $derived.by(() => {
     void session.conversations
@@ -98,6 +108,23 @@
   function openModels(wanted: ModelsTab = 'mine'): void {
     tab = wanted
     screen = 'models'
+  }
+
+  function openSettings(): void {
+    if (screen !== 'settings') {
+      beforeSettings = screen
+      screen = 'settings'
+    }
+  }
+
+  function confirmTokenDeletion(): void {
+    deletingToken = false
+    void account.remove()
+  }
+
+  /** Opens the page of `repository` on Hugging Face, in the browser. */
+  async function openRepositoryPage(repository: string): Promise<void> {
+    await backend.openLink(await backend.repositoryPage(repository))
   }
 
   /** Loads `model` and goes back to the conversations, where the load shows. */
@@ -172,9 +199,9 @@
     if (isNewConversationShortcut(event, apple)) {
       event.preventDefault()
       newConversation()
-    } else if (event.key === 'Escape' && screen === 'models') {
+    } else if (event.key === 'Escape' && screen !== 'chat') {
       event.preventDefault()
-      screen = 'chat'
+      screen = screen === 'settings' ? beforeSettings : 'chat'
     } else if (event.key === 'Escape' && layout.narrow && layout.open) {
       event.preventDefault()
       layout.dismiss()
@@ -198,6 +225,7 @@
       indicator={models.indicator}
       onOpenDownloads={() => openModels()}
       onOpenModels={() => openModels()}
+      onOpenSettings={openSettings}
     />
 
     {#if screen === 'models'}
@@ -213,7 +241,17 @@
         onRemove={(model) => (removing = model)}
         onDownload={askDownload}
         onOpenLink={(url) => backend.openLink(url)}
+        onOpenPage={(repository) => void openRepositoryPage(repository)}
+        onOpenSettings={openSettings}
         onCopy={(text) => backend.copyText(text)}
+      />
+    {:else if screen === 'settings'}
+      <SettingsView
+        session={account}
+        back={beforeSettings === 'models' ? i18n.m.settings.backToModels : i18n.m.models.back}
+        onBack={() => (screen = beforeSettings)}
+        onDelete={() => (deletingToken = true)}
+        onOpenLink={(url) => backend.openLink(url)}
       />
     {:else}
       <div class="body" class:narrow={layout.narrow}>
@@ -318,6 +356,25 @@
       cancel={i18n.m.models.cancel}
       onConfirm={confirmRemoval}
       onCancel={() => (removing = null)}
+    />
+  {/if}
+
+  {#if deletingToken}
+    <ConfirmDialog
+      question={i18n.m.settings.deleteQuestion}
+      details={[i18n.m.settings.deleteForgets, i18n.m.settings.deleteStillValid]}
+      link={{
+        text: i18n.m.settings.manageTokens,
+        onOpen: () => {
+          if (account.pages !== null) {
+            void backend.openLink(account.pages.manage)
+          }
+        },
+      }}
+      confirm={i18n.m.settings.deleteToken}
+      cancel={i18n.m.settings.cancel}
+      onConfirm={confirmTokenDeletion}
+      onCancel={() => (deletingToken = false)}
     />
   {/if}
 

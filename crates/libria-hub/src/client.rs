@@ -1,8 +1,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use hf_hub::HFClient;
+use hf_hub::{HFClient, HFClientBuilder, HFError};
+use libria_domain::{AccessRefusal, AccessToken};
+use reqwest::header::{RANGE, RETRY_AFTER};
 
+use crate::failure::{Asked, Failure, describe};
 use crate::runtime::AsyncRuntime;
 
 /// How to reach the hub. `HubOptions::default()` reaches huggingface.co.
@@ -51,7 +54,12 @@ impl Default for HubOptions {
 #[derive(Clone)]
 pub struct HubClient {
     inner: Arc<Inner>,
+    /// Gives the token of the user's account, if they gave one.
+    token: Arc<TokenSource>,
 }
+
+/// Where a client finds the token of the user's account.
+type TokenSource = dyn Fn() -> Option<AccessToken> + Send + Sync;
 
 struct Inner {
     // Declared first so that it is dropped first: nothing may still use
@@ -59,6 +67,7 @@ struct Inner {
     hub: HFClient,
     http: reqwest::Client,
     endpoint: String,
+    retries: usize,
     runtime: AsyncRuntime,
 }
 
@@ -88,13 +97,7 @@ impl HubClient {
             .build()
             .map_err(|error| setup(&error))?;
         let endpoint = options.endpoint.trim_end_matches('/').to_owned();
-        let hub = HFClient::builder()
-            .endpoint(&endpoint)
-            .client(http.clone())
-            // Downloads go to LibrIA's models folder, never to the shared
-            // Hugging Face cache.
-            .cache_enabled(false)
-            .retry_max_attempts(options.retries)
+        let hub = hf_client(&http, &endpoint, options.retries)
             .build()
             .map_err(|error| setup(&error))?;
         let runtime = AsyncRuntime::start().map_err(|error| setup(&error))?;
@@ -103,20 +106,96 @@ impl HubClient {
                 hub,
                 http,
                 endpoint,
+                retries: options.retries,
                 runtime,
             }),
+            token: Arc::new(|| None),
         })
     }
 
-    /// The `hf-hub` client.
+    /// The same client, which finds the token of the user's account with
+    /// `token`. It is asked for only once the hub says that a repository is
+    /// gated, as the keychain may then ask the user for a password; and it is
+    /// sent to the hub for that repository only. Without it, or when it gives
+    /// `None`, every request is anonymous.
+    pub fn with_token(
+        self,
+        token: impl Fn() -> Option<AccessToken> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            token: Arc::new(token),
+            ..self
+        }
+    }
+
+    /// The token of the user's account, if they gave one. May wait for the
+    /// user to unlock the keychain: not to be called from async code.
+    pub(crate) fn token(&self) -> Option<AccessToken> {
+        (self.token)()
+    }
+
+    /// Runs the requests `ask` makes without a token; and when the hub
+    /// answers that they need one, once more with the user's, if they gave
+    /// one.
+    pub(crate) fn ask<T, F>(&self, ask: impl Fn(Option<AccessToken>) -> F) -> Result<T, Failure>
+    where
+        F: Future<Output = Result<T, Failure>>,
+    {
+        let answer = self.block_on(ask(None));
+        if answer.as_ref().err() != Some(&Failure::Refused(AccessRefusal::NoToken)) {
+            return answer;
+        }
+        match self.token() {
+            Some(token) => self.block_on(ask(Some(token))),
+            None => answer,
+        }
+    }
+
+    /// Asks for `url`, or for the bytes `range` of it, and gives the answer
+    /// when it is a success. A `token` is sent only to the hub itself.
+    pub(crate) async fn get(
+        &self,
+        url: &reqwest::Url,
+        range: Option<&str>,
+        token: Option<&AccessToken>,
+    ) -> Result<reqwest::Response, Failure> {
+        let mut request = self.inner.http.get(url.clone());
+        if let Some(range) = range {
+            request = request.header(RANGE, range);
+        }
+        let mut asked = Asked::Anonymously;
+        if let Some(token) = token.filter(|_| self.is_the_hub_s(url)) {
+            // Marked as a secret, which the HTTP client keeps out of its log.
+            request = request.bearer_auth(token.expose());
+            asked = Asked::WithToken;
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| Failure::from_http(&error))?;
+        if response.status().is_success() {
+            Ok(response)
+        } else {
+            Err(failure_of(response, asked).await)
+        }
+    }
+
+    /// Whether `url` is an address of the hub.
+    fn is_the_hub_s(&self, url: &reqwest::Url) -> bool {
+        reqwest::Url::parse(&self.inner.endpoint).is_ok_and(|hub| hub.origin() == url.origin())
+    }
+
+    /// The `hf-hub` client, which sends no token.
     pub(crate) fn hub(&self) -> &HFClient {
         &self.inner.hub
     }
 
-    /// The HTTP client `hf-hub` runs on, for the one request it cannot make
-    /// right (see `catalog.rs`).
-    pub(crate) fn http(&self) -> &reqwest::Client {
-        &self.inner.http
+    /// Another, on the same connections, which sends `token` to the hub with
+    /// every request, for the files of a gated repository.
+    pub(crate) fn hub_with(&self, token: &AccessToken) -> Result<HFClient, HFError> {
+        hf_client(&self.inner.http, &self.inner.endpoint, self.inner.retries)
+            .token(token.expose())
+            .build()
     }
 
     /// The hub's address, without a trailing slash.
@@ -128,6 +207,38 @@ impl HubClient {
     pub(crate) fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
         self.inner.runtime.block_on(future)
     }
+}
+
+/// The settings of an `hf-hub` client that reaches `endpoint` through `http`.
+fn hf_client(http: &reqwest::Client, endpoint: &str, retries: usize) -> HFClientBuilder {
+    HFClient::builder()
+        .endpoint(endpoint)
+        .client(http.clone())
+        // Downloads go to LibrIA's models folder, never to the shared
+        // Hugging Face cache.
+        .cache_enabled(false)
+        .retry_max_attempts(retries)
+}
+
+/// What went wrong, from an answer to a request `asked` so that is not a
+/// success.
+async fn failure_of(response: reqwest::Response, asked: Asked) -> Failure {
+    let status = response.status().as_u16();
+    let headers = response.headers();
+    let error_code = headers
+        .get("x-error-code")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let retry_after = headers
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse().ok())
+        .map(Duration::from_secs);
+    let message = response
+        .text()
+        .await
+        .unwrap_or_else(|error| describe(&error));
+    Failure::from_status(status, error_code.as_deref(), retry_after, message, asked)
 }
 
 #[cfg(test)]

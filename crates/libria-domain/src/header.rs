@@ -132,9 +132,11 @@ mod tests {
             engine: "llama.cpp".to_owned(),
             chat_architectures: strings(&["qwen2", "llama"]),
             not_chat_architectures: strings(&["bert", "clip"]),
+            network_classes: Vec::new(),
             tensor_types: strings(&["F16", "Q4_K"]),
             tensor_type_numbers: vec![1, 12],
             quantization_methods: Vec::new(),
+            loaded_number_bytes: None,
         }
     }
 

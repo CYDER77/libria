@@ -565,7 +565,7 @@ fn route(stream: &mut TcpStream, request: &Request, state: &Mutex<State>) {
 }
 
 /// `GET /api/models`: the repositories whose id contains `search`, only
-/// those tagged with `filter` and filed under `pipeline_tag` when given,
+/// those tagged with every `filter` and filed under `pipeline_tag` when given,
 /// in the order they were given: the tests give them in the order the real
 /// hub sorts them. As on the real hub, a page holds `limit` of them at
 /// most, and a `Link` header leads to the next one, whose `cursor` is the
@@ -573,7 +573,7 @@ fn route(stream: &mut TcpStream, request: &Request, state: &Mutex<State>) {
 /// its id and the fields `expand` asks for, no other.
 fn list_models(stream: &mut TcpStream, request: &Request, state: &Mutex<State>) {
     let search = request.parameter("search").unwrap_or("").to_lowercase();
-    let filter = request.parameter("filter");
+    let filters = request.parameters("filter");
     let pipeline_tag = request.parameter("pipeline_tag");
     let expand = request.parameters("expand");
     let skipped: usize = request
@@ -587,7 +587,10 @@ fn list_models(stream: &mut TcpStream, request: &Request, state: &Mutex<State>) 
     let found: Vec<&Repository> = state
         .repositories
         .iter()
-        .filter(|repository| filter.is_none_or(|tag| tags_of(repository).iter().any(|t| t == tag)))
+        .filter(|repository| {
+            let tags = tags_of(repository);
+            filters.iter().all(|tag| tags.iter().any(|t| t == tag))
+        })
         .filter(|repository| {
             pipeline_tag.is_none_or(|wanted| repository.pipeline_tag.as_deref() == Some(wanted))
         })
@@ -638,6 +641,10 @@ fn tags_of(repository: &Repository) -> Vec<String> {
     if let Some(licence) = &repository.licence {
         tags.push(format!("license:{licence}"));
     }
+    if let Some(original) = &repository.facts.quantized_from {
+        tags.push(format!("base_model:{}", original.as_str()));
+        tags.push(format!("base_model:quantized:{}", original.as_str()));
+    }
     tags.push("region:us".to_owned());
     tags
 }
@@ -660,13 +667,23 @@ fn model_json(repository: &Repository, expand: &[&str]) -> Value {
             },
             "config" => config_json(&repository.facts.safetensors),
             "gguf" if repository.gguf => summary_json(&repository.facts.gguf),
+            "baseModels" => match &repository.facts.quantized_from {
+                Some(original) => json!({
+                    "relation": "quantized",
+                    "models": [{ "_id": "0".repeat(24), "id": original.as_str() }],
+                }),
+                None => continue,
+            },
             "safetensors" => match &repository.facts.safetensors.tensor_types {
                 Some(types) => {
+                    // The hub counts the numbers of each type.
+                    let count = repository.facts.safetensors.weight_count;
+                    let each = count.unwrap_or(494_032_768) / types.len() as u64;
                     let parameters: serde_json::Map<String, Value> = types
                         .iter()
-                        .map(|name| (name.clone(), json!(494_032_768)))
+                        .map(|name| (name.clone(), json!(each)))
                         .collect();
-                    json!({ "parameters": parameters, "total": 494_032_768 })
+                    json!({ "parameters": parameters, "total": each * types.len() as u64 })
                 }
                 None => continue,
             },
@@ -698,7 +715,10 @@ fn config_json(facts: &FormatFacts) -> Value {
     let Some(architecture) = &facts.architecture else {
         return json!({});
     };
-    let mut config = json!({ "model_type": architecture, "architectures": ["SomeModel"] });
+    let mut config = json!({ "model_type": architecture });
+    if let Some(class) = &facts.network_class {
+        config["architectures"] = json!([class]);
+    }
     if let Some(method) = &facts.quantization_method {
         config["quantization_config"] = json!({ "quant_method": method });
     }

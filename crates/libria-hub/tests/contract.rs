@@ -9,6 +9,7 @@
 
 mod support;
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use libria_application::contract::model_catalog::CatalogContent;
@@ -57,6 +58,14 @@ impl ModelCatalog for ServedCatalog {
 
     fn facts(&self, repository: &RepositoryId) -> Result<RepositoryFacts, CatalogError> {
         self.catalog.facts(repository)
+    }
+
+    fn gguf_versions(
+        &self,
+        repository: &RepositoryId,
+        most: NonZeroUsize,
+    ) -> Result<Vec<RemoteModel>, CatalogError> {
+        self.catalog.gguf_versions(repository, most)
     }
 
     fn check_access(&self, repository: &RepositoryId) -> Result<(), CatalogError> {

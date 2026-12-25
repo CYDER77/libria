@@ -362,6 +362,12 @@ export class FakeBackend implements Backend {
   filesFailure: ErrorCode | null = null
   /** The repository of each listing of files asked, oldest first. */
   readonly fileListings: string[] = []
+  /** The GGUF versions of the model of each repository, by its id. */
+  readonly versions = new Map<string, RemoteModelView[]>()
+  /** When set, looking for GGUF versions fails with this code. */
+  versionsFailure: ErrorCode | null = null
+  /** The repository of each search for GGUF versions, oldest first. */
+  readonly versionSearches: string[] = []
   /** Every file it was asked to check, oldest first. */
   readonly checks: DownloadRequest[] = []
   /** The account of each token Hugging Face accepts, by token. */
@@ -526,6 +532,14 @@ export class FakeBackend implements Backend {
       return Promise.reject('repository_not_found')
     }
     return Promise.resolve(structuredClone(listed))
+  }
+
+  ggufVersions(repository: string): Promise<RemoteModelView[]> {
+    this.versionSearches.push(repository)
+    if (this.versionsFailure !== null) {
+      return Promise.reject(this.versionsFailure)
+    }
+    return Promise.resolve(structuredClone(this.versions.get(repository) ?? []))
   }
 
   checkModelFile(file: DownloadRequest): Promise<CheckedFile | null> {

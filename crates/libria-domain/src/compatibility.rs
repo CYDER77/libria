@@ -20,6 +20,11 @@ pub struct EngineAbilities {
     pub chat_architectures: Vec<String>,
     /// The architectures it knows that are no chat models.
     pub not_chat_architectures: Vec<String>,
+    /// The classes of network it runs its architectures as, as a safetensors
+    /// model names its own (`architectures`: "Qwen2ForCausalLM"). One
+    /// architecture has several: another may score texts instead of writing
+    /// them. Empty for an engine of a format that names none.
+    pub network_classes: Vec<String>,
     /// The types of numbers it reads in weights, as the format names them
     /// ("Q4_K", "BF16", "F8_E4M3"...).
     pub tensor_types: Vec<String>,
@@ -29,6 +34,10 @@ pub struct EngineAbilities {
     /// The methods of compressed safetensors weights it reads, as a
     /// model's `quantization_config` names them (`quant_method`).
     pub quantization_methods: Vec<String>,
+    /// The bytes each number of the weights takes once loaded, for an engine
+    /// that converts them all to one type; `None` for one that keeps them as
+    /// they are stored.
+    pub loaded_number_bytes: Option<u64>,
 }
 
 impl EngineAbilities {
@@ -43,6 +52,30 @@ impl EngineAbilities {
         } else {
             Some(Reason::UnknownArchitecture(architecture.to_owned()))
         }
+    }
+
+    /// The memory the weights of a model take once this engine has loaded
+    /// them, in bytes, when they take `stored_bytes` on disk and hold
+    /// `weight_count` numbers: candle turns the 4 bytes of an F32 number into
+    /// the 2 of an F16 one. When either the count or what the engine makes of
+    /// a number is not known, what they take on disk.
+    pub fn loaded_weights_bytes(&self, stored_bytes: u64, weight_count: Option<u64>) -> u64 {
+        match (weight_count, self.loaded_number_bytes) {
+            (Some(count), Some(number_bytes)) => count.saturating_mul(number_bytes),
+            _ => stored_bytes,
+        }
+    }
+
+    /// Whether it runs networks of `class`, as far as it tells.
+    fn runs_class(&self, class: &str) -> bool {
+        self.network_classes.is_empty() || self.network_classes.iter().any(|name| name == class)
+    }
+}
+
+impl ModelFacts {
+    /// The memory its weights take once `engine` has loaded them.
+    fn loaded_weights_bytes(&self, engine: &EngineAbilities) -> u64 {
+        engine.loaded_weights_bytes(self.candidate.weights_bytes(), self.weight_count)
     }
 }
 
@@ -76,6 +109,9 @@ pub struct ModelFacts {
     pub candidate: Candidate,
     /// Its architecture, as the model names it.
     pub architecture: Option<String>,
+    /// The class of its network, as a safetensors model names it. Not checked
+    /// when it is not known: few models leave it out.
+    pub network_class: Option<String>,
     /// Its chat template, as the engine judged it.
     pub chat_template: TemplateFact,
     /// The types of numbers its weights hold. Not known for a GGUF model
@@ -88,6 +124,9 @@ pub struct ModelFacts {
     pub quality: Option<Quality>,
     /// The method its safetensors weights are compressed by, if they are.
     pub quantization_method: Option<String>,
+    /// How many numbers its weights hold. When not known, they are taken to
+    /// need in memory what they take on disk.
+    pub weight_count: Option<u64>,
     /// Whether the user may download it, its repository being gated or not.
     pub access: Access,
     /// What a conversation takes in memory beside its weights.
@@ -130,7 +169,7 @@ pub fn judge(facts: &ModelFacts, engine: &EngineAbilities) -> Verdict {
     if !missing.is_empty() {
         return Verdict::NotJudged(missing);
     }
-    let warnings = warnings(facts);
+    let warnings = warnings(facts, engine);
     if warnings.is_empty() {
         Verdict::Usable
     } else {
@@ -187,11 +226,16 @@ fn files(facts: &ModelFacts, _: &EngineAbilities) -> Outcome {
     match facts.candidate.form() {
         CandidateForm::Model => Outcome::Passes,
         CandidateForm::Companion => Outcome::Fails(Reason::CompanionFile),
-        CandidateForm::Incomplete => Outcome::Fails(Reason::MissingFiles(None)),
+        CandidateForm::Incomplete => Outcome::Fails(Reason::MissingFiles(
+            facts.candidate.missing_file().map(str::to_owned),
+        )),
     }
 }
 
-/// Whether the engine runs the model's architecture as a chat model.
+/// Whether the engine runs the model's architecture as a chat model, and
+/// its class of network when the model names one. A model wrapped in another,
+/// as those that see images are, goes by the architecture of the whole: the
+/// engine does not reach the text model inside.
 fn architecture(facts: &ModelFacts, engine: &EngineAbilities) -> Outcome {
     let Some(architecture) = &facts.architecture else {
         return Outcome::NotKnown(MissingFact::Architecture);
@@ -202,7 +246,13 @@ fn architecture(facts: &ModelFacts, engine: &EngineAbilities) -> Outcome {
     } else {
         Some(Reason::UnknownArchitecture(architecture.clone()))
     };
-    refusal.map_or(Outcome::Passes, Outcome::Fails)
+    let other_class = || {
+        let class = facts.network_class.as_ref()?;
+        (!engine.runs_class(class)).then(|| Reason::UnknownArchitecture(class.clone()))
+    };
+    refusal
+        .or_else(other_class)
+        .map_or(Outcome::Passes, Outcome::Fails)
 }
 
 /// Whether the engine reads the safetensors weights' compression.
@@ -260,12 +310,11 @@ fn access(facts: &ModelFacts, _: &EngineAbilities) -> Outcome {
 
 /// Whether the model fits in the machine's whole memory, when known, with
 /// the shortest conversation worth loading it for.
-fn memory(facts: &ModelFacts, _: &EngineAbilities) -> Outcome {
-    let shortage = facts.total_memory.and_then(|total| {
-        facts
-            .conversation
-            .shortage(facts.candidate.weights_bytes(), total)
-    });
+fn memory(facts: &ModelFacts, engine: &EngineAbilities) -> Outcome {
+    let weights = facts.loaded_weights_bytes(engine);
+    let shortage = facts
+        .total_memory
+        .and_then(|total| facts.conversation.shortage(weights, total));
     match shortage {
         Some(shortage) => Outcome::Fails(Reason::TooLarge(Some(shortage))),
         None => Outcome::Passes,
@@ -273,10 +322,10 @@ fn memory(facts: &ModelFacts, _: &EngineAbilities) -> Outcome {
 }
 
 /// How the model fits in the memory to spare, when known.
-fn memory_fit(facts: &ModelFacts) -> Option<MemoryFit> {
+fn memory_fit(facts: &ModelFacts, engine: &EngineAbilities) -> Option<MemoryFit> {
     let available = facts.available_memory?;
     Some(estimate_memory_fit(
-        facts.candidate.weights_bytes(),
+        facts.loaded_weights_bytes(engine),
         &facts.conversation,
         available,
         facts.total_memory.unwrap_or(available),
@@ -285,13 +334,13 @@ fn memory_fit(facts: &ModelFacts) -> Option<MemoryFit> {
 
 /// What the user should know before running the model, which passed
 /// every check.
-fn warnings(facts: &ModelFacts) -> Vec<Warning> {
+fn warnings(facts: &ModelFacts, engine: &EngineAbilities) -> Vec<Warning> {
     let quality = facts.quality.or_else(|| facts.candidate.quality());
     let reasoning = matches!(
         facts.chat_template,
         TemplateFact::Accepted { reasoning: true }
     );
-    let tight = memory_fit(facts).is_some_and(|fit| fit != MemoryFit::Fits);
+    let tight = memory_fit(facts, engine).is_some_and(|fit| fit != MemoryFit::Fits);
     [
         (
             quality == Some(Quality::VeryCoarse),
@@ -340,9 +389,11 @@ mod tests {
             engine: "llama.cpp".to_owned(),
             chat_architectures: strings(&["qwen2", "llama", "qwen35"]),
             not_chat_architectures: strings(&["bert", "clip"]),
+            network_classes: Vec::new(),
             tensor_types: strings(&["F16", "Q4_K", "Q6_K", "IQ1_S"]),
             tensor_type_numbers: Vec::new(),
             quantization_methods: Vec::new(),
+            loaded_number_bytes: None,
         }
     }
 
@@ -352,9 +403,11 @@ mod tests {
             engine: "candle".to_owned(),
             chat_architectures: strings(&["qwen2"]),
             not_chat_architectures: Vec::new(),
+            network_classes: strings(&["Qwen2ForCausalLM"]),
             tensor_types: strings(&["BF16", "F16", "F32"]),
             tensor_type_numbers: Vec::new(),
             quantization_methods: Vec::new(),
+            loaded_number_bytes: Some(2),
         }
     }
 
@@ -363,10 +416,12 @@ mod tests {
         ModelFacts {
             candidate: candidate("qwen2.5-7b-instruct-q4_k_m.gguf", 4 * GIB),
             architecture: Some("qwen2".to_owned()),
+            network_class: None,
             chat_template: TemplateFact::Accepted { reasoning: false },
             tensor_types: None,
             quality: None,
             quantization_method: None,
+            weight_count: None,
             access: Access::Granted,
             conversation: ConversationMemory::default(),
             total_memory: Some(16 * GIB),
@@ -384,6 +439,7 @@ mod tests {
         ];
         ModelFacts {
             candidate: Candidate::in_repository(&files).remove(0),
+            network_class: Some("Qwen2ForCausalLM".to_owned()),
             tensor_types: Some(strings(&["BF16"])),
             ..qwen()
         }
@@ -450,7 +506,7 @@ mod tests {
 
         assert_eq!(
             judge(&incomplete, &candle()),
-            Verdict::Unusable(Reason::MissingFiles(None))
+            Verdict::Unusable(Reason::MissingFiles(Some("tokenizer.json".to_owned())))
         );
     }
 
@@ -504,6 +560,83 @@ mod tests {
             Verdict::Unusable(Reason::UnsupportedQuantization("fp8".to_owned()))
         );
         assert_eq!(judge(&fp8, &reads_fp8), Verdict::Usable);
+    }
+
+    #[test]
+    fn a_network_of_another_class_than_the_engine_runs_is_unusable() {
+        // Of an architecture it runs, but made to score answers.
+        let reward_model = ModelFacts {
+            network_class: Some("Qwen2ForRewardModel".to_owned()),
+            ..qwen_safetensors()
+        };
+        let unnamed = ModelFacts {
+            network_class: None,
+            ..qwen_safetensors()
+        };
+
+        assert_eq!(
+            judge(&reward_model, &candle()),
+            Verdict::Unusable(Reason::UnknownArchitecture(
+                "Qwen2ForRewardModel".to_owned()
+            ))
+        );
+        assert_eq!(judge(&unnamed, &candle()), Verdict::Usable);
+    }
+
+    #[test]
+    fn an_architecture_the_engine_does_not_know_is_told_before_its_class() {
+        // A model that sees images, around a text model of a known one.
+        let wrapper = ModelFacts {
+            architecture: Some("llava".to_owned()),
+            network_class: Some("LlavaForConditionalGeneration".to_owned()),
+            ..qwen_safetensors()
+        };
+
+        assert_eq!(
+            judge(&wrapper, &candle()),
+            Verdict::Unusable(Reason::UnknownArchitecture("llava".to_owned()))
+        );
+    }
+
+    /// The safetensors model of [`qwen_safetensors`], whose file of 1 GiB
+    /// holds `count` numbers, on a machine with `memory` bytes.
+    fn holding(count: u64, memory: u64) -> ModelFacts {
+        ModelFacts {
+            weight_count: Some(count),
+            total_memory: Some(memory),
+            available_memory: Some(memory),
+            ..qwen_safetensors()
+        }
+    }
+
+    #[test]
+    fn weights_the_engine_converts_need_the_memory_they_take_once_loaded() {
+        // Stored in F32, 1 GiB; loaded in F16, half of it.
+        let f32_weights = holding(GIB / 4, GIB - 1);
+        let kept_as_stored = EngineAbilities {
+            loaded_number_bytes: None,
+            ..candle()
+        };
+        let shortage = |needed_bytes: u64, available_bytes: u64| {
+            Verdict::Unusable(Reason::TooLarge(Some(MemoryShortage {
+                needed_bytes,
+                available_bytes,
+            })))
+        };
+
+        assert_eq!(
+            judge(&f32_weights, &candle()),
+            Verdict::UsableWithWarnings(vec![Warning::TightMemory])
+        );
+        assert_eq!(judge(&f32_weights, &kept_as_stored), shortage(GIB, GIB - 1));
+        assert_eq!(
+            judge(&holding(GIB / 4, GIB / 2 - 1), &candle()),
+            shortage(GIB / 2, GIB / 2 - 1)
+        );
+        assert_eq!(
+            judge(&holding(GIB / 4, 2 * GIB), &candle()),
+            Verdict::Usable
+        );
     }
 
     #[test]

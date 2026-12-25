@@ -1,4 +1,4 @@
-use crate::package::{gguf_models, is_whole_gguf};
+use crate::package::{gguf_models, is_whole_gguf, missing_safetensors_file};
 use crate::{ModelFile, ModelFormat, ModelPackage, Quality, Quantization, Sha256};
 
 /// What a candidate's files are, as their names tell.
@@ -28,6 +28,7 @@ pub struct Candidate {
     form: CandidateForm,
     weights_bytes: u64,
     quantization: Option<Quantization>,
+    missing_file: Option<String>,
 }
 
 impl Candidate {
@@ -39,6 +40,7 @@ impl Candidate {
             form: CandidateForm::Model,
             weights_bytes: package.weights_bytes(),
             quantization: package.quantization().cloned(),
+            missing_file: None,
         }
     }
 
@@ -90,6 +92,7 @@ impl Candidate {
             form,
             weights_bytes: parts.iter().map(|part| part.size_bytes()).sum(),
             quantization: first.quantization().cloned(),
+            missing_file: None,
         })
     }
 
@@ -106,6 +109,14 @@ impl Candidate {
     /// What its files are.
     pub fn form(&self) -> CandidateForm {
         self.form
+    }
+
+    /// The first file an incomplete safetensors model lacks, in the order its
+    /// engine checks them: `tokenizer.json`, for one that only ships the
+    /// older `tokenizer.model`. `None` when it is a part of the weights, or
+    /// of a split GGUF model, whose names vary too much to say which.
+    pub fn missing_file(&self) -> Option<&str> {
+        self.missing_file.as_deref()
     }
 
     /// How much of the model's precision its weights keep, as far as the
@@ -147,6 +158,7 @@ fn safetensors_candidate(files: &[ModelFile]) -> Option<Candidate> {
         form: CandidateForm::Incomplete,
         weights_bytes: weights.map(ModelFile::size_bytes).sum(),
         quantization: None,
+        missing_file: missing_safetensors_file(files).map(str::to_owned),
     })
 }
 
@@ -301,6 +313,60 @@ mod tests {
         );
         assert_eq!(candidates[0].format(), ModelFormat::Safetensors);
         assert_eq!(candidates[0].weights_bytes(), 7 * GIB);
+    }
+
+    #[test]
+    fn an_incomplete_safetensors_candidate_names_the_first_file_it_lacks() {
+        let whole = [
+            git("config.json", 659),
+            git("tokenizer.json", 7_031_645),
+            git("tokenizer_config.json", 7_305),
+            lfs("model.safetensors", GIB),
+            // The old form of a tokenizer, which the engine does not read.
+            lfs("tokenizer.model", 500_000),
+        ];
+        // What it lacks once `names` are taken from its files.
+        let lacking = |names: &[&str]| {
+            let files: Vec<ModelFile> = whole
+                .iter()
+                .filter(|file| !names.contains(&file.name()))
+                .cloned()
+                .chain([lfs("adapter_model.safetensors", 1_000)])
+                .collect();
+            let candidate = Candidate::in_repository(&files).remove(0);
+            candidate.missing_file().map(str::to_owned)
+        };
+
+        assert_eq!(lacking(&[]), None);
+        assert_eq!(
+            lacking(&["tokenizer.json"]).as_deref(),
+            Some("tokenizer.json")
+        );
+        assert_eq!(
+            lacking(&["model.safetensors", "tokenizer_config.json"]).as_deref(),
+            Some("tokenizer_config.json")
+        );
+        assert_eq!(
+            lacking(&["model.safetensors"]).as_deref(),
+            Some("model.safetensors")
+        );
+    }
+
+    #[test]
+    fn a_candidate_lacking_some_part_does_not_say_which() {
+        // Names are all there is to go by, and publishers vary them.
+        let files = [
+            git("config.json", 600),
+            git("tokenizer.json", 7_031_645),
+            git("tokenizer_config.json", 7_305),
+            git("model.safetensors.index.json", 20_000),
+            lfs("model-00001-of-00002.safetensors", 5 * GIB),
+        ];
+
+        let candidates = Candidate::in_repository(&files);
+
+        assert_eq!(candidates[0].form(), CandidateForm::Incomplete);
+        assert_eq!(candidates[0].missing_file(), None);
     }
 
     #[test]

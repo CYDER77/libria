@@ -1,8 +1,9 @@
 use libria_application::ports::EngineDescription;
 use libria_domain::{ChatTemplate, EngineAbilities, ModelFormat};
 
-use crate::architecture::SUPPORTED_ARCHITECTURES;
+use crate::architecture::{LOADED_DTYPE, NETWORK_CLASSES, SUPPORTED_ARCHITECTURES};
 use crate::chat_template::ChatTemplate as JinjaTemplate;
+use crate::memory::count;
 
 /// What this crate's candle engine can run, for the application to judge
 /// a safetensors model before it is downloaded or loaded. It loads
@@ -37,10 +38,13 @@ impl EngineDescription for CandleDescription {
             chat_architectures: strings(SUPPORTED_ARCHITECTURES),
             // The engine runs a closed list: it knows no other architecture.
             not_chat_architectures: Vec::new(),
+            network_classes: strings(NETWORK_CLASSES),
             tensor_types: strings(TENSOR_TYPES),
             tensor_type_numbers: Vec::new(),
             // The engine reads plain floats only.
             quantization_methods: Vec::new(),
+            // The few models that need F32 are only known once loaded.
+            loaded_number_bytes: Some(count(LOADED_DTYPE.size_in_bytes())),
         }
     }
 
@@ -160,6 +164,27 @@ mod tests {
         assert_eq!(abilities.chat_architectures, SUPPORTED_ARCHITECTURES);
         assert!(abilities.not_chat_architectures.is_empty());
         assert!(abilities.quantization_methods.is_empty());
+    }
+
+    #[test]
+    fn the_abilities_name_the_class_of_network_that_writes_text() {
+        // The one of the tiny model the engine's tests load.
+        let abilities = CandleDescription::new().abilities();
+
+        assert_eq!(abilities.network_classes, ["Qwen2ForCausalLM"]);
+    }
+
+    #[test]
+    fn a_number_of_the_weights_takes_two_bytes_once_loaded() {
+        // F16, whatever the type it is stored in.
+        let abilities = CandleDescription::new().abilities();
+
+        assert_eq!(abilities.loaded_number_bytes, Some(2));
+        assert_eq!(
+            abilities.loaded_weights_bytes(4_000, Some(1_000)),
+            2_000,
+            "a thousand F32 numbers"
+        );
     }
 
     #[test]

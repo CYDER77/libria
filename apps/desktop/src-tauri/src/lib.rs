@@ -76,6 +76,7 @@ fn start() -> Result<(), StartupError> {
             commands::remove_model,
             commands::search_models,
             commands::list_model_files,
+            commands::gguf_versions,
             commands::check_model_file,
             commands::repository_page,
             commands::account,

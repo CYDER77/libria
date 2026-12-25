@@ -119,6 +119,50 @@ fn a_search_for_safetensors_asks_for_text_generation_models_with_safetensors_fil
 }
 
 #[test]
+fn the_gguf_versions_are_asked_by_the_tag_the_hub_gives_them_most_downloaded_first() {
+    let hub = FakeHub::start().with_catalog(&content());
+    let original = RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct").unwrap();
+
+    catalog_of(&hub)
+        .gguf_versions(&original, NonZeroUsize::new(10).unwrap())
+        .unwrap();
+
+    let requests = hub.requests();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.path, "/api/models");
+    assert_eq!(
+        request.parameters("filter"),
+        ["gguf", "base_model:quantized:Qwen/Qwen2.5-0.5B-Instruct"]
+    );
+    assert_eq!(request.parameter("sort"), Some("downloads"));
+}
+
+#[test]
+fn a_gguf_version_that_does_not_write_text_is_left_out() {
+    let original = RepositoryId::new("Qwen/Qwen2.5-0.5B-Instruct").unwrap();
+    let mut content = content();
+    let mut speaking = content.repositories[0].clone();
+    speaking.model.repository = RepositoryId::new("someone/Speaking-GGUF").unwrap();
+    content.repositories.insert(0, speaking);
+    for repository in &mut content.repositories {
+        repository.model.facts.quantized_from = Some(original.clone());
+    }
+    let hub = FakeHub::start()
+        .with_catalog(&content)
+        .filing("someone/Speaking-GGUF", "text-to-speech")
+        // The one left out fills the hub's first page.
+        .paging_models_by(1);
+
+    let versions = catalog_of(&hub)
+        .gguf_versions(&original, NonZeroUsize::MIN)
+        .unwrap();
+
+    let ids: Vec<_> = versions.iter().map(|model| &model.repository).collect();
+    assert_eq!(ids, [&repository_id()]);
+}
+
+#[test]
 fn a_search_in_any_format_asks_the_hub_once_per_format() {
     let hub = FakeHub::start().with_catalog(&content());
 
@@ -152,6 +196,7 @@ fn a_search_asks_the_hub_for_each_field_it_reads() {
     assert_eq!(
         expanded,
         [
+            "baseModels",
             "config",
             "downloads",
             "gated",

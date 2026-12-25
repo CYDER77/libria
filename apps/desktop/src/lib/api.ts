@@ -653,6 +653,14 @@ export function listModelFiles(repository: string): Promise<RepositoryFiles> {
 }
 
 /**
+ * The few GGUF versions of the model of `repository` that LibrIA may run, the
+ * most downloaded first, by what their publishers say; none when there is none.
+ */
+export function ggufVersions(repository: string): Promise<RemoteModelView[]> {
+  return invoke('gguf_versions', { repository })
+}
+
+/**
  * What the first bytes of `file`, read on Hugging Face, tell of it, or null
  * when they tell nothing: for the one the user is about to download, when
  * it is worth checking.
@@ -877,6 +885,7 @@ export const tauriBackend: Backend = {
   removeModel,
   searchModels,
   listModelFiles,
+  ggufVersions,
   checkModelFile,
   repositoryPage,
   account,

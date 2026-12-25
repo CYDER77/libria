@@ -643,8 +643,10 @@ mod tests {
                 engine: "llama.cpp b13368 (llama-server)".to_owned(),
                 chat_architectures: vec!["qwen2".to_owned(), "llama".to_owned()],
                 not_chat_architectures: vec!["bert".to_owned()],
+                network_classes: Vec::new(),
                 tensor_types: vec!["Q4_K".to_owned()],
                 quantization_methods: Vec::new(),
+                loaded_number_bytes: None,
             },
             EngineAbilities {
                 tensor_type_numbers: Vec::new(),
@@ -652,8 +654,10 @@ mod tests {
                 engine: "candle 0.11.1".to_owned(),
                 chat_architectures: vec!["qwen2".to_owned()],
                 not_chat_architectures: Vec::new(),
+                network_classes: Vec::new(),
                 tensor_types: vec!["BF16".to_owned()],
                 quantization_methods: Vec::new(),
+                loaded_number_bytes: None,
             },
         ]
     }

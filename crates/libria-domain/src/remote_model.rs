@@ -79,6 +79,9 @@ pub struct RepositoryFacts {
     /// Whether the publisher asks users to accept terms, or to be
     /// approved, before they may download its files.
     pub gated: bool,
+    /// The model its publisher says it holds a compressed version of, if it
+    /// is one's.
+    pub quantized_from: Option<RepositoryId>,
     /// What its GGUF models share.
     pub gguf: FormatFacts,
     /// What it says of its safetensors model.
@@ -107,12 +110,19 @@ pub struct FormatFacts {
     /// its safetensors model (`model_type`). Not always the same name for
     /// the same family.
     pub architecture: Option<String>,
+    /// The class of network its `config.json` names for its safetensors
+    /// model (`architectures`, such as "Qwen2ForCausalLM"): models of one
+    /// architecture may be made for other uses than chatting.
+    pub network_class: Option<String>,
     /// What it says of their chat template.
     pub chat_template: CatalogTemplate,
     /// The types of numbers their weights hold.
     pub tensor_types: Option<Vec<String>>,
-    /// The method their safetensors weights are compressed by, if any.
+    /// The method their safetensors weights are compressed by, if any: its
+    /// name, or what the catalogue tells of it when it has none.
     pub quantization_method: Option<String>,
+    /// How many numbers their safetensors weights hold.
+    pub weight_count: Option<u64>,
     /// The size of the one file, or of the one split model, the catalogue
     /// read all this in, when it reads one of the repository's GGUF files
     /// for all of them. It may be a companion, whose own facts say nothing
@@ -243,9 +253,9 @@ mod tests {
             ..FormatFacts::default()
         };
         RepositoryFacts {
-            gated: false,
             gguf: of(gguf),
             safetensors: of(safetensors),
+            ..RepositoryFacts::default()
         }
     }
 
@@ -313,9 +323,11 @@ mod tests {
             engine: "llama.cpp".to_owned(),
             chat_architectures: strings(&["qwen4exp"]),
             not_chat_architectures: strings(&["dflash"]),
+            network_classes: Vec::new(),
             tensor_types: Vec::new(),
             tensor_type_numbers: Vec::new(),
             quantization_methods: Vec::new(),
+            loaded_number_bytes: None,
         }
     }
 

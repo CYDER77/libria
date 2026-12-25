@@ -450,8 +450,10 @@ mod tests {
                 .map(|name| (*name).to_owned())
                 .collect(),
             not_chat_architectures: Vec::new(),
+            network_classes: Vec::new(),
             tensor_types: vec!["BF16".to_owned(), "Q4_K".to_owned()],
             quantization_methods: Vec::new(),
+            loaded_number_bytes: None,
         })
     }
 

@@ -36,9 +36,25 @@ repository's page, where the user reads its licence.
   weights. For GGUF they are what the hub read in one of the repository's
   files (`gguf`), whose size it gives (`totalFileSize`); it does not give
   that file's tensor types. For safetensors they come from its
-  configuration (`config`: `model_type`, `quantization_config`, the
-  tokenizer's `chat_template`, and `chat_template_jinja`, the text of
-  `chat_template.jinja`) and from `safetensors.parameters`.
+  configuration (`config`: `model_type`, `architectures`,
+  `quantization_config`, the tokenizer's `chat_template`, and
+  `chat_template_jinja`, the text of `chat_template.jinja`) and from
+  `safetensors.parameters`, how many numbers of each type its weights hold.
+  The hub sums up `config.json`: neither `torch_dtype` nor what a multimodal
+  model says of the text model inside it (`text_config`) is there, but for
+  its compression. So the types come from the weights, and such a model goes
+  by its own `model_type`.
+- **Compressed safetensors weights** are told by `quant_method` (`gptq`,
+  `awq`, `fp8`…). Some models name none: MLX's, whose weights hold `U32`
+  numbers, are said to be `mlx`, others mostly made of whole numbers go by
+  their type (`U8`), and one that only gives its `bits` by them (`4-bit`).
+- **The GGUF versions of a model** (`gguf_versions`) are the repositories
+  tagged both `gguf` and `base_model:quantized:<repository>`, the tag the hub
+  makes from what their publishers declare:
+  `GET /api/models?filter=gguf&filter=base_model:quantized:<repository>`.
+  The hub's pages write `?other=…` instead, which the API ignores: it then
+  lists every model. Seen on 2026-12-24. What a repository was itself made
+  from is in `baseModels`.
 - **The facts of one repository** are the same, asked of
   `GET /api/models/{id}` with the same fields.
 - **Reading a GGUF file's header** asks for its first mebibyte (an HTTP
@@ -159,7 +175,7 @@ repository's page, where the user reads its licence.
   send. So `search` asks `GET /api/models` itself, with the same HTTP
   client, the fields it reads named one by one (`expand=downloads`,
   `tags`, `pipeline_tag`, `siblings` for the file names, `gated`, `gguf`,
-  `config`, `safetensors`), and follows the
+  `config`, `safetensors`, `baseModels`), and follows the
   hub's pages through their `Link` header, as the file listing does. Not
   retried, unlike hf-hub's requests; the wait the hub asks for when it
   refuses too many requests (`Retry-After`) now reaches the app. To

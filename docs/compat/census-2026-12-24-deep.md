@@ -5,7 +5,7 @@ verdict the app uses (`libria_domain::judge`) from the facts the hub gives,
 then, for GGUF, from the header of each repository's best file. Written by
 `just census --deep`; the table of every repository is [census-2026-12-24-deep.csv](census-2026-12-24-deep.csv).
 
-- Commit: 1034457, with changes not committed
+- Commit: 057590e, with changes not committed
 - Engines:
   - GGUF: llama.cpp b13368 (llama-server), 153 chat architectures, 35 known as no chat model's, 37 tensor types
   - safetensors: candle 0.11.1, 1 chat architectures, 0 known as no chat model's, 11 tensor types
@@ -16,9 +16,9 @@ then, for GGUF, from the header of each repository's best file. Written by
 
 | Verdict | GGUF | safetensors | Both lists |
 |---|---|---|---|
-| Usable | 15 (7.5 %) | 18 (9.0 %) | 33 (8.2 %) |
-| Usable with warnings | 141 (70.5 %) | 3 (1.5 %) | 144 (36.0 %) |
-| Unusable | 44 (22.0 %) | 179 (89.5 %) | 223 (55.8 %) |
+| Usable | 15 (7.5 %) | 17 (8.5 %) | 32 (8.0 %) |
+| Usable with warnings | 141 (70.5 %) | 5 (2.5 %) | 146 (36.5 %) |
+| Unusable | 44 (22.0 %) | 178 (89.0 %) | 222 (55.5 %) |
 | Not judged | 0 (0.0 %) | 0 (0.0 %) | 0 (0.0 %) |
 | Total | 200 | 200 | 400 |
 
@@ -77,11 +77,11 @@ Why the unusable repositories are: the first reason checked, in this order.
 | Reason | GGUF | safetensors | Both lists |
 |---|---|---|---|
 | Companion file | 15 (7.5 %) | 0 (0.0 %) | 15 (3.8 %) |
-| Missing files | 4 (2.0 %) | 33 (16.5 %) | 37 (9.2 %) |
+| Missing files | 4 (2.0 %) | 22 (11.0 %) | 26 (6.5 %) |
 | Damaged file | 0 (0.0 %) | 0 (0.0 %) | 0 (0.0 %) |
 | Not a chat model | 4 (2.0 %) | 0 (0.0 %) | 4 (1.0 %) |
-| Unknown architecture | 3 (1.5 %) | 122 (61.0 %) | 125 (31.2 %) |
-| Safetensors quantization not supported | 0 (0.0 %) | 9 (4.5 %) | 9 (2.2 %) |
+| Unknown architecture | 3 (1.5 %) | 131 (65.5 %) | 134 (33.5 %) |
+| Safetensors quantization not supported | 0 (0.0 %) | 10 (5.0 %) | 10 (2.5 %) |
 | Unknown tensor type | 3 (1.5 %) | 0 (0.0 %) | 3 (0.8 %) |
 | No chat template | 0 (0.0 %) | 0 (0.0 %) | 0 (0.0 %) |
 | Chat template not supported | 0 (0.0 %) | 0 (0.0 %) | 0 (0.0 %) |
@@ -96,8 +96,8 @@ What the usable repositories come with.
 |---|---|---|---|
 | Very coarse quantization | 0 (0.0 %) | 0 (0.0 %) | 0 (0.0 %) |
 | Coarse quantization | 3 (1.5 %) | 0 (0.0 %) | 3 (0.8 %) |
-| Reasoning model | 141 (70.5 %) | 1 (0.5 %) | 142 (35.5 %) |
-| Tight memory | 6 (3.0 %) | 2 (1.0 %) | 8 (2.0 %) |
+| Reasoning model | 141 (70.5 %) | 3 (1.5 %) | 144 (36.0 %) |
+| Tight memory | 6 (3.0 %) | 3 (1.5 %) | 9 (2.2 %) |
 
 ## Facts not known
 
@@ -117,15 +117,17 @@ The 20 that make the most repositories unusable, most often first.
 
 | Architecture | Format | Repositories |
 |---|---|---|
-| qwen3 | safetensors | 22 |
-| llama | safetensors | 17 |
+| qwen3 | safetensors | 23 |
+| llama | safetensors | 19 |
 | qwen3_5_moe | safetensors | 16 |
 | qwen3_5 | safetensors | 11 |
 | nemotron_h | safetensors | 8 |
 | qwen3_moe | safetensors | 6 |
 | gpt2 | safetensors | 4 |
 | phi3 | safetensors | 4 |
+| deepseek_v3 | safetensors | 3 |
 | gpt_neox | safetensors | 3 |
+| gpt_oss | safetensors | 3 |
 | nemochonk | GGUF | 3 |
 | qwen3_next | safetensors | 3 |
 | bloom | safetensors | 2 |
@@ -135,8 +137,6 @@ The 20 that make the most repositories unusable, most often first.
 | nemotron_labs_diffusion | safetensors | 2 |
 | smollm3 | safetensors | 2 |
 | bailing_hybrid | safetensors | 1 |
-| exaone | safetensors | 1 |
-| gemma2 | safetensors | 1 |
 
 ## Watch list
 
@@ -146,7 +146,7 @@ The 20 that make the most repositories unusable, most often first.
 | ornith-ai/Ornith-1.5-9B-GGUF | GGUF | Usable with warnings: reasoning model | Ornith-1.5-9B-BF16.gguf | Diagnosis: not a failure, a reasoning model of the same family that should load. |
 | unsloth/Inkling-2-Mini-GGUF | GGUF | Usable with warnings: reasoning model | Inkling-2-Mini-UD-Q8_K_XL.gguf | Diagnosis point 2: an architecture the bundled llama.cpp does not know, a template its built-in engine does not know. |
 | unsloth/MiniMax-H3-GGUF | GGUF | Unusable: not a chat model ((none named)) | minimax_h3_fl2va_pruned-Q8_0.gguf | Diagnosis point 3: a video and audio model for stable-diffusion.cpp, in GGUF files without metadata. |
-| unsloth/MiniMax-H3-GGUF | safetensors | Unusable: missing files | vae/minimax_h3_audio_vae_fp32.safetensors | Diagnosis point 3: a video and audio model for stable-diffusion.cpp, in GGUF files without metadata. |
+| unsloth/MiniMax-H3-GGUF | safetensors | Unusable: missing files (config.json) | vae/minimax_h3_audio_vae_fp32.safetensors | Diagnosis point 3: a video and audio model for stable-diffusion.cpp, in GGUF files without metadata. |
 | unsloth/Qwen3.8-Flash-Next-GGUF | GGUF | Unusable: too large for this machine | UD-IQ1_S/Qwen3.8-Flash-Next-UD-IQ1_S-00001-of-00003.gguf | Diagnosis points 1 and 6: every quantization split, 67 GB at the smallest; its vision projector looked like the model. |
 | ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF | GGUF | Unusable: too large for this machine | Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf | Diagnosis point 1: every quantization split, only the vision projector offered. |
 | SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF | GGUF | Unusable: too large for this machine | Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-Q2_0-00001-of-00002.gguf | Diagnosis point 1: every quantization split, only the vision projector offered. |

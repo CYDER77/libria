@@ -3,8 +3,8 @@
 //! `stories260K.gguf` weighs about 1 MB; and on the small files of a
 //! public safetensors model, `Qwen/Qwen2.5-0.5B-Instruct`, and the headers
 //! of a small split one, `ngxson/tinyllama_split_test`; and on what the hub
-//! tells of a gated repository to who has no token. They need the
-//! network, so they are ignored by default: run them with `just test-hub`.
+//! tells of a gated repository to who has no token, and of compressed
+//! models and their GGUF versions. They need the network, so they are ignored by default: run them with `just test-hub`.
 //!
 //! They check what the fake hub of the other tests cannot: that the real
 //! hub still answers the way this crate expects.
@@ -141,6 +141,45 @@ fn a_safetensors_search_finds_a_text_model_with_its_architecture() {
         .expect("the repository is not among the results");
     assert!(model.offers(ModelFormat::Safetensors));
     assert_eq!(model.architecture(ModelFormat::Safetensors), Some("qwen2"));
+}
+
+#[test]
+#[ignore = "needs the network: run with `just test-hub`"]
+fn a_compressed_model_names_its_method_and_the_model_whose_gguf_versions_are_found() {
+    let catalog = HubCatalog::new(client());
+    let original = RepositoryId::new("Qwen/Qwen2.5-7B-Instruct").unwrap();
+
+    for (compressed, method) in [
+        ("Qwen/Qwen2.5-7B-Instruct-AWQ", "awq"),
+        ("Qwen/Qwen2.5-7B-Instruct-GPTQ-Int4", "gptq"),
+    ] {
+        let facts = catalog
+            .facts(&RepositoryId::new(compressed).unwrap())
+            .unwrap();
+
+        assert_eq!(
+            facts.safetensors.quantization_method.as_deref(),
+            Some(method)
+        );
+        assert_eq!(
+            facts.safetensors.network_class.as_deref(),
+            Some("Qwen2ForCausalLM")
+        );
+        assert_eq!(facts.quantized_from.as_ref(), Some(&original));
+    }
+    let versions = catalog
+        .gguf_versions(&original, NonZeroUsize::new(5).unwrap())
+        .unwrap();
+    assert_eq!(versions.len(), 5);
+    for version in &versions {
+        assert!(version.offers(ModelFormat::Gguf), "{version:?}");
+        assert_eq!(version.facts.quantized_from.as_ref(), Some(&original));
+    }
+    assert!(
+        versions
+            .windows(2)
+            .all(|pair| pair[0].downloads >= pair[1].downloads)
+    );
 }
 
 #[test]

@@ -17,6 +17,7 @@ import type {
   ReplyChunk,
   RepositoryFiles,
   SearchPage,
+  RemoteModelView,
   StartupProblem,
   ThinkingChoice,
   TokenPages,
@@ -55,6 +56,11 @@ export interface Backend {
   searchModels(text: string, format: ModelFormat | null, after: string | null): Promise<SearchPage>
   /** The models of `repository`, smallest first. */
   listModelFiles(repository: string): Promise<RepositoryFiles>
+  /**
+   * The few GGUF versions of the model of `repository` that LibrIA may run,
+   * the most downloaded first; none when there is none.
+   */
+  ggufVersions(repository: string): Promise<RemoteModelView[]>
   /**
    * What the first bytes of the model `file`, read over the network, tell of
    * it; null when they tell nothing.

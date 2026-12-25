@@ -214,6 +214,7 @@ of the model's main file in it.
 | `remove_model`        | `path`: string, of a model of the library             | nothing                         |
 | `search_models`       | `text`: string, `format`: `gguf`, `safetensors` or null, `after`: the previous page's `next` | a page of repositories |
 | `list_model_files`    | `repository`: string                                  | the repository's models         |
+| `gguf_versions`       | `repository`: string                                  | the few GGUF versions of its model, as in a search |
 | `check_model_file`    | `file`: as for `start_download`                       | `{ verdict, quality }`, or null |
 | `repository_page`     | `repository`: string                                  | the address of its page         |
 | `account`             | none                                                  | `{ name, readsGated }`, or null without a token |

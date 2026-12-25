@@ -1,3 +1,5 @@
+use std::num::NonZeroUsize;
+
 use libria_application::ports::{CatalogError, ModelCatalog, Page, PageCursor, PageRequest};
 use libria_domain::{
     AccessToken, ConversationMemory, FileHeader, GitBlobSha1, ModelFile, ModelFormat, RemoteFile,
@@ -42,28 +44,37 @@ impl HubCatalog {
         format: ModelFormat,
         limit: usize,
     ) -> Result<reqwest::Url, Failure> {
-        let mut url = hub_url(self.client.endpoint(), &["api", "models"])?;
-        {
-            let mut query = url.query_pairs_mut();
-            if !text.is_empty() {
-                query.append_pair("search", text);
-            }
-            // The hub tags "gguf" every repository holding a GGUF file, and
-            // "safetensors" every one holding a safetensors file, which many
-            // models other than text generation ones do.
-            match format {
-                ModelFormat::Gguf => query.append_pair("filter", GGUF_TAG),
-                ModelFormat::Safetensors => query
-                    .append_pair("filter", SAFETENSORS_TAG)
-                    .append_pair("pipeline_tag", TEXT_GENERATION),
-            };
-            query
-                .append_pair("sort", "downloads")
-                .append_pair("limit", &limit.min(MOST_RESULTS_PER_PAGE).to_string());
-            for field in SEARCH_FIELDS.iter().chain(&RepositoryDetails::FIELDS) {
-                query.append_pair("expand", field);
-            }
+        // The hub tags "gguf" every repository holding a GGUF file, and
+        // "safetensors" every one holding a safetensors file, which many
+        // models other than text generation ones do.
+        let mut wanted = match format {
+            ModelFormat::Gguf => vec![("filter", GGUF_TAG)],
+            ModelFormat::Safetensors => vec![
+                ("filter", SAFETENSORS_TAG),
+                ("pipeline_tag", TEXT_GENERATION),
+            ],
+        };
+        if !text.is_empty() {
+            wanted.push(("search", text));
         }
+        self.listing_url(&wanted, limit)
+    }
+
+    /// The address of the first page of the hub's list of the repositories
+    /// that meet every condition of `wanted`, most downloaded first, `limit`
+    /// results a page, each with the fields this catalogue reads.
+    fn listing_url(&self, wanted: &[(&str, &str)], limit: usize) -> Result<reqwest::Url, Failure> {
+        let mut url = hub_url(self.client.endpoint(), &["api", "models"])?;
+        url.query_pairs_mut()
+            .extend_pairs(wanted)
+            .append_pair("sort", "downloads")
+            .append_pair("limit", &limit.min(MOST_RESULTS_PER_PAGE).to_string())
+            .extend_pairs(
+                SEARCH_FIELDS
+                    .iter()
+                    .chain(&RepositoryDetails::FIELDS)
+                    .map(|field| ("expand", field)),
+            );
         Ok(url)
     }
 
@@ -266,6 +277,30 @@ impl ModelCatalog for HubCatalog {
     fn facts(&self, repository: &RepositoryId) -> Result<RepositoryFacts, CatalogError> {
         let model = self.client.block_on(self.fetch_details(repository))?;
         Ok(model.details.facts(&model.file_names()))
+    }
+
+    /// The hub gives a derived model a tag naming the one it comes from, and
+    /// how: its search finds it by that tag, as it does by "gguf". The pages
+    /// of its site write the same `?other=…`, which its API ignores: it then
+    /// lists every model.
+    fn gguf_versions(
+        &self,
+        repository: &RepositoryId,
+        most: NonZeroUsize,
+    ) -> Result<Vec<RemoteModel>, CatalogError> {
+        let made_from = format!("{QUANTIZED_FROM_TAG}{}", repository.as_str());
+        let wanted = [("filter", GGUF_TAG), ("filter", made_from.as_str())];
+        // One more than asked, as for a search: the list is then settled
+        // without reading another page.
+        let first = self.listing_url(&wanted, most.get().saturating_add(1))?;
+        let mut listing = Listing::new(first, 0, writes_no_text);
+        let found = merge(
+            &mut listing,
+            &mut Listing::empty(),
+            most.get(),
+            &mut |listing| self.fetch_next(listing),
+        )?;
+        Ok(found.into_iter().filter_map(remote_model).collect())
     }
 
     /// Asked of the address the hub's own Python client uses (`auth_check`).
@@ -515,6 +550,10 @@ fn model_file(entry: TreeEntry) -> Option<ModelFile> {
 
 /// The tag the hub gives every repository holding a GGUF file.
 const GGUF_TAG: &str = "gguf";
+
+/// What the tag of a repository holding a compressed version of a model
+/// starts with, before that model's id.
+const QUANTIZED_FROM_TAG: &str = "base_model:quantized:";
 
 /// The tag the hub gives every repository holding a safetensors file.
 const SAFETENSORS_TAG: &str = "safetensors";

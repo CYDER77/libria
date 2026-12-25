@@ -37,6 +37,18 @@ export interface OpenedRepository {
   availableMemory: number | null
   /** Why the listing failed. */
   error: ErrorCode | null
+  /**
+   * The GGUF versions of its safetensors model; null until known, when they
+   * could not be looked for, or when it holds GGUF files itself.
+   */
+  ggufVersions: RemoteModelView[] | null
+  /** Why they could not be looked for. */
+  ggufVersionsError: ErrorCode | null
+}
+
+/** Whether GGUF versions of `model` are looked for: not when it holds GGUF files itself. */
+export function wantsGgufVersions({ offers }: RemoteModelView): boolean {
+  return offers.length > 0 && offers.every(({ format }) => format === 'safetensors')
 }
 
 /** The catalogue as the Discover tab sees it. */
@@ -206,32 +218,50 @@ export class CatalogueSearch {
     }
   }
 
-  /** Opens `model` and lists its files. */
+  /** Opens `model`: lists its files and, beside, looks for its GGUF versions. */
   async open(model: RemoteModelView): Promise<void> {
     this.#listings += 1
     const listing = this.#listings
-    const nothing: OpenedRepository = {
+    this.#opened = {
       model,
       files: null,
       suggestion: { kind: 'not_known' },
       setAside: [],
       availableMemory: null,
       error: null,
+      ggufVersions: null,
+      ggufVersionsError: null,
     }
-    this.#opened = nothing
+    await Promise.all([
+      this.#listFiles(model, listing),
+      wantsGgufVersions(model) ? this.#findGgufVersions(model, listing) : null,
+    ])
+  }
+
+  async #listFiles({ repository }: RemoteModelView, listing: number): Promise<void> {
     try {
-      const listed = await this.#backend.listModelFiles(model.repository)
-      if (listing === this.#listings) {
-        this.#opened = { model, ...listed, error: null }
-      }
+      this.#complete(listing, await this.#backend.listModelFiles(repository))
     } catch (rejection) {
-      if (listing === this.#listings) {
-        this.#opened = { ...nothing, error: errorCode(rejection) }
-      }
+      this.#complete(listing, { error: errorCode(rejection) })
     }
   }
 
-  /** Lists the files of the repository opened again. */
+  async #findGgufVersions({ repository }: RemoteModelView, listing: number): Promise<void> {
+    try {
+      this.#complete(listing, { ggufVersions: await this.#backend.ggufVersions(repository) })
+    } catch (rejection) {
+      this.#complete(listing, { ggufVersionsError: errorCode(rejection) })
+    }
+  }
+
+  /** Adds `answer` to the repository opened, unless another was opened since. */
+  #complete(listing: number, answer: Partial<OpenedRepository>): void {
+    if (listing === this.#listings && this.#opened !== null) {
+      this.#opened = { ...this.#opened, ...answer }
+    }
+  }
+
+  /** Opens the repository opened again, after a failure. */
   async retryFiles(): Promise<void> {
     if (this.#opened !== null) {
       await this.open(this.#opened.model)

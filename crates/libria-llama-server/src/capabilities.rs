@@ -47,10 +47,12 @@ pub(crate) fn abilities() -> EngineAbilities {
         engine: engine_name(),
         chat_architectures: capabilities.chat_architectures.clone(),
         not_chat_architectures: capabilities.not_chat_architectures.clone(),
+        network_classes: Vec::new(),
         tensor_type_numbers: tensor_types.iter().map(|(_, number)| **number).collect(),
         tensor_types: tensor_types.into_iter().map(|(n, _)| n.clone()).collect(),
         // GGUF files hold their compressed types themselves.
         quantization_methods: Vec::new(),
+        loaded_number_bytes: None,
     }
 }
 

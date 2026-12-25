@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::sync::{Mutex, PoisonError};
 
 use libria_domain::{
@@ -177,6 +178,22 @@ impl ModelCatalog for FakeModelCatalog {
             (None, None) if listed => Ok(RepositoryFacts::default()),
             (None, None) => Err(CatalogError::RepositoryNotFound),
         }
+    }
+
+    fn gguf_versions(
+        &self,
+        repository: &RepositoryId,
+        most: NonZeroUsize,
+    ) -> Result<Vec<RemoteModel>, CatalogError> {
+        self.check_reachable()?;
+        Ok(self
+            .models
+            .iter()
+            .filter(|model| model.offers(ModelFormat::Gguf))
+            .filter(|model| model.facts.quantized_from.as_ref() == Some(repository))
+            .take(most.get())
+            .cloned()
+            .collect())
     }
 
     fn check_access(&self, repository: &RepositoryId) -> Result<(), CatalogError> {

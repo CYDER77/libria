@@ -144,10 +144,12 @@ fn judge_candidates(
             let model = ModelFacts {
                 candidate,
                 architecture: of_format.architecture.clone(),
+                network_class: of_format.network_class.clone(),
                 chat_template,
                 tensor_types: of_format.tensor_types.clone(),
                 quality: None,
                 quantization_method: of_format.quantization_method.clone(),
+                weight_count: of_format.weight_count,
                 access,
                 conversation,
                 total_memory,
@@ -205,6 +207,10 @@ impl FileJudge<'_> {
         ModelFacts {
             candidate: candidate.clone(),
             architecture: header.architecture.clone(),
+            // A GGUF file names none, and its engine keeps its weights as
+            // they are stored.
+            network_class: None,
+            weight_count: None,
             chat_template: match &header.chat_template {
                 Some(template) => {
                     template_fact(self.engine, &CatalogTemplate::Present(template.clone()))
@@ -343,9 +349,11 @@ mod tests {
             engine: "llama.cpp".to_owned(),
             chat_architectures: vec!["qwen2".to_owned(), "qwen35".to_owned()],
             not_chat_architectures: vec!["clip".to_owned()],
+            network_classes: Vec::new(),
             tensor_types: vec!["Q4_K".to_owned(), "Q8_0".to_owned()],
             tensor_type_numbers: vec![12],
             quantization_methods: Vec::new(),
+            loaded_number_bytes: None,
         })
     }
 
@@ -444,6 +452,45 @@ mod tests {
                 ("mmproj-F16.gguf", &Verdict::Unusable(Reason::CompanionFile)),
                 ("qwen-Q8_0.gguf", &Verdict::Usable),
             ]
+        );
+    }
+
+    #[test]
+    fn a_safetensors_model_is_judged_by_its_class_and_by_the_memory_it_takes_loaded() {
+        let candle = FakeEngineDescription::new(EngineAbilities {
+            format: ModelFormat::Safetensors,
+            network_classes: vec!["Qwen2ForCausalLM".to_owned()],
+            loaded_number_bytes: Some(2),
+            ..llama().abilities()
+        });
+        let files = [
+            file("config.json", 600),
+            file("model.safetensors", 16 * GIB),
+            file("tokenizer.json", 7_000),
+            file("tokenizer_config.json", 7_000),
+        ];
+        // 16 GiB of F32 numbers, on a machine with 12.
+        let verdict = |class: &str| {
+            let facts = RepositoryFacts {
+                safetensors: FormatFacts {
+                    network_class: Some(class.to_owned()),
+                    weight_count: Some(4 * GIB),
+                    ..qwen_facts()
+                },
+                ..RepositoryFacts::default()
+            };
+            let memory = FakeSystemMemory::with_available(12 * GIB);
+            judge_repository(&candle, &memory, &files, &facts)[0]
+                .verdict
+                .clone()
+        };
+
+        assert_eq!(verdict("Qwen2ForCausalLM"), Verdict::Usable);
+        assert_eq!(
+            verdict("Qwen2ForRewardModel"),
+            Verdict::Unusable(Reason::UnknownArchitecture(
+                "Qwen2ForRewardModel".to_owned()
+            ))
         );
     }
 

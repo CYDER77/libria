@@ -835,7 +835,7 @@ impl From<&ModelOrigin> for ModelOriginView {
 impl RemoteModelView {
     /// The view of `model`, whose page is at `page_url`, with what is
     /// `found` of its models in each format.
-    fn new(
+    pub fn new(
         model: &RemoteModel,
         page_url: String,
         found: impl Fn(&RemoteModel, ModelFormat) -> FoundModels,

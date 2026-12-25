@@ -94,12 +94,6 @@ them; the spike that backs it is on the `spike/safetensors` branch
   (`NextStep::EndReasoning`) or once the budget is spent, then lets the
   model go on; `thinking_controls` then says that it can be ended, and the
   menu of the longest reasoning appears with it.
-- **Count F32 weights at F16 in the memory fit.** The file list
-  estimates a safetensors model's memory from its weights as stored, but
-  candle converts them to F16 at load: a model stored in F32 (rare among
-  chat models, most are BF16) is said to need twice what it does.
-  Approach: read `torch_dtype` from `config.json`, which the hub gives
-  with `config=true`, and halve the weights of an F32 model.
 - **Drop our own Qwen2 network** (`libria-candle`'s `qwen2.rs`) once candle
   reads a conversation in blocks in F16 and places the tokens in F32
   ([ADR 0001](docs/adr/0001-safetensors-engine.md)). Both defects are still

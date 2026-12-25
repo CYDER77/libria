@@ -34,8 +34,8 @@ Each repository is judged by its best file (`Judgement::best`).
 
 From the hub's API, never a model's weights: the repository's files and
 their sizes (the catalogue's listing), and its details
-(`/api/models/<id>` with `gguf`, `config`, `safetensors`, `gated` and
-`downloads`), read by libria-hub's `RepositoryDetails` as the app does.
+(`/api/models/<id>` with `gguf`, `config`, `safetensors`, `baseModels`,
+`gated` and `downloads`), read by libria-hub's `RepositoryDetails` as the app does.
 
 With `--deep`, the header of each GGUF repository's best file too, by the
 catalogue's `read_header`: its first megabytes, 32 MiB at most, which give

@@ -11,15 +11,17 @@
   the licence, which the App asks), follow its download, resume what an
   earlier one left, or nothing, being in My models already. Last, the files
   LibrIA cannot use, greyed, each with its reason, folded when they are
-  many. A gated repository that does not let the user in lists nothing: why,
+  many. A safetensors model comes with its few most downloaded GGUF versions:
+  shown at once when LibrIA cannot use it as it is, or it is too large for
+  the free memory; an option, folded, otherwise. A gated repository that does not let the user in lists nothing: why,
   and where to get access, take the place of its models, unless LibrIA could
   run none of them anyway.
 -->
 <script lang="ts">
   import { accessRemedy, uselessWithAccess } from '../account/access'
-  import type { FileChoice, SetAsideFile } from '../api'
+  import type { FileChoice, RemoteModelView, SetAsideFile } from '../api'
   import { i18n } from '../i18n'
-  import type { OpenedRepository } from '../models/catalogue.svelte'
+  import { wantsGgufVersions, type OpenedRepository } from '../models/catalogue.svelte'
   import { failureMessage } from '../models/failure'
   import { formatBytes, formatPercent } from '../models/format'
   import type { ModelsSession } from '../models/models.svelte'
@@ -32,6 +34,7 @@
     warningTexts,
   } from '../models/verdict'
   import AccessRemedy from './AccessRemedy.svelte'
+  import RepositoryRow from './RepositoryRow.svelte'
 
   interface Props {
     opened: OpenedRepository
@@ -40,14 +43,24 @@
     onBack: () => void
     /** Lists the files again, after a failure. */
     onRetry: () => void
+    /** Opens `version`, a GGUF version of the model. */
+    onOpenVersion: (version: RemoteModelView) => void
     /** Asks to accept the licence, then downloads `file`. */
     onDownload: (file: FileChoice) => void
     onOpenLink: (url: string) => void
     onOpenSettings: () => void
   }
 
-  let { opened, models, onBack, onRetry, onDownload, onOpenLink, onOpenSettings }: Props =
-    $props()
+  let {
+    opened,
+    models,
+    onBack,
+    onRetry,
+    onOpenVersion,
+    onDownload,
+    onOpenLink,
+    onOpenSettings,
+  }: Props = $props()
 
   const m = $derived(i18n.m.models)
   const locale = $derived(i18n.locale)
@@ -79,6 +92,15 @@
   const remedy = $derived(opened.error === null ? null : accessRemedy(opened.error))
   const offersSafetensors = $derived(choices.some(({ format }) => format === 'safetensors'))
 
+  /**
+   * Whether the user is better off with a GGUF version: they have no access
+   * to the model, LibrIA cannot use it, or it will most likely not load.
+   */
+  const needsGgufVersion = $derived(
+    wantsGgufVersions(model) &&
+      (remedy !== null || (opened.files !== null && choices.every(tooLargeUnquantized))),
+  )
+
   /** `file` with the reason why LibrIA cannot use it, if there is one. */
   function refused(file: FileChoice): SetAsideFile[] {
     const verdict = models.verdictOf(model.repository, file)
@@ -89,6 +111,17 @@
     return [{ name: choiceName(model.repository, file), format, sizeBytes, reason: verdict.reason }]
   }
 </script>
+
+{#snippet versionList(versions: RemoteModelView[])}
+  <p class="muted">{m.ggufVersionsHint}</p>
+  <ul class="files">
+    {#each versions as version (version.repository)}
+      <li class="version">
+        <RepositoryRow model={version} onOpen={() => onOpenVersion(version)} />
+      </li>
+    {/each}
+  </ul>
+{/snippet}
 
 <div class="repository">
   <div class="nav">
@@ -299,8 +332,35 @@
     </ul>
   {/if}
 
+  {#if needsGgufVersion}
+    <section class="versions" aria-labelledby="gguf-versions">
+      <h3 id="gguf-versions">{m.ggufVersions}</h3>
+      {#if opened.ggufVersionsError !== null}
+        <div class="problem">
+          <p>{i18n.m.errors[opened.ggufVersionsError]}</p>
+          <button type="button" class="button" onclick={onRetry}>{m.tryAgain}</button>
+        </div>
+      {:else if opened.ggufVersions === null}
+        <p class="muted" role="status">
+          <span class="spinner" aria-hidden="true"></span>
+          {m.lookingForVersions}
+        </p>
+      {:else if opened.ggufVersions.length === 0}
+        <p class="muted">{m.noGgufVersion}</p>
+      {:else}
+        {@render versionList(opened.ggufVersions)}
+      {/if}
+    </section>
+  {:else if choices.length > 0 && opened.ggufVersions !== null && opened.ggufVersions.length > 0}
+    <!-- An option: nothing is said of versions that do not exist, or could not be looked for. -->
+    <details class="versions">
+      <summary>{m.ggufVersions}</summary>
+      {@render versionList(opened.ggufVersions)}
+    </details>
+  {/if}
+
   {#if unusable.length > 0}
-    <details open={choices.length === 0 || unusable.length <= MOST_UNFOLDED}>
+    <details class="unusable" open={choices.length === 0 || unusable.length <= MOST_UNFOLDED}>
       <summary>{m.unusableFiles(unusable.length)}</summary>
       <ul class="files">
         {#each unusable as file (file.name)}
@@ -491,8 +551,22 @@
     cursor: pointer;
   }
 
+  .versions {
+    margin-top: 0.75rem;
+  }
+
+  h3 {
+    margin: 0;
+    font-size: 0.95rem;
+    font-weight: 600;
+  }
+
+  .version + .version {
+    border-top: 1px solid var(--border);
+  }
+
   /* Greyed, and still legible: the reason is there to be read. */
-  details .about {
+  .unusable .about {
     opacity: 0.55;
   }
 

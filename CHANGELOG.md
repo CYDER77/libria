@@ -158,9 +158,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and on the first screen. On Linux, `just install-launcher` adds the app
   to the desktop's applications, which Wayland needs to show the icon of
   its windows.
+- A safetensors model says before its download whether LibrIA can run it:
+  by the file it lacks (`tokenizer.json`, for one), by how it is compressed
+  (GPTQ, AWQ, bitsandbytes, FP8, and MLX's, which names no method), and by its
+  class of network, since one that scores texts does not chat.
+- Under the files of a safetensors model, **Use a GGUF version** leads to the
+  most downloaded GGUF versions of the same model, as their publishers declare
+  them: at once when LibrIA cannot use the model as it is, or it is too large
+  for the free memory, folded otherwise. For a compressed model, they are most
+  often those of the model it was made from.
 
 ### Changed
 
+- A safetensors model stored in F32 is said to need the memory it takes once
+  loaded in F16, half its files, where it was said to need twice as much.
+- Safetensors weights numbered with more digits, or from 0, as DeepSeek's
+  distilled models and MiniCPM5's are, are no longer said to miss files.
+- In `libria-domain`: `EngineAbilities` gains `network_classes` and
+  `loaded_number_bytes`, `ModelFacts` and `FormatFacts` gain `network_class`
+  and `weight_count`, `RepositoryFacts` gains `quantized_from`. In
+  `libria-application`: `ModelCatalog` gains `gguf_versions`, with a use case
+  of the same name, and the desktop app a command.
 - Discover's "fits in memory" follows the rules of a load: a file said to fit
   loads with 16,384 tokens or more and leaves the memory margin; one that
   needs the margin is said to be tight. What a conversation takes is read in

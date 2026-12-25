@@ -84,6 +84,8 @@ macro_rules! model_catalog_contract {
             a_result_names_its_files_and_gives_what_is_known_of_its_models,
             the_facts_of_a_repository_are_those_its_search_gives,
             the_facts_of_an_unknown_repository_are_not_found,
+            the_gguf_versions_of_a_model_are_those_said_to_be_made_from_it_in_order,
+            a_model_without_a_gguf_version_has_none,
             the_header_of_a_file_of_an_unknown_repository_is_not_found,
             the_memory_of_a_model_of_an_unknown_repository_is_not_found,
         );
@@ -589,17 +591,25 @@ pub fn listing_the_files_of_an_unknown_repository_is_not_found<C: ModelCatalog>(
 }
 
 /// Repositories of which the catalogue knows more or less: everything, a
-/// model without a chat template, or nothing but its files; and a
-/// safetensors model compressed by a method of its own.
+/// model without a chat template, or nothing but its files; and safetensors
+/// models, one compressed by a method of its own, one of plain numbers.
 fn repositories_known_differently() -> CatalogContent {
     let mut silent = repository("someone/Not-Read-GGUF");
     silent.model.facts.gguf = FormatFacts::default();
     let mut base = repository("someone/Base-Model-GGUF");
     base.model.facts.gguf.chat_template = CatalogTemplate::Absent;
     let mut compressed = safetensors_repository("Qwen/Qwen2.5-7B-Instruct-AWQ", 700);
+    compressed.model.facts.quantized_from = Some(repository_id("Qwen/Qwen2.5-7B-Instruct"));
     compressed.model.facts.safetensors = FormatFacts {
         tensor_types: Some(vec!["F16".to_owned(), "I32".to_owned()]),
         quantization_method: Some("awq".to_owned()),
+        ..chat_model("qwen2")
+    };
+    let mut wide = safetensors_repository("someone/Stored-In-F32", 600);
+    wide.model.facts.safetensors = FormatFacts {
+        network_class: Some("Qwen2ForCausalLM".to_owned()),
+        tensor_types: Some(vec!["F32".to_owned()]),
+        weight_count: Some(494_032_768),
         ..chat_model("qwen2")
     };
     CatalogContent {
@@ -608,6 +618,7 @@ fn repositories_known_differently() -> CatalogContent {
             silent,
             base,
             compressed,
+            wide,
         ],
     }
 }
@@ -648,6 +659,71 @@ pub fn the_facts_of_an_unknown_repository_are_not_found<C: ModelCatalog>(
     let result = catalog.facts(&repository_id("nobody/No-Such-Model-GGUF"));
 
     assert_eq!(result, Err(CatalogError::RepositoryNotFound));
+}
+
+/// Qwen2.5 7B, two GGUF versions of it, one compressed in safetensors, and a
+/// GGUF version of another model, the most downloaded first.
+fn versions_of_one_model() -> CatalogContent {
+    let made_from = |mut version: CatalogRepository, id: &str| {
+        version.model.facts.quantized_from = Some(repository_id(id));
+        version
+    };
+    let original = "Qwen/Qwen2.5-7B-Instruct";
+    CatalogContent {
+        repositories: vec![
+            made_from(
+                gguf_repository("Qwen/Qwen2.5-7B-Instruct-GGUF", 900),
+                original,
+            ),
+            made_from(
+                gguf_repository("bartowski/Llama-3.2-3B-Instruct-GGUF", 800),
+                "meta-llama/Llama-3.2-3B-Instruct",
+            ),
+            safetensors_repository(original, 700),
+            made_from(
+                safetensors_repository("Qwen/Qwen2.5-7B-Instruct-AWQ", 600),
+                original,
+            ),
+            made_from(
+                gguf_repository("bartowski/Qwen2.5-7B-Instruct-GGUF", 500),
+                original,
+            ),
+        ],
+    }
+}
+
+/// The GGUF versions of a model are the repositories of GGUF files whose
+/// publishers say they hold a compressed version of it, as a search gives
+/// them, in the catalogue's order, no more than asked.
+pub fn the_gguf_versions_of_a_model_are_those_said_to_be_made_from_it_in_order<C: ModelCatalog>(
+    new_catalog: &impl Fn(CatalogContent) -> C,
+) {
+    let content = versions_of_one_model();
+    let catalog = new_catalog(content.clone());
+    let original = repository_id("Qwen/Qwen2.5-7B-Instruct");
+    let first_versions = |most: usize| {
+        catalog
+            .gguf_versions(&original, NonZeroUsize::new(most).unwrap())
+            .unwrap()
+    };
+
+    let all = models(&content);
+    assert_eq!(first_versions(5), [all[0].clone(), all[4].clone()]);
+    assert_eq!(first_versions(1), [all[0].clone()]);
+}
+
+/// A model no one says to have made a GGUF version of has none, and neither
+/// has one the catalogue does not know: it is no error.
+pub fn a_model_without_a_gguf_version_has_none<C: ModelCatalog>(
+    new_catalog: &impl Fn(CatalogContent) -> C,
+) {
+    let catalog = new_catalog(versions_of_one_model());
+
+    for id in ["Qwen/Qwen2.5-7B-Instruct-AWQ", "nobody/No-Such-Model"] {
+        let versions = catalog.gguf_versions(&repository_id(id), NonZeroUsize::MIN);
+
+        assert_eq!(versions, Ok(Vec::new()), "{id}");
+    }
 }
 
 /// So is asking what a conversation takes in a model of such a repository.

@@ -111,7 +111,9 @@ the **Safetensors** (or **All formats**) format, and open
 whole model (about 1 GB: weights, configuration and tokenizer),
 downloaded as one. Unquantized, a
 safetensors model takes about two bytes of memory per weight and writes
-more slowly than a `Q4_K_M` GGUF file of the same model.
+more slowly than a `Q4_K_M` GGUF file of the same model. **Use a GGUF
+version**, under the files of a safetensors model, leads to its most
+downloaded ones.
 
 A model you already have works too: **My models**, **Import a GGUF
 file…** (the first one, for a model split into several, the others
@@ -182,7 +184,9 @@ Version 0.4.0 is deliberately small. In particular:
   offers a new conversation.
 - **Safetensors models: Qwen2 and Qwen2.5 only.** Discover greys the
   models of other architectures, and they are refused when
-  they load. Safetensors weights are not quantized: a 7-billion-weight
+  they load. So are compressed ones (GPTQ, AWQ, bitsandbytes, FP8, MLX…),
+  whose GGUF versions it then offers, those their publishers say to be made
+  from the same model. Safetensors weights are not quantized: a 7-billion-weight
   model needs about 15 GB of memory, and LibrIA refuses to load a model
   that does not fit in the memory to spare.
 - **GGUF models do not run on macOS yet**, and were never tried on
@@ -241,7 +245,7 @@ It goes online only when you ask it to, and only to Hugging Face:
   models**; an unfinished download comes back paused. Opening
   **Discover**, searching, opening a repository (the first 64 KiB of one of
   its GGUF files, or its `config.json`, tell the memory a conversation
-  takes), choosing a file to
+  takes; for a safetensors model, its GGUF versions are looked for), choosing a file to
   download (its first megabytes may be read to check it), downloading
   or resuming it, and saving or checking your token in **Settings** are
   the only actions that reach the network.

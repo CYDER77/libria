@@ -12,13 +12,13 @@ use libria_application::ports::{
     EngineDescription, ModelCatalog, ModelDownloader, PageCursor, PageRequest, SystemMemory,
 };
 use libria_application::use_cases::{self, EngineDescriptions, FileJudge};
-use libria_domain::RepositoryId;
+use libria_domain::{RemoteModel, RepositoryId};
 
 use crate::account::token_kept;
 use crate::error_code::code_of;
 use crate::{
-    CheckedFileView, DownloadRequestView, ErrorCode, FormatView, QualityView, RepositoryFilesView,
-    SearchPageView,
+    CheckedFileView, DownloadRequestView, ErrorCode, FormatView, QualityView, RemoteModelView,
+    RepositoryFilesView, SearchPageView,
 };
 
 /// How many repositories a page of results holds: a screenful, give or
@@ -116,14 +116,22 @@ impl Catalogue {
         let page = use_cases::search_models(self.catalog.as_ref(), text, format, &request)
             .map_err(code_of)?;
         let engines = self.engines.descriptions();
-        // The keychain is not opened for a search that needs no token.
-        let has_token =
-            page.items.iter().any(|model| model.facts.gated) && token_kept(&self.keeper).is_some();
+        let has_token = self.token_for(&page.items);
         Ok(SearchPageView::new(
             page,
             &self.page_url,
             |model, format| use_cases::judge_found(engines.of(format), model, has_token),
         ))
+    }
+
+    /// Whether the user has a token for those of `models` that are gated.
+    /// The keychain is not opened when none is.
+    fn token_for(&self, models: &[RemoteModel]) -> bool {
+        models.iter().any(|model| model.facts.gated) && self.has_token()
+    }
+
+    fn has_token(&self) -> bool {
+        token_kept(&self.keeper).is_some()
     }
 
     /// The files of `repository` ("owner/name"), smallest first, with
@@ -140,6 +148,30 @@ impl Catalogue {
         )
         .map_err(code_of)?;
         Ok(RepositoryFilesView::from(&files))
+    }
+
+    /// The few GGUF versions of the model of `repository` ("owner/name")
+    /// that LibrIA may run, the most downloaded first, as a search gives
+    /// them.
+    pub fn gguf_versions(&self, repository: &str) -> Result<Vec<RemoteModelView>, ErrorCode> {
+        let repository = RepositoryId::new(repository).map_err(ErrorCode::from)?;
+        let engines = self.engines.descriptions();
+        let versions =
+            use_cases::gguf_versions(self.catalog.as_ref(), engines.gguf, &repository, &|| {
+                self.has_token()
+            })
+            .map_err(code_of)?;
+        let has_token = self.token_for(&versions);
+        Ok(versions
+            .iter()
+            .map(|version| {
+                RemoteModelView::new(
+                    version,
+                    (self.page_url)(&version.repository),
+                    |model, format| use_cases::judge_found(engines.of(format), model, has_token),
+                )
+            })
+            .collect())
     }
 
     /// What the first bytes of `file` itself tell of it, a few megabytes read
@@ -171,12 +203,12 @@ mod tests {
     use libria_application::ports::{CatalogError, SavedToken, SecretStoreError};
     use libria_domain::{
         AccessRefusal, AccessToken, CatalogAccount, CatalogTemplate, ChatTemplate, EngineAbilities,
-        FileHeader, FormatFacts, HeaderFacts, ModelFile, ModelFormat, RemoteFile, RemoteModel,
-        RepositoryFacts, Sha256, WeightsSize,
+        FileHeader, FormatFacts, HeaderFacts, ModelFile, ModelFormat, RemoteFile, RepositoryFacts,
+        Sha256, WeightsSize,
     };
 
     use super::*;
-    use crate::views::{MemoryFitView, PackageFileView, RemoteModelView, VerdictView, WarningView};
+    use crate::views::{MemoryFitView, PackageFileView, VerdictView, WarningView};
 
     /// Engines that run Qwen 2, in both formats.
     fn engines() -> Engines {
@@ -432,6 +464,65 @@ mod tests {
         );
     }
 
+    /// A GPTQ repository and two GGUF versions of the model it was made
+    /// from, the second gated.
+    fn compressed_and_its_versions() -> FakeModelCatalog {
+        let original = RepositoryId::new("Qwen/Qwen2.5-7B-Instruct").unwrap();
+        let mut compressed = safetensors("Qwen/Qwen2.5-7B-Instruct-GPTQ-Int4", "qwen2");
+        compressed.facts.safetensors.quantization_method = Some("gptq".to_owned());
+        let mut gated = gguf("someone/Gated-GGUF", "qwen2");
+        gated.facts.gated = true;
+        let mut models = vec![
+            compressed,
+            gguf("Qwen/Qwen2.5-7B-Instruct-GGUF", "qwen2"),
+            gated,
+        ];
+        for model in &mut models {
+            model.facts.quantized_from = Some(original.clone());
+        }
+        FakeModelCatalog::with_models(models)
+    }
+
+    #[test]
+    fn a_compressed_model_is_refused_and_its_gguf_versions_come_as_in_a_search() {
+        let catalogue = catalogue_with(
+            compressed_and_its_versions(),
+            FakeModelDownloader::default(),
+            keychain(),
+        );
+
+        let found = catalogue.search("GPTQ", None, None).unwrap();
+        let versions = catalogue
+            .gguf_versions("Qwen/Qwen2.5-7B-Instruct-GPTQ-Int4")
+            .unwrap();
+
+        assert_eq!(
+            verdicts_of(&found.models[0]),
+            [(
+                FormatView::Safetensors,
+                unusable(ErrorCode::UnsupportedQuantization, Some("gptq"))
+            )]
+        );
+        let versions: Vec<_> = versions
+            .iter()
+            .map(|version| (version.page_url.as_str(), verdicts_of(version)))
+            .collect();
+        assert_eq!(
+            versions,
+            [
+                (
+                    "https://hub.example/Qwen/Qwen2.5-7B-Instruct-GGUF",
+                    vec![(FormatView::Gguf, USABLE)]
+                ),
+                // To be opened to know whether the user may read it.
+                (
+                    "https://hub.example/someone/Gated-GGUF",
+                    vec![(FormatView::Gguf, VerdictView::NotJudged)]
+                ),
+            ]
+        );
+    }
+
     #[test]
     fn a_search_that_finds_no_gated_repository_leaves_the_keychain_alone() {
         let keychain = keychain();
@@ -625,6 +716,10 @@ mod tests {
         assert_eq!(catalogue.search("", None, None), Err(ErrorCode::Offline));
         assert_eq!(
             catalogue.list_files("Qwen/Qwen2.5-7B-Instruct-GGUF"),
+            Err(ErrorCode::Offline)
+        );
+        assert_eq!(
+            catalogue.gguf_versions("Qwen/Qwen2.5-7B-Instruct"),
             Err(ErrorCode::Offline)
         );
         assert_eq!(

@@ -16,6 +16,15 @@ use crate::qwen2::Qwen2;
 /// whether this version of LibrIA can run it.
 pub const SUPPORTED_ARCHITECTURES: &[&str] = &[QWEN2];
 
+/// The class of network of each architecture this engine runs, as a model's
+/// `config.json` names it (`architectures`): the one that writes text. The
+/// others of the same architecture score a text, or turn it into numbers.
+pub(crate) const NETWORK_CLASSES: &[&str] = &["Qwen2ForCausalLM"];
+
+/// The type the weights of every architecture are first converted to when
+/// they load (see [`Architecture::dtype`]).
+pub(crate) const LOADED_DTYPE: DType = DType::F16;
+
 /// How many tokens of a conversation a model reads at a time. The memory
 /// that takes grows with the size of the block times the length of the
 /// conversation. Measured in F16 with Qwen2.5-0.5B on 2,048 tokens: 175
@@ -57,7 +66,7 @@ impl Architecture {
     /// again in F32.
     pub(crate) fn dtype(&self) -> DType {
         match self {
-            Self::Qwen2(_) => DType::F16,
+            Self::Qwen2(_) => LOADED_DTYPE,
         }
     }
 

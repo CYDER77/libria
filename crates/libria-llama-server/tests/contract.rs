@@ -122,10 +122,12 @@ mod description {
             let facts = ModelFacts {
                 candidate: Candidate::in_repository(&[file]).remove(0),
                 architecture: Some(architecture.to_owned()),
+                network_class: None,
                 chat_template: TemplateFact::Accepted { reasoning: false },
                 tensor_types: None,
                 quality: None,
                 quantization_method: None,
+                weight_count: None,
                 access: Access::Granted,
                 conversation: ConversationMemory::default(),
                 total_memory: None,

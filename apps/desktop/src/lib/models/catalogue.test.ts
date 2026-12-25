@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { RepositoryFiles, SearchPage } from '../api'
+import type { RemoteModelView, RepositoryFiles, SearchPage } from '../api'
 import {
   FakeBackend,
   fileChoice,
+  ggufOffer,
   remoteModel,
+  safetensorsOffer,
   safetensorsRepository,
   setAsideFile,
 } from '../testing/fake-backend'
@@ -195,6 +197,8 @@ describe('a repository', () => {
       setAside: [],
       availableMemory: null,
       error: null,
+      ggufVersions: null,
+      ggufVersionsError: null,
     })
 
     await opening
@@ -207,6 +211,8 @@ describe('a repository', () => {
       setAside: FILES.setAside,
       availableMemory: FILES.availableMemory,
       error: null,
+      ggufVersions: null,
+      ggufVersionsError: null,
     })
   })
 
@@ -232,6 +238,73 @@ describe('a repository', () => {
     await opening
 
     expect(catalogue.opened).toBeNull()
+  })
+})
+
+describe('the GGUF versions of a safetensors model', () => {
+  beforeEach(() => {
+    backend.repositoryFiles.set(QWEN_SAFETENSORS.repository, FILES)
+    backend.versions.set(QWEN_SAFETENSORS.repository, [QWEN])
+  })
+
+  it('are looked for as its files are listed, without waiting for them', async () => {
+    const late = held<RepositoryFiles>()
+    backend.listModelFiles = () => late.promise
+    const opening = catalogue.open(QWEN_SAFETENSORS)
+    await wait(0)
+
+    expect(catalogue.opened?.ggufVersions).toEqual([QWEN])
+    expect(catalogue.opened?.files).toBeNull()
+
+    late.resolve(FILES)
+    await opening
+
+    expect(catalogue.opened?.ggufVersions).toEqual([QWEN])
+    expect(catalogue.opened?.files).toEqual(FILES.files)
+  })
+
+  it('are found even when its files cannot be listed, as those of a gated model', async () => {
+    backend.filesFailure = 'token_missing'
+
+    await catalogue.open(QWEN_SAFETENSORS)
+
+    expect(catalogue.opened?.error).toBe('token_missing')
+    expect(catalogue.opened?.ggufVersions).toEqual([QWEN])
+  })
+
+  it('leave its files listed when they cannot be looked for', async () => {
+    backend.versionsFailure = 'timed_out'
+
+    await catalogue.open(QWEN_SAFETENSORS)
+
+    expect(catalogue.opened?.files).toEqual(FILES.files)
+    expect(catalogue.opened?.ggufVersions).toBeNull()
+    expect(catalogue.opened?.ggufVersionsError).toBe('timed_out')
+  })
+
+  it('are not looked for when the repository holds GGUF files itself', async () => {
+    const both = remoteModel('someone/Both', {
+      offers: [ggufOffer('qwen2'), safetensorsOffer('qwen2')],
+    })
+    backend.repositoryFiles.set(both.repository, FILES)
+
+    await catalogue.open(QWEN)
+    await catalogue.open(both)
+
+    expect(backend.versionSearches).toEqual([])
+  })
+
+  it('that answer late do not show on the repository opened since', async () => {
+    const late = held<RemoteModelView[]>()
+    backend.ggufVersions = () => late.promise
+    const opening = catalogue.open(QWEN_SAFETENSORS)
+
+    await catalogue.open(QWEN)
+    late.resolve([LLAMA])
+    await opening
+
+    expect(catalogue.opened?.model).toEqual(QWEN)
+    expect(catalogue.opened?.ggufVersions).toBeNull()
   })
 })
 

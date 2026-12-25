@@ -14,9 +14,11 @@ pub fn gguf_abilities() -> EngineAbilities {
         engine: "fake engine".to_owned(),
         chat_architectures: strings(&["qwen2"]),
         not_chat_architectures: strings(&["bert", "clip"]),
+        network_classes: Vec::new(),
         tensor_types: strings(&["F32", "Q4_K"]),
         tensor_type_numbers: vec![0, 12],
         quantization_methods: Vec::new(),
+        loaded_number_bytes: None,
     }
 }
 

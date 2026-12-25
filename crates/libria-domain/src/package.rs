@@ -59,7 +59,8 @@ impl ModelPackage {
     ///   file the engine reads: `config.json`, `tokenizer.json`,
     ///   `tokenizer_config.json`, and its weights, `model.safetensors` (taken
     ///   first when both are there) or `model.safetensors.index.json` and
-    ///   every part `model-NNNNN-of-MMMMM.safetensors`; with
+    ///   every part `model-NNNNN-of-MMMMM.safetensors`, in any number of
+    ///   digits; with
     ///   `generation_config.json` and `chat_template.jinja` when there.
     ///   Other files are left out: other formats of the weights (`.bin`,
     ///   ONNX, `consolidated.safetensors`), the folders, the README.
@@ -225,6 +226,15 @@ fn safetensors_model(files: &[ModelFile]) -> Option<ModelPackage> {
     })
 }
 
+/// The first file that keeps `files` from holding a safetensors model at
+/// their root, in the order the engine checks them; `None` when only a part
+/// of the weights can be missing, or is named in a way LibrIA does not know.
+pub(crate) fn missing_safetensors_file(files: &[ModelFile]) -> Option<&'static str> {
+    let holds = |name: &str| files.iter().any(|file| file.name() == name);
+    let required = REQUIRED.into_iter().find(|name| !holds(name));
+    required.or_else(|| (!holds(WEIGHTS) && !holds(WEIGHTS_INDEX)).then_some(WEIGHTS))
+}
+
 /// The parts of the weights at the root of the repository, in order, when
 /// they all agree on their count and none is missing.
 fn weight_parts(files: &[ModelFile]) -> Option<Vec<ModelFile>> {
@@ -236,22 +246,35 @@ fn weight_parts(files: &[ModelFile]) -> Option<Vec<ModelFile>> {
         })
         .collect();
     parts.sort_by_key(|(number, _, _)| *number);
-    let count = parts.first().map(|(_, count, _)| *count)?;
-    let complete = parts.len() == usize::try_from(count).ok()?
-        && parts
-            .iter()
-            .zip(1..)
-            .all(|((number, of, _), expected)| *number == expected && *of == count);
+    let (first, count, _) = *parts.first()?;
+    let in_a_row = parts
+        .iter()
+        .zip(first..)
+        .all(|((number, of, _), expected)| *number == expected && *of == count);
+    let complete = in_a_row && is_whole_count(first, count, u32::try_from(parts.len()).ok()?);
     complete.then(|| parts.into_iter().map(|(_, _, file)| file.clone()).collect())
 }
 
+/// Whether `found` parts numbered in a row from `first` are all those of
+/// weights said to be in `count`. Some publishers number them from 0, and
+/// then write at the end either how many there are or the last number.
+fn is_whole_count(first: u32, count: u32, found: u32) -> bool {
+    match first {
+        0 => found == count || found.checked_sub(1) == Some(count),
+        1 => found == count,
+        _ => false,
+    }
+}
+
 /// The part number and the part count of a weights part named
-/// `model-NNNNN-of-MMMMM.safetensors`, as transformers names them.
+/// `model-NNNNN-of-MMMMM.safetensors`, as transformers names them. It writes
+/// five digits, but other tools write more or fewer.
 fn part_numbers(name: &str) -> Option<(u32, u32)> {
     let numbers = name.strip_prefix("model-")?.strip_suffix(".safetensors")?;
     let (number, count) = numbers.split_once("-of-")?;
     let digits = |text: &str| {
-        (text.len() == 5 && text.bytes().all(|byte| byte.is_ascii_digit()))
+        text.bytes()
+            .all(|byte| byte.is_ascii_digit())
             .then(|| text.parse().ok())
             .flatten()
     };
@@ -562,6 +585,66 @@ mod tests {
 
         for files in lacking {
             assert_eq!(ModelPackage::in_repository(&files), [], "{files:?}");
+        }
+    }
+
+    /// The files of a model whose weights are in parts of these names.
+    fn in_parts(parts: &[&str]) -> Vec<ModelFile> {
+        let mut files = without(qwen_small(), "model.safetensors");
+        files.push(git("model.safetensors.index.json", 27_752));
+        files.extend(parts.iter().map(|name| lfs(name, GIB)));
+        files
+    }
+
+    #[test]
+    fn parts_are_told_by_their_numbers_however_their_publisher_writes_them() {
+        let written = [
+            // DeepSeek-R1-Distill-Qwen-7B.
+            vec![
+                "model-00001-of-000002.safetensors",
+                "model-00002-of-000002.safetensors",
+            ],
+            // Kimi-Dev-72B, in eighty parts.
+            vec!["model-1-of-2.safetensors", "model-2-of-2.safetensors"],
+            // Marco-LLM-ES: from 0, their count at the end.
+            vec![
+                "model-00000-of-00002.safetensors",
+                "model-00001-of-00002.safetensors",
+            ],
+            // gpt-oss-20b: from 0, the last number at the end.
+            vec![
+                "model-00000-of-00002.safetensors",
+                "model-00001-of-00002.safetensors",
+                "model-00002-of-00002.safetensors",
+            ],
+        ];
+
+        for parts in written {
+            let packages = ModelPackage::in_repository(&in_parts(&parts));
+
+            assert_eq!(packages.len(), 1, "{parts:?}");
+            assert!(names(&packages[0]).ends_with(&parts), "{parts:?}");
+        }
+    }
+
+    #[test]
+    fn parts_numbered_from_zero_with_one_missing_are_not_offered() {
+        let lacking = [
+            vec![
+                "model-00000-of-00003.safetensors",
+                "model-00002-of-00003.safetensors",
+            ],
+            vec!["model-00000-of-00003.safetensors"],
+            vec![
+                "model-00002-of-00003.safetensors",
+                "model-00003-of-00003.safetensors",
+            ],
+        ];
+
+        for parts in lacking {
+            let files = in_parts(&parts);
+
+            assert_eq!(ModelPackage::in_repository(&files), [], "{parts:?}");
         }
     }
 

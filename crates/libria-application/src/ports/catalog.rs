@@ -43,6 +43,17 @@ pub trait ModelCatalog {
     /// such repository.
     fn facts(&self, repository: &RepositoryId) -> Result<RepositoryFacts, CatalogError>;
 
+    /// The repositories holding GGUF files that their publishers say are a
+    /// compressed version of the model of `repository`
+    /// ([`RepositoryFacts::quantized_from`]), as a search gives them, in the
+    /// catalogue's own order: the first `most` of them at most. None is no
+    /// error, nor is a repository the catalogue does not have.
+    fn gguf_versions(
+        &self,
+        repository: &RepositoryId,
+        most: NonZeroUsize,
+    ) -> Result<Vec<RemoteModel>, CatalogError>;
+
     /// Checks that the user may download the files of `repository`: passes
     /// when anyone may, or when the publisher of a gated one let their
     /// account in. Fails with [`CatalogError::AccessRefused`] and the reason

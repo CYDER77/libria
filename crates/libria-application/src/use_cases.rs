@@ -23,6 +23,7 @@ mod download;
 mod find_local_model;
 #[cfg(test)]
 mod generation_scenarios;
+mod gguf_versions;
 mod import_local_file;
 mod judge_repository;
 mod keep_downloads;
@@ -49,6 +50,7 @@ pub use delete_conversation::delete_conversation;
 pub use discard_abandoned_downloads::{ABANDONED_AFTER, discard_abandoned_downloads};
 pub use download::{cancel_download, finish_download, request_download, run_download};
 pub use find_local_model::find_local_model;
+pub use gguf_versions::gguf_versions;
 pub use import_local_file::import_local_file;
 pub use judge_repository::{
     EngineDescriptions, FileJudge, FoundModels, JudgedPackage, judge_found, judge_repository,

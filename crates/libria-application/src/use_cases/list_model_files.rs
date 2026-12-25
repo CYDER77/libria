@@ -75,7 +75,8 @@ impl FileChoice {
 /// [`ModelPackage::in_repository`]). Each comes with whether it is likely
 /// to fit in the memory the computer has to spare now, with a useful context
 /// window (see [`estimate_memory_fit`]), and the bytes earlier downloads
-/// left.
+/// left. Its weights count for what they take once loaded: a safetensors
+/// model stored in F32 needs half the memory of its files.
 ///
 /// What a conversation takes is read once per format, from the smallest
 /// model: quantizations of one model share it, and in a repository of
@@ -132,7 +133,13 @@ pub fn list_model_files(
         .into_iter()
         .map(|package| {
             let conversation = conversation_in(package.format());
-            let weights = package.weights_bytes();
+            let weights = engines
+                .of(package.format())
+                .abilities()
+                .loaded_weights_bytes(
+                    package.weights_bytes(),
+                    facts.of(package.format()).weight_count,
+                );
             let remote = RemotePackage {
                 repository: repository.clone(),
                 package,
@@ -244,8 +251,10 @@ mod tests {
         memory: &FakeSystemMemory,
         downloader: &FakeModelDownloader,
     ) -> Result<RepositoryFiles, ApplicationError> {
+        // As candle does, it turns the weights into numbers of two bytes.
         let safetensors = EngineAbilities {
             format: ModelFormat::Safetensors,
+            loaded_number_bytes: Some(2),
             ..gguf_abilities()
         };
         let engines = EngineDescriptions {
@@ -796,7 +805,7 @@ mod tests {
             [(
                 "model.safetensors",
                 GIB,
-                &Verdict::Unusable(Reason::MissingFiles(None))
+                &Verdict::Unusable(Reason::MissingFiles(Some("config.json".to_owned())))
             )]
         );
     }
@@ -825,12 +834,12 @@ mod tests {
             ..FormatFacts::default()
         };
         RepositoryFacts {
-            gated: false,
             gguf: facts.clone(),
             safetensors: FormatFacts {
                 architecture: Some("mamba".to_owned()),
                 ..facts
             },
+            ..RepositoryFacts::default()
         }
     }
 
@@ -871,6 +880,38 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn a_model_stored_in_wider_numbers_than_it_loads_in_needs_less_than_its_files() {
+        // 16 GiB of F32 numbers, which the engine turns into F16.
+        let files = vec![
+            small("config.json", 700),
+            file("model.safetensors", 16 * GIB),
+            small("tokenizer.json", 2_000),
+            small("tokenizer_config.json", 300),
+        ];
+        let mut facts = qwen2();
+        facts.safetensors = FormatFacts {
+            weight_count: Some(4 * GIB),
+            ..facts.gguf.clone()
+        };
+        let catalog = catalog_with(files).with_facts(repository(), facts);
+
+        let listed = list(
+            &catalog,
+            FakeSystemMemory::with_available(12 * GIB),
+            &FakeModelDownloader::default(),
+        );
+
+        let choice = &listed.files[0];
+        assert_eq!(
+            choice.memory_needed,
+            estimate_memory_needed(8 * GIB, &ConversationMemory::default())
+        );
+        assert_eq!(choice.memory_fit, Some(MemoryFit::Fits));
+        assert_eq!(choice.verdict, Verdict::Usable);
+        assert_eq!(choice.package.weights_bytes(), 16 * GIB);
     }
 
     #[test]

@@ -178,6 +178,11 @@ export const fr: Messages = {
     tooLargeUnquantized: (needed, available) =>
       `Non quantifié, ce modèle demande environ ${needed} de mémoire, et ${available} sont libres : il ne se chargera très probablement pas. Cherchez-en une version GGUF quantifiée, bien plus légère.`,
     noUsableFiles: 'LibrIA ne peut utiliser aucun modèle de ce dépôt.',
+    ggufVersions: 'Utiliser une version GGUF',
+    ggufVersionsHint:
+      'Des versions compressées de ce modèle, selon leurs éditeurs : plus petites, et plus rapides dans LibrIA. Les plus téléchargées d’abord.',
+    lookingForVersions: 'Recherche de versions GGUF…',
+    noGgufVersion: 'Aucune version GGUF de ce modèle que LibrIA puisse utiliser n’a été trouvée.',
     unusableFiles: (count) =>
       count === 1
         ? 'LibrIA ne peut pas utiliser ce fichier (1)'

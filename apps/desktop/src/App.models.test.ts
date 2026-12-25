@@ -2,14 +2,15 @@
 // catalogue, the licence to accept and the downloads, against a fake
 // worker and a fake Hugging Face.
 
-import { render, screen, waitFor, within } from '@testing-library/svelte'
+import { cleanup, render, screen, waitFor, within } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it } from 'vitest'
 
 import App from './App.svelte'
-import type { RepositoryFiles } from './lib/api'
+import type { FileChoice, RemoteModelView, RepositoryFiles } from './lib/api'
 import { i18n } from './lib/i18n'
 import { en } from './lib/i18n/en'
+import { formatCount } from './lib/models/format'
 import { reasonText } from './lib/models/verdict'
 import {
   downloadedModel,
@@ -175,7 +176,7 @@ function listing({
 
 /** The group of the files LibrIA cannot use, in the repository opened. */
 function unusableGroup(): HTMLElement {
-  const group = document.querySelector('details')
+  const group = document.querySelector<HTMLElement>('details.unusable')
   if (group === null) {
     throw new Error('no group of unusable files')
   }
@@ -705,6 +706,122 @@ describe('a repository', () => {
     await openRepository()
 
     expect(plain(fileRow(SMALL.name).textContent)).toContain(en.models.resumeAt('35%'))
+  })
+})
+
+describe('a safetensors model', () => {
+  /** The GGUF version of a model, published by its author, and another's. */
+  const OFFICIAL = remoteModel('Qwen/Qwen2.5-1.5B-Instruct-GGUF', { downloads: 90_000 })
+  const OTHER = remoteModel('bartowski/Qwen2.5-1.5B-Instruct-GGUF', { downloads: 40_000 })
+  const GPTQ = unusable('unsupported_quantization', { name: 'gptq' })
+  /** The same model, compressed in a way LibrIA cannot read. */
+  const COMPRESSED = safetensorsRepository('Qwen/Qwen2.5-1.5B-Instruct-GPTQ-Int4', {
+    offers: [safetensorsOffer('qwen2', GPTQ)],
+  })
+
+  /** Opens `model`, holding `file`, whose GGUF versions are `versions`. */
+  async function openSafetensors(
+    model: RemoteModelView,
+    file: FileChoice,
+    versions: RemoteModelView[] = [OFFICIAL, OTHER],
+  ): Promise<void> {
+    backend.catalogue = [model]
+    backend.repositoryFiles.set(model.repository, {
+      availableMemory: 8_000_000_000,
+      files: [file],
+      suggestion: { kind: 'not_known' },
+      setAside: [],
+    })
+    backend.versions.set(model.repository, versions)
+    renderApp()
+    await openModels()
+    await userEvent.click(await result(model.repository))
+  }
+
+  /** The heading over the GGUF versions, or the summary they are folded under. */
+  const heading = () => screen.queryByRole('heading', { name: en.models.ggufVersions })
+  const folded = () => screen.queryByText(en.models.ggufVersions, { selector: 'summary' })
+
+  it('LibrIA cannot use is refused before any download, with its GGUF versions in its place', async () => {
+    await openSafetensors(COMPRESSED, safetensorsChoice(990_000_000, { verdict: GPTQ }))
+
+    expect(await screen.findByText(en.models.noUsableFiles)).toBeDefined()
+    expect(unusableGroup().textContent).toContain(en.models.unsupportedQuantizationShort('gptq'))
+    expect(screen.queryByRole('button', { name: containing(en.models.download) })).toBeNull()
+    expect(heading()).not.toBeNull()
+    expect((await result(OFFICIAL.repository)).textContent).toContain(
+      en.models.downloads(formatCount(OFFICIAL.downloads, 'en')),
+    )
+    expect(await result(OTHER.repository)).toBeDefined()
+  })
+
+  it('leads to the files of the GGUF version chosen', async () => {
+    backend.repositoryFiles.set(OFFICIAL.repository, {
+      availableMemory: 8_000_000_000,
+      files: [SMALL],
+      suggestion: { kind: 'not_known' },
+      setAside: [],
+    })
+    await openSafetensors(COMPRESSED, safetensorsChoice(990_000_000, { verdict: GPTQ }))
+
+    await userEvent.click(await result(OFFICIAL.repository))
+    await screen.findByText(SMALL.name)
+    await download()
+
+    expect(backend.downloadRequests.map(({ repository }) => repository)).toEqual([
+      OFFICIAL.repository,
+    ])
+  })
+
+  it('LibrIA can use has its GGUF versions as an option, folded', async () => {
+    await openSafetensors(QWEN_SAFETENSORS, WEIGHTS)
+
+    await screen.findByText(QWEN_SAFETENSORS_NAME)
+    await waitFor(() => expect(folded()).not.toBeNull())
+    expect(folded()?.closest('details')?.hasAttribute('open')).toBe(false)
+    expect(heading()).toBeNull()
+  })
+
+  it('too large for the free memory shows its GGUF versions at once', async () => {
+    await openSafetensors(QWEN_SAFETENSORS, HEAVY)
+
+    expect(await result(OFFICIAL.repository)).toBeDefined()
+    expect(heading()).not.toBeNull()
+  })
+
+  it('with restricted access shows its GGUF versions beside the way to get access', async () => {
+    backend.filesFailure = 'token_missing'
+    const gated = safetensorsRepository('meta-llama/Llama-3.2-1B-Instruct', {
+      gated: true,
+      offers: [safetensorsOffer('qwen2', unusable('token_missing'))],
+    })
+    await openSafetensors(gated, WEIGHTS)
+
+    expect(await screen.findByText(en.errors.token_missing)).toBeDefined()
+    expect(button(en.models.openSettings)).toBeDefined()
+    expect(await result(OFFICIAL.repository)).toBeDefined()
+  })
+
+  it('without a GGUF version says so only when LibrIA cannot use it', async () => {
+    await openSafetensors(COMPRESSED, safetensorsChoice(990_000_000, { verdict: GPTQ }), [])
+    expect(await screen.findByText(en.models.noGgufVersion)).toBeDefined()
+    cleanup()
+
+    await openSafetensors(QWEN_SAFETENSORS, WEIGHTS, [])
+    await screen.findByText(QWEN_SAFETENSORS_NAME)
+    expect(screen.queryByText(en.models.noGgufVersion)).toBeNull()
+    expect(folded()).toBeNull()
+  })
+
+  it('says why its GGUF versions could not be looked for, and tries again on demand', async () => {
+    backend.versionsFailure = 'timed_out'
+    await openSafetensors(COMPRESSED, safetensorsChoice(990_000_000, { verdict: GPTQ }))
+    expect(await screen.findByText(en.errors.timed_out)).toBeDefined()
+
+    backend.versionsFailure = null
+    await userEvent.click(button(en.models.tryAgain))
+
+    expect(await result(OFFICIAL.repository)).toBeDefined()
   })
 })
 

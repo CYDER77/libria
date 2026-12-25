@@ -1,6 +1,6 @@
-use libria_domain::{CatalogTemplate, ChatTemplate, FormatFacts, RepositoryFacts};
+use libria_domain::{CatalogTemplate, ChatTemplate, FormatFacts, RepositoryFacts, RepositoryId};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// What the hub says of a repository's models: the fields its API gives
 /// when asked for them by name (`expand`), [`RepositoryDetails::FIELDS`].
@@ -21,6 +21,9 @@ pub struct RepositoryDetails {
     /// What the hub read in its safetensors files.
     #[serde(default)]
     safetensors: Value,
+    /// The models its publisher says it comes from, and how.
+    #[serde(default, rename = "baseModels")]
+    base_models: Value,
 }
 
 /// The architecture of the vision projectors that go with the models that
@@ -31,14 +34,19 @@ const PROJECTOR: &str = "clip";
 /// tokenizer's configuration does not.
 const TEMPLATE_FILE: &str = "chat_template.jinja";
 
+/// The type Apple's MLX packs the weights it compresses in. No plain model
+/// holds any: none of some 1,900 looked at on 2026-12-24.
+const MLX_PACKED: &str = "U32";
+
 impl RepositoryDetails {
     /// The fields to ask the hub for.
-    pub const FIELDS: [&str; 4] = ["gated", "gguf", "config", "safetensors"];
+    pub const FIELDS: [&str; 5] = ["gated", "gguf", "config", "safetensors", "baseModels"];
 
     /// The facts of the models of a repository holding the files
     /// `file_names`.
     pub fn facts(&self, file_names: &[String]) -> RepositoryFacts {
         RepositoryFacts {
+            quantized_from: self.quantized_from(),
             gated: match &self.gated {
                 Value::Bool(gated) => *gated,
                 Value::String(_) => true,
@@ -47,6 +55,15 @@ impl RepositoryDetails {
             gguf: self.gguf_facts(),
             safetensors: self.safetensors_facts(file_names),
         }
+    }
+
+    /// The model the repository holds a compressed version of, by its
+    /// publisher's word.
+    fn quantized_from(&self) -> Option<RepositoryId> {
+        if self.base_models["relation"] != "quantized" {
+            return None;
+        }
+        RepositoryId::new(self.base_models["models"][0]["id"].as_str()?).ok()
     }
 
     /// The facts of the repository's GGUF models. The hub sums up one GGUF
@@ -91,18 +108,67 @@ impl RepositoryDetails {
         } else {
             template_of(source, &tokenizer["bos_token"], &tokenizer["eos_token"])
         };
+        let numbers = self.safetensors["parameters"].as_object();
+        let quantization_method = self.compression();
         FormatFacts {
             architecture: architecture.map(str::to_owned),
+            network_class: config["architectures"][0].as_str().map(str::to_owned),
             chat_template,
-            tensor_types: self.safetensors["parameters"]
-                .as_object()
-                .map(|types| types.keys().cloned().collect()),
-            quantization_method: config["quantization_config"]["quant_method"]
-                .as_str()
-                .map(str::to_owned),
+            tensor_types: numbers.map(|types| types.keys().cloned().collect()),
+            // The hub counts those of compressed weights its own way.
+            weight_count: numbers.filter(|_| quantization_method.is_none()).map(sum),
+            quantization_method,
             described_bytes: None,
         }
     }
+
+    /// How the safetensors weights are compressed, or `None` for plain ones:
+    /// the method the configuration names, for the whole model or the text
+    /// model inside it. Failing that, some models only show it by the numbers
+    /// their weights are packed in, whole ones, or by how many bits a weight
+    /// takes: these then stand for its name.
+    fn compression(&self) -> Option<String> {
+        let config = &self.config;
+        let declared = [
+            &config["quantization_config"],
+            &config["text_config"]["quantization_config"],
+        ];
+        let method = declared
+            .iter()
+            .find_map(|declared| declared["quant_method"].as_str());
+        let bits = declared
+            .iter()
+            .find_map(|declared| declared["bits"].as_u64());
+        method
+            .or_else(|| self.packed_in())
+            .map(str::to_owned)
+            .or_else(|| bits.map(|bits| format!("{bits}-bit")))
+    }
+
+    /// What tells that the weights are packed in whole numbers: MLX's name
+    /// for its own type, or the type most of them are in. A plain model may
+    /// hold tables of whole numbers too, up to a third of all in small ones.
+    fn packed_in(&self) -> Option<&str> {
+        let numbers = self.safetensors["parameters"].as_object()?;
+        if numbers.contains_key(MLX_PACKED) {
+            return Some("mlx");
+        }
+        let most = sum(numbers) / 2;
+        numbers
+            .iter()
+            .filter(|(name, _)| name.starts_with(['I', 'U']))
+            .find(|(_, count)| count.as_u64().is_some_and(|count| count > most))
+            .map(|(name, _)| name.as_str())
+    }
+}
+
+/// How many numbers `counts` gives, over all their types. It comes from the
+/// network: an absurd one must not overflow.
+fn sum(counts: &Map<String, Value>) -> u64 {
+    counts
+        .values()
+        .filter_map(Value::as_u64)
+        .fold(0, u64::saturating_add)
 }
 
 /// The template of `source`, with the special tokens `bos` and `eos`, or
@@ -253,8 +319,10 @@ mod tests {
             facts(&safetensors_details(), &["config.json"]).safetensors,
             FormatFacts {
                 architecture: Some("qwen2".to_owned()),
+                network_class: Some("Qwen2ForCausalLM".to_owned()),
                 chat_template: present(CHATML, None, Some("<|im_end|>")),
                 tensor_types: Some(vec!["BF16".to_owned()]),
+                weight_count: Some(494_032_768),
                 ..FormatFacts::default()
             }
         );
@@ -293,6 +361,124 @@ mod tests {
             ])
         );
         assert_eq!(facts.chat_template, CatalogTemplate::Absent);
+    }
+
+    /// The facts of a Qwen2 model whose weights hold these numbers, by type,
+    /// and whose configuration says `quantization` of its compression.
+    fn holding(parameters: &Value, quantization: &Value) -> FormatFacts {
+        let mut details = safetensors_details();
+        details["safetensors"] = json!({ "parameters": parameters });
+        if !quantization.is_null() {
+            details["config"]["quantization_config"] = quantization.clone();
+        }
+        facts(&details, &[]).safetensors
+    }
+
+    #[test]
+    fn the_numbers_of_plain_weights_are_counted_whatever_their_types() {
+        let weights = json!({ "F32": 1_000, "BF16": 30, "I64": 1 });
+
+        let facts = holding(&weights, &Value::Null);
+
+        assert_eq!(facts.weight_count, Some(1_031));
+        assert_eq!(facts.quantization_method, None);
+        let absurd = json!({ "F32": u64::MAX, "BF16": 1 });
+        assert_eq!(holding(&absurd, &Value::Null).weight_count, Some(u64::MAX));
+    }
+
+    #[test]
+    fn the_hub_s_count_of_compressed_weights_is_not_the_numbers_they_hold() {
+        // It multiplies those of some methods, to give the original model's.
+        let weights = json!({ "I32": 6_525_288_448_u64, "F16": 1_090_328_064_u64 });
+
+        let facts = holding(&weights, &json!({ "bits": 4, "quant_method": "gptq" }));
+
+        assert_eq!(facts.quantization_method.as_deref(), Some("gptq"));
+        assert_eq!(facts.weight_count, None);
+    }
+
+    #[test]
+    fn weights_packed_in_u32_are_mlx_s_which_names_no_method() {
+        // mlx-community/Qwen2.5-Coder-7B-Instruct-4bit, whose configuration
+        // the hub does not say to be compressed; others give the bits.
+        let weights = json!({ "U32": 7_615_283_200_u64, "F16": 333_312 });
+
+        for quantization in [Value::Null, json!({ "bits": 4 })] {
+            let facts = holding(&weights, &quantization);
+
+            assert_eq!(facts.quantization_method.as_deref(), Some("mlx"));
+            assert_eq!(facts.weight_count, None);
+        }
+    }
+
+    #[test]
+    fn weights_mostly_in_whole_numbers_are_compressed_by_a_method_not_named() {
+        // A BitNet model, then Pythia 70M, whose masks are whole numbers.
+        let packed = json!({ "F32": 230_768_640, "BF16": 840_704, "U8": 3_692_298_240_u64 });
+        let plain = json!({ "F16": 70_426_672, "U8": 25_165_824 });
+
+        assert_eq!(
+            holding(&packed, &Value::Null)
+                .quantization_method
+                .as_deref(),
+            Some("U8")
+        );
+        assert_eq!(holding(&plain, &Value::Null).quantization_method, None);
+    }
+
+    #[test]
+    fn a_method_not_named_goes_by_its_bits_when_the_weights_were_not_read() {
+        let mut details = safetensors_details();
+        details["safetensors"] = Value::Null;
+        details["config"]["quantization_config"] = json!({ "bits": 4 });
+
+        let facts = facts(&details, &[]).safetensors;
+
+        assert_eq!(facts.quantization_method.as_deref(), Some("4-bit"));
+    }
+
+    #[test]
+    fn a_model_that_wraps_a_text_model_goes_by_its_own_name_and_the_text_s_compression() {
+        let details = json!({
+            "config": {
+                "architectures": ["LlavaForConditionalGeneration"],
+                "model_type": "llava",
+                "text_config": {
+                    "model_type": "qwen2",
+                    "quantization_config": { "quant_method": "compressed-tensors" }
+                }
+            }
+        });
+
+        let facts = facts(&details, &[]).safetensors;
+
+        assert_eq!(facts.architecture.as_deref(), Some("llava"));
+        assert_eq!(
+            facts.network_class.as_deref(),
+            Some("LlavaForConditionalGeneration")
+        );
+        assert_eq!(
+            facts.quantization_method.as_deref(),
+            Some("compressed-tensors")
+        );
+    }
+
+    #[test]
+    fn a_compressed_version_names_the_model_it_was_made_from() {
+        let made_from = |relation: &str, id: &str| {
+            let details = json!({
+                "baseModels": { "relation": relation, "models": [{ "_id": "66e8", "id": id }] }
+            });
+            facts(&details, &[]).quantized_from
+        };
+
+        assert_eq!(
+            made_from("quantized", "Qwen/Qwen2.5-7B-Instruct"),
+            RepositoryId::new("Qwen/Qwen2.5-7B-Instruct").ok()
+        );
+        // Another model, trained further.
+        assert_eq!(made_from("finetune", "Qwen/Qwen2.5-7B"), None);
+        assert_eq!(made_from("quantized", "gpt2"), None);
     }
 
     #[test]

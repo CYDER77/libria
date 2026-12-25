@@ -23,7 +23,8 @@ use crate::{
     Account, AccountView, Catalogue, ChatWorker, CheckedFileView, ChunkView,
     ConversationSummaryView, ConversationView, DownloadRequestView, DownloadView, ErrorCode,
     FormatView, LoadFailureView, LoadedModelView, LocalModelView, ModelFailureView,
-    RepositoryFilesView, SearchPageView, StartupProblemView, ThinkingChoiceView, TokenPagesView,
+    RemoteModelView, RepositoryFilesView, SearchPageView, StartupProblemView, ThinkingChoiceView,
+    TokenPagesView,
 };
 
 /// Resolves with why the app opened without its conversations, or `null`
@@ -100,6 +101,18 @@ pub async fn list_model_files(
 ) -> Result<RepositoryFilesView, ErrorCode> {
     let catalogue = Arc::clone(catalogue.inner());
     in_blocking_pool(move || catalogue.list_files(&repository)).await
+}
+
+/// Resolves with the few GGUF versions of the model of `repository`
+/// ("owner/name") that LibrIA may run, the most downloaded first, none when
+/// there is none. Waits for the catalogue, over the network.
+#[tauri::command]
+pub async fn gguf_versions(
+    repository: String,
+    catalogue: State<'_, Arc<Catalogue>>,
+) -> Result<Vec<RemoteModelView>, ErrorCode> {
+    let catalogue = Arc::clone(catalogue.inner());
+    in_blocking_pool(move || catalogue.gguf_versions(&repository)).await
 }
 
 /// Resolves with what the first bytes of the catalogue's model `file` tell of

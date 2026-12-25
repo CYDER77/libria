@@ -1,12 +1,8 @@
 <!--
   The Discover tab: the field that searches Hugging Face as the user
   types, the format the repositories must offer, and the repositories
-  found (the most downloaded ones while the field is empty), each with its
-  formats, its author, its downloads, its licence and its architecture. One
-  LibrIA cannot use is greyed, with the reason, and still opens; one nothing
-  is known of is marked, and a gated one that only opening tells the access
-  to. Or the repository opened, to choose one of its
-  models.
+  found (the most downloaded ones while the field is empty). Or the
+  repository opened, to choose one of its models.
 -->
 <script lang="ts">
   import { onMount } from 'svelte'
@@ -14,9 +10,8 @@
   import type { FileChoice, ModelFormat, RemoteModelView } from '../api'
   import { i18n } from '../i18n'
   import type { CatalogueSearch } from '../models/catalogue.svelte'
-  import { formatCount } from '../models/format'
   import type { ModelsSession } from '../models/models.svelte'
-  import { architectureNames, offerProblems, repositoryStanding } from '../models/verdict'
+  import RepositoryRow from './RepositoryRow.svelte'
   import RepositoryView from './RepositoryView.svelte'
 
   interface Props {
@@ -49,6 +44,7 @@
     {models}
     onBack={() => catalogue.close()}
     onRetry={() => catalogue.retryFiles()}
+    onOpenVersion={(version) => catalogue.open(version)}
     onDownload={(file) => onDownload(opened.model, file)}
     {onOpenLink}
     {onOpenSettings}
@@ -97,37 +93,8 @@
     {#if catalogue.results.length > 0}
       <ul class="results">
         {#each catalogue.results as model (model.repository)}
-          {@const standing = repositoryStanding(model)}
           <li>
-            <button
-              type="button"
-              class="result"
-              class:unusable={standing === 'unusable'}
-              onclick={() => catalogue.open(model)}
-            >
-              <span class="title">
-                <span class="name">{model.repository}</span>
-                {#each model.offers as { format } (format)}
-                  <span class="badge">{m.formats[format]}</span>
-                {/each}
-                {#if standing === 'not_judged' && model.gated}
-                  <span class="badge" title={m.gatedToOpen}>{m.gated}</span>
-                {:else if standing === 'not_judged'}
-                  <span class="badge" title={m.notJudgedHint}>{m.notJudged}</span>
-                {/if}
-              </span>
-              <span class="meta">
-                <span>{m.by(model.author)}</span>
-                <span>· {m.downloads(formatCount(model.downloads, i18n.locale))}</span>
-                <span>· {model.licence ?? m.noLicence}</span>
-                {#each architectureNames(model) as name (name)}
-                  <span>· {name}</span>
-                {/each}
-              </span>
-              {#each offerProblems(model) as problem (problem)}
-                <span class="reason">{problem}</span>
-              {/each}
-            </button>
+            <RepositoryRow {model} onOpen={() => catalogue.open(model)} />
           </li>
         {/each}
       </ul>
@@ -230,54 +197,6 @@
 
   li + li {
     border-top: 1px solid var(--border);
-  }
-
-  .result {
-    display: flex;
-    flex-direction: column;
-    gap: 0.1rem;
-    width: 100%;
-    padding: 0.65rem 1rem;
-    border: none;
-    background: none;
-    text-align: left;
-    cursor: pointer;
-  }
-
-  .result:hover {
-    background: var(--surface-sunken);
-  }
-
-  .title {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.5rem;
-    min-width: 0;
-  }
-
-  .name {
-    font-weight: 560;
-    overflow-wrap: anywhere;
-  }
-
-  .meta {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0 0.35rem;
-    color: var(--text-muted);
-    font-size: 0.8rem;
-  }
-
-  /* Greyed, and still legible: the reason is there to be read. */
-  .unusable .title {
-    opacity: 0.55;
-  }
-
-  .reason {
-    color: var(--text-muted);
-    font-size: 0.8rem;
-    font-style: italic;
   }
 
   .problem {

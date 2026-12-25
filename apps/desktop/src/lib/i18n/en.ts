@@ -200,6 +200,12 @@ export const en = {
     tooLargeUnquantized: (needed: string, available: string) =>
       `Unquantized, this model needs about ${needed} of memory, and ${available} are free: it will most likely not load. Look for a quantized GGUF version of it, which is much smaller.`,
     noUsableFiles: 'LibrIA can use no model of this repository.',
+    // The GGUF versions of a safetensors model
+    ggufVersions: 'Use a GGUF version',
+    ggufVersionsHint:
+      'Compressed versions of this model, by what their publishers say: smaller, and faster in LibrIA. The most downloaded first.',
+    lookingForVersions: 'Looking for GGUF versions…',
+    noGgufVersion: 'No GGUF version of this model was found that LibrIA can use.',
     unusableFiles: (count: number) =>
       count === 1 ? 'LibrIA cannot use this file (1)' : `LibrIA cannot use these files (${count})`,
     fit: {

@@ -690,6 +690,30 @@ fn what_a_conversation_takes_is_read_in_the_configuration_of_a_safetensors_model
             trained_context: None,
         }
     );
+    // A model that also reads images: the settings of its text part.
+    assert_eq!(
+        memory_with(
+            r#"{"model_type": "mistral3", "vision_config": {"num_hidden_layers": 24},
+                "text_config": {"num_hidden_layers": 2, "num_attention_heads": 4,
+                    "head_dim": 128, "max_position_embeddings": 4096}}"#
+        ),
+        ConversationMemory {
+            bytes_per_token: Some(2 * 4 * 128 * 2 * 2),
+            trained_context: Some(4_096),
+        }
+    );
+    // Only the layers that look at the whole conversation grow with it.
+    assert_eq!(
+        memory_with(
+            r#"{"num_hidden_layers": 4, "num_attention_heads": 4, "head_dim": 128,
+                "layer_types": ["linear_attention", "sliding_attention",
+                    "linear_attention", "full_attention"]}"#
+        ),
+        ConversationMemory {
+            bytes_per_token: Some(4 * 128 * 2 * 2),
+            trained_context: None,
+        }
+    );
     for unreadable in ["not JSON", "{}", r#"{"num_hidden_layers": "many"}"#] {
         assert_eq!(
             memory_with(unreadable),

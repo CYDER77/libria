@@ -354,6 +354,7 @@ mod tests {
             tensor_type_numbers: vec![12],
             quantization_methods: Vec::new(),
             loaded_number_bytes: None,
+            loaded_number_bytes_of: Vec::new(),
         })
     }
 

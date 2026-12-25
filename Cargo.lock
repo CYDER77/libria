@@ -3259,6 +3259,7 @@ dependencies = [
  "candle-core",
  "candle-nn",
  "candle-transformers",
+ "jiff 1.0.3",
  "libria-application",
  "libria-domain",
  "minijinja",

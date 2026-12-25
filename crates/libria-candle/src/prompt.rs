@@ -5,7 +5,7 @@ use libria_application::ports::InferenceError;
 use libria_domain::{Message, Role};
 
 use crate::chat_template::{ChatTemplate, Rendering};
-use crate::reasoning::{CLOSE, OPEN, ReplyStart};
+use crate::reasoning::{OPEN, ReplyStart};
 
 /// A prompt, and where the model is at its end.
 #[derive(Debug, PartialEq, Eq)]
@@ -54,10 +54,10 @@ impl Prompt {
             ..rendering
         };
         let mut text = template.render(earlier, rendering)?;
+        let format = template.reasoning_format();
         let opened = opens_reasoning(&text);
         if !opened && !reasoning.is_empty() {
-            text.push_str(OPEN);
-            text.push('\n');
+            text.push_str(&format.opened());
         }
         text.push_str(reasoning);
         if cut.text().is_empty() {
@@ -67,9 +67,9 @@ impl Prompt {
             });
         }
         if opened || !reasoning.is_empty() {
-            text.push('\n');
-            text.push_str(CLOSE);
-            text.push_str("\n\n");
+            text.push_str(&format.closed());
+        } else {
+            text.push_str(format.answers_at_once());
         }
         text.push_str(cut.text());
         Ok(Self {
@@ -86,7 +86,7 @@ fn opens_reasoning(prompt: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use libria_domain::{Interruption, Reply};
+    use libria_domain::{Interruption, ReasoningEffort, Reply, Timestamp};
 
     use super::*;
 
@@ -94,10 +94,14 @@ mod tests {
     const QWEN3: &str = include_str!("testdata/qwen3-chat-template.jinja");
     const QWEN2_5: &str = include_str!("testdata/qwen2.5-chat-template.jinja");
 
+    const MUSE_GLIMMER: &str = include_str!("testdata/muse-glimmer-chat-template.jinja");
+
     /// Thinking, with the reasoning of the earlier replies.
     const ALL: Rendering = Rendering {
         thinking: true,
+        effort: ReasoningEffort::Low,
         with_reasoning: true,
+        now: Timestamp::from_unix_millis(0),
     };
 
     fn template(source: &str) -> ChatTemplate {
@@ -209,6 +213,32 @@ mod tests {
         assert_eq!(
             end_of_prompt(R1, &[user("Spain?"), reply("", "Mad")], ALL).0,
             "<｜Assistant｜><think>\n\n</think>\n\nMad"
+        );
+    }
+
+    #[test]
+    fn a_reply_of_muse_goes_on_in_the_message_it_was_cut_in() {
+        let end = |messages: &[Message]| end_of_prompt(MUSE_GLIMMER, messages, ALL);
+
+        assert_eq!(
+            end(&[user("Spain?"), reply("The capital", "")]),
+            (
+                "<|eot|><|start|>assistant to=self<|message|>The capital".to_owned(),
+                ReplyStart::CutReasoning
+            )
+        );
+        assert_eq!(
+            end(&[user("Spain?"), reply("Easy.", "Mad")]),
+            (
+                "<|eot|><|start|>assistant to=self<|message|>Easy.<|eom|>\
+                 <|start|>assistant to=user<|message|>Mad"
+                    .to_owned(),
+                ReplyStart::Answer
+            )
+        );
+        assert_eq!(
+            end(&[user("Spain?"), reply("", "Mad")]).0,
+            "<|eot|><|start|>assistant to=user<|message|>Mad"
         );
     }
 

@@ -167,6 +167,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them: at once when LibrIA cannot use the model as it is, or it is too large
   for the free memory, folded otherwise. For a compressed model, they are most
   often those of the model it was made from.
+- Safetensors models of 20 more architectures, in place of Qwen2 and Qwen2.5
+  alone: Qwen3 and its experts, Qwen3.5 (with Qwen3.6, Qwen3.8 and Ornith)
+  and its experts, Llama, Mistral, Mixtral, Ministral 3, Phi-3 and Phi-4,
+  SmolLM3, Gemma 2 and 3, Granite 3, OLMo 2 and 3, and Muse Glimmer. Of a
+  model that also reads images, the part that writes text. In the census, 67
+  of the 200 most downloaded safetensors repositories are usable, from 22.
+  Each network gives the scores of Hugging Face's transformers on a tiny
+  model; Qwen3, Qwen3.5, Llama, Ministral 3, Phi-4-mini and SmolLM3 were
+  tried on real ones (`just test-families`), the others not yet.
+- In `libria-candle`: chat templates may ask for the date, and mark what a
+  training learns (`{% generation %}`); the levels of reasoning effort a
+  template knows are offered; Muse's way of marking its reasoning is told
+  from its answer.
 
 ### Changed
 
@@ -268,6 +281,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In the desktop app: the `search_models` command gives each repository's
   `architectures` (format, name, and `supported`, `unsupported` or
   `not_chat`) in place of `architecture` and `architectureSupported`.
+- `libria-candle` runs every family with one network of its own instead of
+  candle's (ADR 0001), and `CandleEngine::new` takes a `Clock`.
+- A folder of compressed safetensors weights (FP8, AWQ…) is refused for that
+  reason when it is imported or loaded: some loaded, and wrote nonsense.
+- The memory announced for a safetensors model counts Gemma's weights in 32
+  bits, as they load, and only the layers that grow with the conversation.
 
 ### Removed
 

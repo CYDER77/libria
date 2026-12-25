@@ -1,11 +1,14 @@
+use std::collections::BTreeMap;
+
 use libria_application::ports::InferenceError;
-use libria_domain::{Message, Reason, Role};
+use libria_domain::{Message, Reason, ReasoningEffort, Role, Timestamp};
 use minijinja::syntax::SyntaxConfig;
 use minijinja::{Environment, Error, ErrorKind, Value, context};
 use serde::Deserialize;
 
 use crate::errors::failure;
 use crate::folder::TOKENIZER_CONFIG;
+use crate::reasoning::ReasoningFormat;
 
 /// The name the template is known by in its environment.
 const NAME: &str = "chat";
@@ -16,13 +19,16 @@ const NAME: &str = "chat";
 /// Templates are written for Python's Jinja, as Hugging Face's
 /// transformers runs them; minijinja runs them here, set up the same way:
 /// a line that only holds a block tag leaves no blank line, Python's string
-/// and dict methods work, and `raise_exception` refuses a conversation.
+/// and dict methods work, `raise_exception` refuses a conversation and
+/// `strftime_now` writes the date.
 pub(crate) struct ChatTemplate {
     environment: Environment<'static>,
     bos_token: Option<String>,
     eos_token: Option<String>,
     obeys_thinking: bool,
+    efforts: Vec<ReasoningEffort>,
     writes_reasoning: bool,
+    reasoning_format: ReasoningFormat,
 }
 
 /// How a conversation is laid out.
@@ -31,9 +37,13 @@ pub(crate) struct Rendering {
     /// Whether the model may think before it answers, for the templates
     /// that can tell it not to.
     pub(crate) thinking: bool,
+    /// How hard it thinks, for the templates that know this level.
+    pub(crate) effort: ReasoningEffort,
     /// Whether the template is given the reasoning of earlier replies: some
     /// have the model read it again, most leave it out.
     pub(crate) with_reasoning: bool,
+    /// The time it is: some templates tell the model the date.
+    pub(crate) now: Timestamp,
 }
 
 impl ChatTemplate {
@@ -72,22 +82,51 @@ impl ChatTemplate {
         eos_token: Option<String>,
     ) -> Result<Self, InferenceError> {
         let writes_reasoning = libria_domain::ChatTemplate::new(source.as_str()).writes_reasoning();
+        let reasoning_format = ReasoningFormat::of_template(&source);
         let mut template = Self {
             environment: environment(source)?,
             bos_token,
             eos_token,
             obeys_thinking: false,
+            efforts: Vec::new(),
             writes_reasoning,
+            reasoning_format,
         };
         let sample = Message::new(Role::User, "Hello")
             .map_err(|error| failure("the sample conversation cannot be written", error))?;
-        // Nothing says whether a template reads `enable_thinking`: what it
-        // writes tells.
-        let write = |thinking| template.render_with(std::slice::from_ref(&sample), false, thinking);
-        let as_usual = write(None)?;
-        let thinking = write(Some(true)).unwrap_or(as_usual);
-        let not_thinking = write(Some(false));
-        template.obeys_thinking = not_thinking.is_ok_and(|text| text != thinking);
+        // Nothing says whether a template reads `enable_thinking` or
+        // `reasoning_effort`: what it writes tells.
+        let write = |options| {
+            let sample = std::slice::from_ref(&sample);
+            template.render_with(sample, false, Timestamp::from_unix_millis(0), options)
+        };
+        let as_usual = write(Options::default())?;
+        let when_told = |thinking| {
+            write(Options {
+                thinking: Some(thinking),
+                effort: None,
+            })
+        };
+        let thinking = when_told(true).unwrap_or(as_usual);
+        let obeys_thinking = when_told(false).is_ok_and(|text| text != thinking);
+        let mut known: Vec<(ReasoningEffort, String)> = Vec::new();
+        for effort in EFFORTS {
+            let written = write(Options {
+                thinking: None,
+                effort: Some(effort),
+            });
+            // Refused, or taken for an easier one.
+            if let Ok(written) = written
+                && known.iter().all(|(_, easier)| *easier != written)
+            {
+                known.push((effort, written));
+            }
+        }
+        template.obeys_thinking = obeys_thinking;
+        // A template that writes the same for all of them knows none.
+        if known.len() > 1 {
+            template.efforts = known.into_iter().map(|(effort, _)| effort).collect();
+        }
         Ok(template)
     }
 
@@ -96,9 +135,19 @@ impl ChatTemplate {
         self.obeys_thinking
     }
 
+    /// The levels of effort the template tells apart, the easiest first.
+    pub(crate) fn efforts(&self) -> &[ReasoningEffort] {
+        &self.efforts
+    }
+
     /// Whether the template is one of a model that thinks.
     pub(crate) fn writes_reasoning(&self) -> bool {
         self.writes_reasoning
+    }
+
+    /// How the model marks its reasoning, as its template shows.
+    pub(crate) fn reasoning_format(&self) -> ReasoningFormat {
+        self.reasoning_format
     }
 
     /// The text of the tokenizer's end token, such as `<|im_end|>`, when
@@ -115,17 +164,20 @@ impl ChatTemplate {
         messages: &[Message],
         rendering: Rendering,
     ) -> Result<String, InferenceError> {
-        let thinking = self.obeys_thinking.then_some(rendering.thinking);
-        self.render_with(messages, rendering.with_reasoning, thinking)
+        let options = Options {
+            thinking: self.obeys_thinking.then_some(rendering.thinking),
+            effort: rendering.effort.nearest_among(&self.efforts),
+        };
+        self.render_with(messages, rendering.with_reasoning, rendering.now, options)
     }
 
-    /// The same, `thinking` being `None` to say nothing of it to the
-    /// template.
+    /// The same, saying to the template only what `options` holds.
     fn render_with(
         &self,
         messages: &[Message],
         with_reasoning: bool,
-        thinking: Option<bool>,
+        now: Timestamp,
+        options: Options,
     ) -> Result<String, InferenceError> {
         let messages: Vec<Value> = messages
             .iter()
@@ -133,7 +185,14 @@ impl ChatTemplate {
             .collect();
         // Defined only when there is something to say: templates ask
         // whether it is.
-        let options = thinking.map(|enable_thinking| context! { enable_thinking });
+        let mut said: BTreeMap<&str, Value> = BTreeMap::new();
+        if let Some(thinking) = options.thinking {
+            said.insert("enable_thinking", thinking.into());
+        }
+        if let Some(effort) = options.effort {
+            said.insert("reasoning_effort", effort_name(effort).into());
+        }
+        let strftime_now = move |format: String| written_as(now, &format);
         self.environment
             .get_template(NAME)
             .and_then(|template| {
@@ -142,11 +201,48 @@ impl ChatTemplate {
                     add_generation_prompt => true,
                     bos_token => self.bos_token.as_deref(),
                     eos_token => self.eos_token.as_deref(),
-                    ..options.unwrap_or_else(|| context! {}),
+                    strftime_now => Value::from_function(strftime_now),
+                    ..Value::from(said),
                 })
             })
             .map_err(refused)
     }
+}
+
+/// What a template may be told of how the model is to think: nothing for one
+/// that would not read it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Options {
+    thinking: Option<bool>,
+    effort: Option<ReasoningEffort>,
+}
+
+/// Every level of effort, the easiest first.
+const EFFORTS: [ReasoningEffort; 3] = [
+    ReasoningEffort::Low,
+    ReasoningEffort::Medium,
+    ReasoningEffort::High,
+];
+
+/// The names templates know the levels by.
+fn effort_name(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium => "medium",
+        ReasoningEffort::High => "high",
+    }
+}
+
+/// The function templates call to write the date, `now`, in one of the
+/// formats of Python's `strftime`, which jiff shares. It is the date in
+/// Greenwich: the clock tells no time zone.
+fn written_as(now: Timestamp, format: &str) -> Result<String, Error> {
+    jiff::Timestamp::from_millisecond(now.as_unix_millis())
+        .and_then(|date| jiff::fmt::strtime::format(format, date))
+        .map_err(|error| {
+            let message = format!("the date cannot be written as {format:?}: {error}");
+            Error::new(ErrorKind::InvalidOperation, message)
+        })
 }
 
 /// A message as templates read it. The reasoning is a field of its own,
@@ -173,9 +269,33 @@ fn environment(source: String) -> Result<Environment<'static>, InferenceError> {
     environment.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
     environment.add_function("raise_exception", raise_exception);
     environment
-        .add_template_owned(NAME, source)
+        .add_template_owned(NAME, without_training_marks(&source))
         .map_err(refused)?;
     Ok(environment)
+}
+
+/// `source` without the meaning of the tags transformers adds to Jinja,
+/// `{% generation %}` and `{% endgeneration %}`. They mark what a training
+/// learns to write, and write nothing themselves: a condition always met
+/// does the same, and keeps the dashes that remove blanks around them.
+fn without_training_marks(source: &str) -> String {
+    let mut plain = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(start) = rest.find("{%") {
+        let (before, tag) = rest.split_at(start);
+        plain.push_str(before);
+        let end = tag.find("%}").map_or(tag.len(), |end| end + 2);
+        let (tag, after) = tag.split_at(end);
+        let inside = tag.trim_start_matches("{%").trim_end_matches("%}");
+        plain.push_str(&match inside.trim_matches(['-', '+']).trim() {
+            "generation" => tag.replacen("generation", "if true", 1),
+            "endgeneration" => tag.replacen("endgeneration", "endif", 1),
+            _ => tag.to_owned(),
+        });
+        rest = after;
+    }
+    plain.push_str(rest);
+    plain
 }
 
 /// The function templates call to refuse a conversation they cannot lay
@@ -264,12 +384,21 @@ mod tests {
     /// Qwen2.5's own template, from its `tokenizer_config.json`.
     const QWEN2_5: &str = include_str!("testdata/qwen2.5-chat-template.jinja");
 
+    /// Those of SmolLM3, Ministral 3 and Muse Glimmer 1.5, as their
+    /// repositories have them.
+    const SMOLLM3: &str = include_str!("testdata/smollm3-chat-template.jinja");
+    const MINISTRAL3: &str = include_str!("testdata/ministral3-chat-template.jinja");
+    const MUSE_GLIMMER: &str = include_str!("testdata/muse-glimmer-chat-template.jinja");
+
     /// A template that writes each message as `role: content`.
     const PLAIN: &str = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}";
 
     const AS_USUAL: Rendering = Rendering {
         thinking: true,
+        effort: ReasoningEffort::Low,
         with_reasoning: true,
+        // The 25th of December 2026, at noon.
+        now: Timestamp::from_unix_millis(1_798_200_000_000),
     };
 
     fn message(role: Role, text: &str) -> Message {
@@ -346,6 +475,90 @@ mod tests {
                 .unwrap(),
             "\"hi\"1"
         );
+    }
+
+    #[test]
+    fn a_template_may_write_the_date() {
+        let source = "{{ strftime_now('%d %B %Y') }}, {{ strftime_now('%Y-%m-%d') }}";
+
+        assert_eq!(
+            template(source)
+                .unwrap()
+                .render(&[message(Role::User, "hi")], AS_USUAL)
+                .unwrap(),
+            "25 December 2026, 2026-12-25"
+        );
+    }
+
+    #[test]
+    fn a_date_format_nobody_knows_refuses_the_template() {
+        assert!(template("{{ strftime_now('%~') }}").is_err());
+    }
+
+    #[test]
+    fn the_marks_around_what_transformers_trains_on_write_nothing() {
+        let source = "{% for m in messages %}{%- generation -%} {{ m.content }}\n\
+            {%- endgeneration %}{% generation %}!{% endgeneration %}{% endfor %}";
+
+        assert_eq!(
+            template(source)
+                .unwrap()
+                .render(&[message(Role::User, "hi")], AS_USUAL)
+                .unwrap(),
+            "hi!"
+        );
+    }
+
+    #[test]
+    fn the_templates_of_the_families_added_lay_out_a_conversation() {
+        let conversation = [
+            message(Role::User, "Bonjour"),
+            message(Role::Assistant, "Bonjour !"),
+            message(Role::User, "Ça va ?"),
+        ];
+        for (source, end) in [
+            (
+                SMOLLM3,
+                "<|im_start|>user\nÇa va ?<|im_end|>\n<|im_start|>assistant\n",
+            ),
+            (
+                MINISTRAL3,
+                "[INST]Bonjour[/INST]Bonjour !</s>[INST]Ça va ?[/INST]",
+            ),
+            (
+                MUSE_GLIMMER,
+                "<|start|>assistant to=user<|message|>Bonjour !<|eot|>\
+                 <|start|>user<|message|>Ça va ?<|eot|><|start|>assistant",
+            ),
+        ] {
+            let template = ChatTemplate::from_source(
+                source.to_owned(),
+                Some("<s>".to_owned()),
+                Some("</s>".to_owned()),
+            )
+            .unwrap();
+            let text = template.render(&conversation, AS_USUAL).unwrap();
+            assert!(text.ends_with(end), "{text}");
+            assert!(text.contains("2026"), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_levels_of_effort_a_template_tells_apart_are_found_by_trying_them() {
+        use libria_domain::ReasoningEffort::{High, Low, Medium};
+        let efforts = |source| template(source).unwrap().efforts().to_vec();
+
+        assert_eq!(efforts(MUSE_GLIMMER), [Low, Medium, High]);
+        assert_eq!(efforts(PLAIN), []);
+        // It reads the word, and knows no medium.
+        let two = "{% if reasoning_effort | default('high') not in ['low', 'high'] %}\
+            {{ raise_exception('no') }}{% endif %}{{ reasoning_effort }}";
+        assert_eq!(efforts(two), [Low, High]);
+
+        let muse = template(MUSE_GLIMMER).unwrap();
+        let hi = [message(Role::User, "hi")];
+        let easy = muse.render(&hi, AS_USUAL).unwrap();
+        assert!(easy.contains("Reasoning strength: 8."), "{easy}");
     }
 
     #[test]

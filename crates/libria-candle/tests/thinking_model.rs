@@ -9,7 +9,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use libria_application::contract::thinking_model;
-use libria_application::fakes::FakeSystemMemory;
+use libria_application::fakes::{FakeClock, FakeSystemMemory};
 use libria_application::ports::InferenceEngine;
 use libria_candle::{CandleEngine, CandleSettings};
 use libria_domain::{ModelDescriptor, ModelFormat};
@@ -21,7 +21,11 @@ fn a_real_model_that_thinks_follows_the_contract() {
         "LIBRIA_TEST_SAFETENSORS_THINKING_MODEL must hold the path of a thinking model's folder",
     );
     let memory = FakeSystemMemory::with_available(u64::MAX);
-    let mut engine = CandleEngine::new(CandleSettings::default(), Box::new(memory));
+    let mut engine = CandleEngine::new(
+        CandleSettings::default(),
+        Box::new(memory),
+        Box::new(FakeClock::default()),
+    );
     let model = ModelDescriptor::new("Thinker", folder, ModelFormat::Safetensors).unwrap();
     engine.load_model(&model).unwrap();
 

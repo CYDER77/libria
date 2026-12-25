@@ -80,6 +80,7 @@ pub fn engines(server: ServerProgram) -> EngineRegistry {
         Box::new(CandleEngine::new(
             CandleSettings::default(),
             Box::new(MachineMemory),
+            Box::new(SystemClock),
         )),
     );
     engines

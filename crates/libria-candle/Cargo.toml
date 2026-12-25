@@ -36,6 +36,11 @@ minijinja = { version = "3.1.0", features = ["json", "loop_controls"] }
 # The Python string and dict methods (`.strip()`, `.get()`...) that chat
 # templates, written for Python's Jinja, call.
 minijinja-contrib = { version = "3.1.0", default-features = false, features = ["pycompat"] }
+# Writes the date in the formats of Python's `strftime`, for the chat
+# templates that tell the model what day it is. The default features, among
+# them the system's clock and time zones, are left out: the time comes
+# through the `Clock` port.
+jiff = { version = "1.0.3", default-features = false, features = ["alloc"] }
 # Reads the model folder's JSON files (config, tokenizer config, index).
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

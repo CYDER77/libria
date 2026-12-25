@@ -139,6 +139,7 @@ pub fn list_model_files(
                 .loaded_weights_bytes(
                     package.weights_bytes(),
                     facts.of(package.format()).weight_count,
+                    facts.of(package.format()).architecture.as_deref(),
                 );
             let remote = RemotePackage {
                 repository: repository.clone(),

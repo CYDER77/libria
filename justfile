@@ -40,6 +40,15 @@ test-safetensors *cargo_args:
     @test -n "${LIBRIA_TEST_SAFETENSORS_MODEL:-}" || { echo "Set LIBRIA_TEST_SAFETENSORS_MODEL to the folder of a safetensors chat model (see crates/libria-candle/README.md)." >&2; exit 1; }
     cargo test --release -p libria-candle --test contract {{cargo_args}} -- --ignored
 
+# The folder's path is read from LIBRIA_TEST_SAFETENSORS_FAMILIES
+# (crates/libria-candle/README.md lists the models it must hold). One at a
+# time: together they would take 20 GB. A few of them: `just test-families
+# qwen3_5`.
+# Run the tests that need a real model of each safetensors family.
+test-families *names:
+    @test -n "${LIBRIA_TEST_SAFETENSORS_FAMILIES:-}" || { echo "Set LIBRIA_TEST_SAFETENSORS_FAMILIES to the folder that holds the models (see crates/libria-candle/README.md)." >&2; exit 1; }
+    cargo test --release -p libria-candle --test families -- --ignored --test-threads=1 {{names}}
+
 # LIBRIA_TEST_THINKING_MODEL is a GGUF model that thinks, such as
 # Qwen3.8-27B; LIBRIA_TEST_SAFETENSORS_THINKING_MODEL is the folder of a
 # safetensors one. Either may be left out: the engine of the other is tried.

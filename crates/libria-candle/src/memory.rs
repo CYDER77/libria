@@ -3,7 +3,7 @@ use std::num::NonZeroU32;
 use libria_application::ports::{InferenceError, SystemMemory};
 use libria_domain::{AttentionShape, ConversationMemory, MemoryShortage, Reason, memory_margin};
 
-use crate::architecture::READ_BLOCK;
+use crate::network::READ_BLOCK;
 
 /// The size of a model's weights, read from the headers of its
 /// safetensors files before they load.
@@ -30,8 +30,22 @@ impl WeightsSize {
 pub(crate) struct Attention {
     /// How many attention heads each layer has.
     pub(crate) heads: u64,
-    /// What they keep of a conversation.
+    /// What they keep of a conversation, in the layers that look at all of
+    /// it.
     pub(crate) kept: AttentionShape,
+    /// What they keep in the layers that look only so far back.
+    pub(crate) sliding: Option<Sliding>,
+    /// How many numbers hold what the other layers keep, whatever the
+    /// length of the conversation. They are in F32.
+    pub(crate) table_numbers: u64,
+}
+
+/// What the layers that look only so far back keep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Sliding {
+    pub(crate) kept: AttentionShape,
+    /// How many tokens they look at.
+    pub(crate) tokens: u64,
 }
 
 /// The memory a model takes, in bytes.
@@ -61,7 +75,12 @@ impl Needs {
         trained_context: usize,
     ) -> Self {
         let weights_bytes = weights.elements.saturating_mul(dtype_bytes);
-        let Attention { heads, kept } = attention;
+        let Attention {
+            heads,
+            kept,
+            sliding,
+            table_numbers,
+        } = attention;
         // For one layer at a time, every head is given the keys and values
         // that several share; and it scores each token of the block it reads
         // against the whole conversation, then turns the scores into weights.
@@ -71,11 +90,20 @@ impl Needs {
             .bytes_per_token(dtype_bytes)
             .saturating_add(shared_out)
             .saturating_add(scores);
+        // The block being read joins the tokens such a layer keeps.
+        let sliding_bytes = sliding.map_or(0, |Sliding { kept, tokens }| {
+            let tokens = tokens.saturating_add(count(READ_BLOCK));
+            let tokens = tokens.min(count(trained_context));
+            kept.bytes_per_token(dtype_bytes).saturating_mul(tokens)
+        });
         Self {
             weights_bytes,
             // A weight is read as stored, then converted: for a moment both
             // copies exist.
-            fixed_bytes: weights_bytes.saturating_add(weights.largest_tensor_bytes),
+            fixed_bytes: weights_bytes
+                .saturating_add(weights.largest_tensor_bytes)
+                .saturating_add(sliding_bytes)
+                .saturating_add(table_numbers.saturating_mul(4)),
             conversation: ConversationMemory {
                 bytes_per_token: Some(bytes_per_token),
                 trained_context: u32::try_from(trained_context)
@@ -203,6 +231,8 @@ mod tests {
                 kept_heads: 2,
                 head_size: 8,
             },
+            sliding: None,
+            table_numbers: 0,
         };
         Needs::new(weights, 2, attention, 100_000)
     }
@@ -223,6 +253,8 @@ mod tests {
                 kept_heads: 0,
                 head_size: 0,
             },
+            sliding: None,
+            table_numbers: 0,
         }
     }
 
@@ -257,6 +289,31 @@ mod tests {
         assert_eq!(needs.fixed_bytes, 1_000 * 2 + 300);
         assert_eq!(needs.conversation.bytes_per_token, Some(PER_TOKEN));
         assert_eq!(needs.conversation.trained_context, Some(100_000));
+    }
+
+    #[test]
+    fn a_layer_that_looks_only_so_far_back_takes_no_more_as_the_conversation_grows() {
+        let sliding = Attention {
+            sliding: Some(Sliding {
+                kept: AttentionShape {
+                    layers: 5,
+                    kept_heads: 2,
+                    head_size: 8,
+                },
+                tokens: 1_000,
+            }),
+            table_numbers: 10,
+            ..no_attention()
+        };
+
+        let needs = |trained| Needs::new(WeightsSize::default(), 2, sliding, trained);
+
+        // Keys and values, in the 1,000 tokens it sees and the block read.
+        let kept_per_token = 2 * 5 * 2 * 8 * 2;
+        assert_eq!(needs(100_000).fixed_bytes, 1_256 * kept_per_token + 10 * 4);
+        assert_eq!(needs(100_000).conversation.bytes_per_token, Some(0));
+        // Never more than the longest conversation.
+        assert_eq!(needs(500).fixed_bytes, 500 * kept_per_token + 10 * 4);
     }
 
     #[test]

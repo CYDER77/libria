@@ -17,7 +17,7 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use libria_application::contract::inference_engine::{CONTEXT_WINDOW_TOKENS, EngineBench};
-use libria_application::fakes::FakeSystemMemory;
+use libria_application::fakes::{FakeClock, FakeSystemMemory};
 use libria_application::ports::{InferenceEngine, InferenceError, NextStep};
 use libria_candle::{CandleEngine, CandleSettings};
 use libria_domain::{
@@ -61,6 +61,7 @@ impl EngineBench for CandleBench {
         CandleEngine::new(
             settings,
             Box::new(FakeSystemMemory::with_available(u64::MAX)),
+            Box::new(FakeClock::default()),
         )
     }
 
@@ -108,6 +109,7 @@ fn the_memory_a_real_model_needs_is_about_its_weights_in_f16() {
     let mut engine = CandleEngine::new(
         CandleSettings::default(),
         Box::new(FakeSystemMemory::with_available(1)),
+        Box::new(FakeClock::default()),
     );
     let weights_file = fs::metadata(model.path().join("model.safetensors"));
     let weights_in_f16 = weights_file.map(|file| file.len()).unwrap_or(0);
@@ -135,6 +137,7 @@ fn a_real_model_finds_a_word_said_thousands_of_tokens_earlier() {
     let mut engine = CandleEngine::new(
         CandleSettings::default(),
         Box::new(FakeSystemMemory::with_available(u64::MAX)),
+        Box::new(FakeClock::default()),
     );
     engine
         .load_model(&safetensors_model(chat_model_folder()))

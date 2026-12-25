@@ -647,6 +647,7 @@ mod tests {
                 tensor_types: vec!["Q4_K".to_owned()],
                 quantization_methods: Vec::new(),
                 loaded_number_bytes: None,
+                loaded_number_bytes_of: Vec::new(),
             },
             EngineAbilities {
                 tensor_type_numbers: Vec::new(),
@@ -658,6 +659,7 @@ mod tests {
                 tensor_types: vec!["BF16".to_owned()],
                 quantization_methods: Vec::new(),
                 loaded_number_bytes: None,
+                loaded_number_bytes_of: Vec::new(),
             },
         ]
     }

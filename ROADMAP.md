@@ -81,11 +81,23 @@ What is left:
 them; the spike that backs it is on the `spike/safetensors` branch
 (`spikes/candle-chat`).
 
-- **Support more architectures in safetensors.** `libria-candle` runs
-  `qwen2` only (`SUPPORTED_ARCHITECTURES`); the catalogue greys the
-  others with their architecture, and the engine refuses them at load. Add
-  one family at a time, each with a real-model test. LoRA adapters
-  (milestone 6) are merged at load time, as the spike does.
+- **Support more architectures in safetensors.** `libria-candle` runs 21
+  (`SUPPORTED_ARCHITECTURES`). Left out, by how often the census meets them:
+  `nemotron_h` (Mamba layers), then `gpt_oss`, `qwen3_next`, `deepseek_v3`,
+  `gemma4`. Qwen4 (`qwen4_moe`) is another network altogether (a table of
+  word groups, several streams between layers, an indexed attention) and
+  takes 112 GB in F16: worth it only once safetensors weights can be
+  compressed at load. LoRA adapters (milestone 6) are merged at load time,
+  as the spike does.
+- **Chat with a real model of the families only compared with transformers**:
+  Gemma 2 and 3 (their licence must be accepted), Granite, OLMo, Mixtral,
+  Qwen3's and Qwen3.5's experts, and Muse Glimmer (60 GB in F16, more than
+  this machine has).
+- **Find the safetensors models that also read images in Discover.** The
+  search asks the hub for `text-generation` alone, and the hub files
+  Ministral 3, Gemma 3 or Qwen3.5 under `image-text-to-text`, which it cannot
+  be asked for in the same request. Approach: two searches merged, or the
+  filter the GGUF search applies page by page.
 - **End a safetensors model's reasoning early.** With candle, a model that
   thinks may spend its whole reply on it: there is no reasoning budget and
   no "Skip to the answer" button, which GGUF models have. Approach: the
@@ -94,10 +106,14 @@ them; the spike that backs it is on the `spike/safetensors` branch
   (`NextStep::EndReasoning`) or once the budget is spent, then lets the
   model go on; `thinking_controls` then says that it can be ended, and the
   menu of the longest reasoning appears with it.
-- **Drop our own Qwen2 network** (`libria-candle`'s `qwen2.rs`) once candle
-  reads a conversation in blocks in F16 and places the tokens in F32
-  ([ADR 0001](docs/adr/0001-safetensors-engine.md)). Both defects are still
-  to be reported upstream.
+- **Refuse, or read, the uncompressed weights MLX exports.** Its Qwen3.5
+  files hold a convolution the other way round (`Ornith-1.5-9B-MLX`): the
+  catalogue finds the model usable, and it is refused only once downloaded.
+- **Tell candle of the defects of its networks** listed in
+  [ADR 0001](docs/adr/0001-safetensors-engine.md): places counted in F16, a
+  mask of another type on the second block, settings of Gemma 3 left out.
+- **Tell a model the date where the user is.** The chat templates that write
+  the date get Greenwich's: the `Clock` port tells no time zone.
 - **Read a conversation faster on the CPU.** candle reads some 2.3 times
   faster in F32 than in F16, but writes 1.5 times slower, for twice the
   memory. Worth a try where the memory allows it.

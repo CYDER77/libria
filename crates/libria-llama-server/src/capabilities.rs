@@ -53,6 +53,7 @@ pub(crate) fn abilities() -> EngineAbilities {
         // GGUF files hold their compressed types themselves.
         quantization_methods: Vec::new(),
         loaded_number_bytes: None,
+        loaded_number_bytes_of: Vec::new(),
     }
 }
 

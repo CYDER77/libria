@@ -38,6 +38,9 @@ pub struct EngineAbilities {
     /// that converts them all to one type; `None` for one that keeps them as
     /// they are stored.
     pub loaded_number_bytes: Option<u64>,
+    /// The same for the architectures it converts to another type than the
+    /// rest, because their numbers outgrow it.
+    pub loaded_number_bytes_of: Vec<(String, u64)>,
 }
 
 impl EngineAbilities {
@@ -57,10 +60,20 @@ impl EngineAbilities {
     /// The memory the weights of a model take once this engine has loaded
     /// them, in bytes, when they take `stored_bytes` on disk and hold
     /// `weight_count` numbers: candle turns the 4 bytes of an F32 number into
-    /// the 2 of an F16 one. When either the count or what the engine makes of
+    /// the 2 of an F16 one, save for the architectures that outgrow it. When either the count or what the engine makes of
     /// a number is not known, what they take on disk.
-    pub fn loaded_weights_bytes(&self, stored_bytes: u64, weight_count: Option<u64>) -> u64 {
-        match (weight_count, self.loaded_number_bytes) {
+    pub fn loaded_weights_bytes(
+        &self,
+        stored_bytes: u64,
+        weight_count: Option<u64>,
+        architecture: Option<&str>,
+    ) -> u64 {
+        let of_its_own = self
+            .loaded_number_bytes_of
+            .iter()
+            .find(|(name, _)| architecture == Some(name.as_str()))
+            .map(|(_, number_bytes)| *number_bytes);
+        match (weight_count, of_its_own.or(self.loaded_number_bytes)) {
             (Some(count), Some(number_bytes)) => count.saturating_mul(number_bytes),
             _ => stored_bytes,
         }
@@ -75,7 +88,11 @@ impl EngineAbilities {
 impl ModelFacts {
     /// The memory its weights take once `engine` has loaded them.
     fn loaded_weights_bytes(&self, engine: &EngineAbilities) -> u64 {
-        engine.loaded_weights_bytes(self.candidate.weights_bytes(), self.weight_count)
+        engine.loaded_weights_bytes(
+            self.candidate.weights_bytes(),
+            self.weight_count,
+            self.architecture.as_deref(),
+        )
     }
 }
 
@@ -394,6 +411,7 @@ mod tests {
             tensor_type_numbers: Vec::new(),
             quantization_methods: Vec::new(),
             loaded_number_bytes: None,
+            loaded_number_bytes_of: Vec::new(),
         }
     }
 
@@ -408,6 +426,7 @@ mod tests {
             tensor_type_numbers: Vec::new(),
             quantization_methods: Vec::new(),
             loaded_number_bytes: Some(2),
+            loaded_number_bytes_of: Vec::new(),
         }
     }
 
@@ -637,6 +656,27 @@ mod tests {
             judge(&holding(GIB / 4, 2 * GIB), &candle()),
             Verdict::Usable
         );
+    }
+
+    #[test]
+    fn an_architecture_whose_numbers_outgrow_the_usual_type_needs_more_memory() {
+        let wide = EngineAbilities {
+            loaded_number_bytes_of: vec![("qwen2".to_owned(), 4)],
+            ..candle()
+        };
+        let model = holding(GIB / 4, 4 * GIB);
+        let too_small = holding(GIB / 4, GIB - 1);
+
+        assert_eq!(judge(&model, &wide), Verdict::Usable);
+        assert_eq!(
+            judge(&too_small, &wide),
+            Verdict::Unusable(Reason::TooLarge(Some(MemoryShortage {
+                needed_bytes: GIB,
+                available_bytes: GIB - 1,
+            })))
+        );
+        // Any other takes what the engine usually needs.
+        assert_eq!(wide.loaded_weights_bytes(GIB, Some(GIB / 4), None), GIB / 2);
     }
 
     #[test]

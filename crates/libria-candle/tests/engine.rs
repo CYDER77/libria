@@ -11,7 +11,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use libria_application::fakes::FakeSystemMemory;
+use libria_application::fakes::{FakeClock, FakeSystemMemory};
 use libria_application::ports::{
     InferenceEngine, InferenceError, NextStep, StopReason, SystemMemory, ThinkingControls,
 };
@@ -33,7 +33,11 @@ fn engine() -> CandleEngine {
 }
 
 fn engine_with_memory(memory: impl SystemMemory + Send + 'static) -> CandleEngine {
-    CandleEngine::new(CandleSettings::default(), Box::new(memory))
+    CandleEngine::new(
+        CandleSettings::default(),
+        Box::new(memory),
+        Box::new(FakeClock::default()),
+    )
 }
 
 fn deterministic(max_tokens: u32) -> GenerationParams {
@@ -163,7 +167,11 @@ fn a_smaller_context_window_than_the_model_s_is_kept() {
     let settings = CandleSettings {
         context_size: NonZeroU32::new(40),
     };
-    let mut engine = CandleEngine::new(settings, Box::new(FakeSystemMemory::unknown()));
+    let mut engine = CandleEngine::new(
+        settings,
+        Box::new(FakeSystemMemory::unknown()),
+        Box::new(FakeClock::default()),
+    );
     engine.load_model(&model).unwrap();
     let messages = [Message::new(Role::User, "y".repeat(20)).unwrap()];
 

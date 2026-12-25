@@ -5,12 +5,15 @@ use candle_core::safetensors::MmapedSafetensors;
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 use libria_application::ports::{
-    InferenceEngine, InferenceError, OnChunk, StopReason, SystemMemory, ThinkingControls,
+    Clock, InferenceEngine, InferenceError, OnChunk, StopReason, SystemMemory, ThinkingControls,
 };
-use libria_domain::{GenerationParams, Message, ModelDescriptor, ModelFormat, ModelSettings, Role};
+use libria_domain::{
+    GenerationParams, Message, ModelDescriptor, ModelFormat, ModelSettings, ReasoningEffort, Role,
+    Timestamp,
+};
 use tokenizers::Tokenizer;
 
-use crate::architecture::{Architecture, Model};
+use crate::architecture::Architecture;
 use crate::chat_template::{ChatTemplate, Rendering};
 use crate::errors::{failure, from_candle};
 use crate::folder::{
@@ -18,8 +21,9 @@ use crate::folder::{
 };
 use crate::limits::ReplyBudget;
 use crate::memory::{Needs, Room, WeightsSize, count};
+use crate::network::Model;
 use crate::prompt::Prompt;
-use crate::reasoning::{ReasoningSplitter, ReplyStart};
+use crate::reasoning::{ReasoningFormat, ReasoningSplitter, ReplyStart};
 use crate::recommended::Recommended;
 use crate::stop_tokens::stop_tokens;
 use crate::{CandleSettings, device, generation, limits, sampling};
@@ -41,17 +45,24 @@ const WIDE: DType = DType::F32;
 pub struct CandleEngine {
     settings: CandleSettings,
     memory: Box<dyn SystemMemory + Send>,
+    clock: Box<dyn Clock + Send>,
     loaded: Option<LoadedModel>,
 }
 
 impl CandleEngine {
     /// An engine with no model loaded yet, which will run the models it
-    /// loads with `settings`, and ask `memory` how much the computer has to
-    /// spare before loading one.
-    pub fn new(settings: CandleSettings, memory: Box<dyn SystemMemory + Send>) -> Self {
+    /// loads with `settings`, ask `memory` how much the computer has to
+    /// spare before loading one, and tell the date `clock` gives to the
+    /// models whose chat template wants it.
+    pub fn new(
+        settings: CandleSettings,
+        memory: Box<dyn SystemMemory + Send>,
+        clock: Box<dyn Clock + Send>,
+    ) -> Self {
         Self {
             settings,
             memory,
+            clock,
             loaded: None,
         }
     }
@@ -136,7 +147,11 @@ impl InferenceEngine for CandleEngine {
                 .as_ref()
                 .is_some_and(|loaded| loaded.template.obeys_thinking()),
             can_be_ended: false,
-            efforts: Vec::new(),
+            efforts: self
+                .loaded
+                .as_ref()
+                .map(|loaded| loaded.template.efforts().to_vec())
+                .unwrap_or_default(),
         }
     }
 
@@ -152,7 +167,7 @@ impl InferenceEngine for CandleEngine {
         self.loaded
             .as_ref()
             .ok_or(InferenceError::NoModelLoaded)?
-            .count_tokens(messages, params)
+            .count_tokens(messages, params, self.clock.now())
     }
 
     fn generate(
@@ -164,7 +179,7 @@ impl InferenceEngine for CandleEngine {
         self.loaded
             .as_mut()
             .ok_or(InferenceError::NoModelLoaded)?
-            .generate(messages, params, on_chunk)
+            .generate(messages, params, self.clock.now(), on_chunk)
     }
 }
 
@@ -211,7 +226,10 @@ impl ModelFiles {
     /// The memory the model needs, its weights converted to `dtype`.
     fn needs(&self, dtype: DType) -> Needs {
         let mut weights = WeightsSize::default();
-        for (_, tensor) in self.weights.tensors() {
+        let tensors = self.weights.tensors();
+        let names: Vec<String> = tensors.iter().map(|(name, _)| name.clone()).collect();
+        let reads = Architecture::reads(&names);
+        for (_, tensor) in tensors.iter().filter(|(name, _)| reads(name)) {
             let elements = tensor.shape().iter().copied().map(count).product();
             weights.add_tensor(elements, count(tensor.data().len()));
         }
@@ -224,18 +242,21 @@ impl ModelFiles {
     }
 
     /// What the model reads when it is first tried: the start of a
-    /// conversation, laid out by its own template.
-    fn sample_prompt(&self) -> Result<Vec<u32>, InferenceError> {
+    /// conversation, laid out by its own template, up to `window` tokens.
+    fn sample_prompt(&self, window: u32) -> Result<Vec<u32>, InferenceError> {
         let hello = Message::new(Role::User, "Hello")
             .map_err(|error| failure("the sample conversation cannot be written", error))?;
         let rendering = Rendering {
             thinking: true,
+            effort: ReasoningEffort::default(),
             with_reasoning: false,
+            // The date changes nothing to what the trial looks for.
+            now: Timestamp::from_unix_millis(0),
         };
         let prompt = Prompt::new(&self.template, &[hello], rendering)?;
         let mut tokens = tokens_of(&self.tokenizer, prompt.text)?;
-        // candle's networks cannot place a token further on.
-        tokens.truncate(self.architecture.trained_context());
+        // The network cannot place a token further on.
+        tokens.truncate(usize::try_from(window).unwrap_or(usize::MAX));
         Ok(tokens)
     }
 
@@ -254,22 +275,22 @@ impl ModelFiles {
         let mut needs = self.needs(dtype);
         let window = |needs: &Needs| needs.window(settings.context_size, Room::in_memory(memory));
         let mut context_tokens = window(&needs)?;
-        let sample = self.sample_prompt()?;
+        let sample = self.sample_prompt(context_tokens)?;
         let device = device::device();
         let weights = VarBuilder::from_backend(Box::new(self.weights), dtype, device.clone());
-        let build = |weights| {
+        let build = |weights: &VarBuilder, window| {
             self.architecture
-                .build(weights)
+                .build(weights, window)
                 .map_err(from_candle("the weights cannot be loaded"))
         };
-        let mut model = build(weights.clone())?;
+        let mut model = build(&weights, context_tokens)?;
         if !keeps_to_its_type(&mut model, &sample, &device)? {
             tracing::info!("the model's numbers outgrow {dtype:?}: loading it in {WIDE:?}");
             // Freed first: there may not be room for both.
             drop(model);
             needs = wide_needs;
             context_tokens = window(&needs)?;
-            model = build(weights.set_dtype(WIDE))?;
+            model = build(&weights.set_dtype(WIDE), context_tokens)?;
         }
         Ok(LoadedModel {
             descriptor: descriptor.clone(),
@@ -368,8 +389,9 @@ impl LoadedModel {
         &self,
         messages: &[Message],
         params: GenerationParams,
+        now: Timestamp,
     ) -> Result<u32, InferenceError> {
-        let (prompt, _) = self.prompt(messages, params)?;
+        let (prompt, _) = self.prompt(messages, params, now)?;
         Ok(u32::try_from(prompt.len()).unwrap_or(u32::MAX))
     }
 
@@ -377,18 +399,21 @@ impl LoadedModel {
         &mut self,
         messages: &[Message],
         params: GenerationParams,
+        now: Timestamp,
         on_chunk: &mut OnChunk<'_>,
     ) -> Result<StopReason, InferenceError> {
-        let (prompt, start) = self.prompt(messages, params)?;
+        let (prompt, start) = self.prompt(messages, params, now)?;
         let budget = self.reply_budget(&prompt, params)?;
         let Self {
             model,
             device,
+            template,
             tokenizer,
             stop_tokens,
             recommended,
             ..
         } = self;
+        let format = template.reasoning_format();
         let mut sampler = sampling::sampler(params, recommended);
         let mut next_token = |input: &[u32], position: usize| {
             // candle runs the model's work on its own pool of threads, one
@@ -405,9 +430,11 @@ impl LoadedModel {
                 })
                 .map_err(from_candle("the model failed while writing"))
         };
+        // Some of the marks are special tokens, which are otherwise no text.
+        let leaves_out_marks = format == ReasoningFormat::Tagged;
         let decode = |tokens: &[u32]| {
             tokenizer
-                .decode(tokens, true)
+                .decode(tokens, leaves_out_marks)
                 .map_err(|error| failure("the reply cannot be decoded", error))
         };
         let written = generation::write_reply(
@@ -416,7 +443,7 @@ impl LoadedModel {
             budget,
             stop_tokens,
             &decode,
-            ReasoningSplitter::new(start),
+            ReasoningSplitter::new(format, start),
             on_chunk,
         );
         // What the model kept of this reply would only take memory: the
@@ -432,11 +459,14 @@ impl LoadedModel {
         &self,
         messages: &[Message],
         params: GenerationParams,
+        now: Timestamp,
     ) -> Result<(Vec<u32>, ReplyStart), InferenceError> {
         let read = |with_reasoning: bool| {
             let rendering = Rendering {
                 thinking: params.thinking.enabled,
+                effort: params.thinking.effort,
                 with_reasoning,
+                now,
             };
             let prompt = Prompt::new(&self.template, messages, rendering)?;
             Ok((tokens_of(&self.tokenizer, prompt.text)?, prompt.start))

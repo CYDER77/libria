@@ -28,7 +28,11 @@ pub(crate) fn stop_tokens(
 fn end_tokens(json: &str, name: &str) -> Result<impl Iterator<Item = u32>, InferenceError> {
     let file: EndTokens = serde_json::from_str(json)
         .map_err(|error| failure(&format!("{name} cannot be read"), error))?;
-    Ok(file.eos_token_id.into_iter().flat_map(OneOrMore::into_vec))
+    let of_the_text = file.text_config.and_then(|text| text.eos_token_id);
+    Ok([file.eos_token_id, of_the_text]
+        .into_iter()
+        .flatten()
+        .flat_map(OneOrMore::into_vec))
 }
 
 /// The part of a model's JSON settings that names its end tokens.
@@ -36,6 +40,10 @@ fn end_tokens(json: &str, name: &str) -> Result<impl Iterator<Item = u32>, Infer
 struct EndTokens {
     #[serde(default)]
     eos_token_id: Option<OneOrMore>,
+    /// The settings of the part that writes text, in a model that also reads
+    /// images.
+    #[serde(default)]
+    text_config: Option<Box<EndTokens>>,
 }
 
 /// One token id, or a list of them: the files write either.
@@ -65,6 +73,16 @@ mod tests {
             stop_tokens(r#"{"eos_token_id": 2}"#, None, None),
             Ok(vec![2])
         );
+    }
+
+    #[test]
+    fn a_model_that_also_reads_images_names_it_with_its_text_settings() {
+        let config = r#"{"text_config": {"eos_token_id": [248044]}, "vision_config": {}}"#;
+
+        assert_eq!(stop_tokens(config, None, Some(7)), Ok(vec![7, 248_044]));
+        // A null is as good as nothing.
+        let config = r#"{"eos_token_id": null, "text_config": null}"#;
+        assert_eq!(stop_tokens(config, None, Some(7)), Ok(vec![7]));
     }
 
     #[test]

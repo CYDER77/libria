@@ -300,3 +300,43 @@ Reading by blocks of 256 tokens costs no speed (170 tokens/s, against 141 at
 once). **A workaround**, to drop once candle does both; a test compares the
 two networks in F32, where candle's is right. Each family added will need the
 same check past 2,048 tokens.
+
+## One network of our own for every family (2026-12-25, task 4b.11)
+
+The section above kept candle's networks for the families to come, each to be
+checked past 2,048 tokens. Reading those of candle-transformers 0.11.1 first
+showed that most would fail the check:
+
+| Network | What is wrong for LibrIA |
+|---|---|
+| `qwen2` | a mask of another type on the second block; places in F16 (above) |
+| `phi3`, `gemma2`, `gemma3` | places in the type of the weights: F16 confuses neighbours past 2,048 |
+| `gemma3` | leaves out `rope_scaling` and `query_pre_attn_scalar`; its mask and its sliding cache disagree past the window |
+| `llama` | keeps one mask per length of block, never freed |
+| `mistral` | no output layer shared with the embeddings; its sliding mask forgets the earlier blocks |
+| `qwen3`, `qwen3_moe`, `smollm3` | nothing found |
+| `qwen3_5`, Ministral 3's places, Muse, Qwen4 | not there, nor on candle's main branch |
+
+These families differ from Llama by a few choices each. So **`libria-candle`
+now runs them all with one network of its own** (`decoder/`), built from a
+plan that says these choices, instead of a corrected copy per family. candle
+still gives the tensors, the layers, the CPU and GPU code and the sampler.
+
+What makes this safe to own is what it is checked against: transformers
+itself, not candle. For each family a tiny network is written from a formula,
+transformers 5.27.1 scores a text with it, and a test compares ours: read at
+once, in blocks, and in the type it loads in. 20 of the 21 architectures have
+their own (`qwen3_5_text` and its like share the plan of their neighbours).
+
+**The price**: a new family that is no variation of these needs code of ours,
+where llama.cpp gets it for free; and transformers' choices must be followed
+by hand. This replaces the workaround of the section above rather than adding
+to it: there is no longer a plan to go back to candle's networks.
+
+What was not verified: no real model of Gemma, Granite, OLMo, Mixtral, Muse
+Glimmer, nor of Qwen's experts has chatted yet. Their networks give
+transformers' scores, and their published files hold the weights asked for.
+
+**Left out: Qwen4** (`qwen4_moe`). Its network shares little with these (a
+table of word groups, several streams between layers, an indexed attention),
+and its smallest model takes 112 GB in F16. GGUF runs it.

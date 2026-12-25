@@ -76,7 +76,7 @@ mod tests {
     use libria_domain::Reply;
 
     use super::*;
-    use crate::reasoning::ReplyStart;
+    use crate::reasoning::{ReasoningFormat, ReplyStart};
 
     /// The end token of the fake model.
     const END: u32 = 1_000;
@@ -127,7 +127,7 @@ mod tests {
             budget_of(budget),
             &[END],
             &bytes,
-            ReasoningSplitter::new(ReplyStart::Answer),
+            ReasoningSplitter::new(ReasoningFormat::Tagged, ReplyStart::Answer),
             &mut |part, chunk| {
                 assert_eq!(part, ReplyPart::Answer);
                 chunks.push(chunk.to_owned());
@@ -232,7 +232,7 @@ mod tests {
             budget_of(10),
             &[END],
             &bytes,
-            ReasoningSplitter::new(ReplyStart::Answer),
+            ReasoningSplitter::new(ReasoningFormat::Tagged, ReplyStart::Answer),
             &mut |_, chunk| {
                 chunks.push(chunk.to_owned());
                 NextStep::GoOn
@@ -254,7 +254,7 @@ mod tests {
             budget_of(100),
             &[END],
             &bytes,
-            ReasoningSplitter::new(ReplyStart::Unknown),
+            ReasoningSplitter::new(ReasoningFormat::Tagged, ReplyStart::Unknown),
             &mut |part, chunk| {
                 reply.add(part, chunk);
                 // It cannot be ended here: the model goes on as it wants.
@@ -279,7 +279,7 @@ mod tests {
             budget_of(100),
             &[END],
             &bytes,
-            ReasoningSplitter::new(ReplyStart::Unknown),
+            ReasoningSplitter::new(ReasoningFormat::Tagged, ReplyStart::Unknown),
             &mut |part, chunk| {
                 reply.add(part, chunk);
                 NextStep::GoOn

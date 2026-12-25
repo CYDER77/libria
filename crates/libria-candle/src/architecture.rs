@@ -1,171 +1,157 @@
-use candle_core::{DType, Device, Tensor};
+use candle_core::DType;
 use candle_nn::VarBuilder;
-use candle_transformers::models::qwen2::Config as Qwen2Config;
 use libria_application::ports::InferenceError;
-use libria_domain::{AttentionShape, Reason};
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use libria_domain::Reason;
+use serde_json::Value;
 
+use crate::config::read_as;
+use crate::decoder::plan::Plan;
+use crate::decoder::{Decoder, OUTPUTS, network_prefix};
 use crate::errors::failure;
+use crate::families::{FAMILIES, Family};
 use crate::folder::CONFIG;
-use crate::memory::{Attention, count};
-use crate::qwen2::Qwen2;
+use crate::memory::Attention;
+use crate::network::Model;
 
 /// The `model_type` of every architecture this engine runs, as a model's
 /// `config.json` names it: what the catalogue shows a model with, to say
 /// whether this version of LibrIA can run it.
-pub const SUPPORTED_ARCHITECTURES: &[&str] = &[QWEN2];
+pub const SUPPORTED_ARCHITECTURES: &[&str] = &model_types(&FAMILIES);
 
 /// The class of network of each architecture this engine runs, as a model's
 /// `config.json` names it (`architectures`): the one that writes text. The
 /// others of the same architecture score a text, or turn it into numbers.
-pub(crate) const NETWORK_CLASSES: &[&str] = &["Qwen2ForCausalLM"];
+pub(crate) const NETWORK_CLASSES: &[&str] = &classes(&FAMILIES);
 
-/// The type the weights of every architecture are first converted to when
-/// they load (see [`Architecture::dtype`]).
+/// The type the weights of nearly every architecture are first converted to
+/// when they load (see [`Architecture::dtype`]).
 pub(crate) const LOADED_DTYPE: DType = DType::F16;
 
-/// How many tokens of a conversation a model reads at a time. The memory
-/// that takes grows with the size of the block times the length of the
-/// conversation. Measured in F16 with Qwen2.5-0.5B on 2,048 tokens: 175
-/// tokens a second by 512, 170 by 256, 148 by 128 and 141 all at once.
-pub(crate) const READ_BLOCK: usize = 256;
+const fn model_types<const N: usize>(families: &[Family; N]) -> [&'static str; N] {
+    let mut names = [""; N];
+    let mut place = 0;
+    while place < N {
+        names[place] = families[place].model_type;
+        place += 1;
+    }
+    names
+}
 
-/// Alibaba's Qwen2 and Qwen2.5 families.
-const QWEN2: &str = "qwen2";
+const fn classes<const N: usize>(families: &[Family; N]) -> [&'static str; N] {
+    let mut names = [""; N];
+    let mut place = 0;
+    while place < N {
+        names[place] = families[place].class;
+        place += 1;
+    }
+    names
+}
 
-/// The architectures this engine runs: a closed list, read from the
-/// `model_type` of the model's `config.json` and mapped to candle's own
-/// implementation of each (ADR 0001). Each comes with its settings, read
-/// from the same file.
+/// The architecture of a model: its family, one of a closed list read from
+/// the `model_type` of the model's `config.json` (ADR 0001), and the plan of
+/// its network, read from the same file.
 #[derive(Debug, Clone)]
-pub(crate) enum Architecture {
-    /// Alibaba's Qwen2 and Qwen2.5 families.
-    Qwen2(Qwen2Config),
+pub(crate) struct Architecture {
+    family: Family,
+    plan: Plan,
 }
 
 impl Architecture {
-    /// The architecture `config` (the text of `config.json`) describes.
-    /// Any other is refused with [`Reason::UnknownArchitecture`],
-    /// named as the file names it.
+    /// The architecture `config` (the text of `config.json`) describes. Of a
+    /// model that also reads images, that of the part that writes text.
+    ///
+    /// Any other is refused with [`Reason::UnknownArchitecture`], named as
+    /// the file names it, and so is a network of a family it runs that does
+    /// something else than write text, such as score it, by its class.
     pub(crate) fn from_config(config: &str) -> Result<Self, InferenceError> {
-        let ModelType { model_type } = parse(config)?;
+        let config: Value = serde_json::from_str(config)
+            .map_err(|error| failure(&format!("{CONFIG} cannot be read"), error))?;
+        let model_type: Option<String> = read_as(config["model_type"].clone())?;
         let model_type = model_type.ok_or_else(|| {
             InferenceError::EngineFailure(format!("{CONFIG} does not name its model_type"))
         })?;
-        match model_type.as_str() {
-            QWEN2 => Ok(Self::Qwen2(parse(config)?)),
-            _ => Err(Reason::UnknownArchitecture(model_type).into()),
+        let Some(family) = FAMILIES.iter().find(|one| one.model_type == model_type) else {
+            return Err(Reason::UnknownArchitecture(model_type).into());
+        };
+        // The same rule as the domain's `judge`, for a folder no catalogue
+        // told of.
+        if let Some(class) = config["architectures"][0].as_str()
+            && !NETWORK_CLASSES.contains(&class)
+        {
+            return Err(Reason::UnknownArchitecture(class.to_owned()).into());
         }
+        if let Some(method) = compression(&config) {
+            return Err(Reason::UnsupportedQuantization(method).into());
+        }
+        Ok(Self {
+            family: *family,
+            plan: (family.plan)(config.get("text_config").unwrap_or(&config))?,
+        })
     }
 
-    /// The type the weights are first converted to when they load. F16
-    /// halves the memory of F32; BF16, the type most weights are stored in,
-    /// runs five times slower on the CPU (ADR 0001). It suits a family, not
-    /// each of its models: the engine loads one whose numbers outgrow it
-    /// again in F32.
+    /// The type the weights are first converted to when they load. It suits
+    /// a family, not each of its models: the engine loads one whose numbers
+    /// outgrow it again in F32.
     pub(crate) fn dtype(&self) -> DType {
-        match self {
-            Self::Qwen2(_) => LOADED_DTYPE,
-        }
+        self.family.dtype
     }
 
     /// The longest conversation the model was trained to read, in tokens. For
     /// one trained to look only so far back, which this engine does not do,
     /// what it sees at once.
     pub(crate) fn trained_context(&self) -> usize {
-        match self {
-            Self::Qwen2(config) if config.use_sliding_window => {
-                config.max_position_embeddings.min(config.sliding_window)
-            }
-            Self::Qwen2(config) => config.max_position_embeddings,
-        }
+        self.plan.trained_context
     }
 
     /// The shape of the model's attention, which decides the memory a
     /// reply takes.
     pub(crate) fn attention(&self) -> Attention {
-        match self {
-            Self::Qwen2(config) => Attention {
-                heads: count(config.num_attention_heads),
-                kept: AttentionShape {
-                    layers: count(config.num_hidden_layers),
-                    kept_heads: count(config.num_key_value_heads),
-                    // Qwen2 splits the hidden size evenly between heads.
-                    head_size: count(
-                        config
-                            .hidden_size
-                            .checked_div(config.num_attention_heads)
-                            .unwrap_or(0),
-                    ),
-                },
-            },
+        self.plan.attention_memory()
+    }
+
+    /// Whether the network reads the weight called `name`, one of `names`,
+    /// those of the files: a model that also reads images has others, which
+    /// are left on the disk.
+    pub(crate) fn reads(names: &[String]) -> impl Fn(&str) -> bool {
+        let prefix = network_prefix(|name| names.iter().any(|one| one == name));
+        move |name| {
+            let of = |part: &str| {
+                name.strip_prefix(part)
+                    .is_some_and(|rest| rest.starts_with('.'))
+            };
+            of(prefix) || OUTPUTS.iter().any(|output| of(output))
         }
     }
 
     /// Builds the model from its `weights`, which candle converts to
-    /// [`Self::dtype`] as it reads them.
-    pub(crate) fn build(&self, weights: VarBuilder) -> candle_core::Result<Model> {
-        match self {
-            Self::Qwen2(config) => Ok(Model::Qwen2(Qwen2::new(config, weights)?)),
-        }
+    /// [`Self::dtype`] as it reads them, for a context window of `window`
+    /// tokens.
+    pub(crate) fn build(&self, weights: &VarBuilder, window: u32) -> candle_core::Result<Model> {
+        // A u32 always fits in a usize on the targets we build.
+        let window = usize::try_from(window).unwrap_or(usize::MAX);
+        Ok(Model::new(Decoder::new(&self.plan, weights, window)?))
     }
 }
 
-/// The part of `config.json` that names the architecture.
-#[derive(Deserialize)]
-struct ModelType {
-    #[serde(default)]
-    model_type: Option<String>,
-}
-
-/// Reads `config.json`, whose text is `config`, as a `T`.
-fn parse<T: DeserializeOwned>(config: &str) -> Result<T, InferenceError> {
-    serde_json::from_str(config)
-        .map_err(|error| failure(&format!("{CONFIG} cannot be read"), error))
-}
-
-/// A model in memory, ready to write.
-#[derive(Debug)]
-pub(crate) enum Model {
-    /// A model of the Qwen2 architecture.
-    Qwen2(Qwen2),
-}
-
-impl Model {
-    /// The model's score for each token of its vocabulary to come after
-    /// `input`, whose first token sits at `position`, after the tokens it
-    /// read before. It keeps what it read of `input` for the next call.
-    ///
-    /// A long `input` is read in blocks of [`READ_BLOCK`] tokens.
-    pub(crate) fn next_token_scores(
-        &mut self,
-        input: &[u32],
-        position: usize,
-        device: &Device,
-    ) -> candle_core::Result<Tensor> {
-        let mut scores = None;
-        let places = (position..).step_by(READ_BLOCK);
-        for (block, position) in input.chunks(READ_BLOCK).zip(places) {
-            let block = Tensor::new(block, device)?.unsqueeze(0)?;
-            scores = Some(match self {
-                Self::Qwen2(model) => model.next_token_scores(&block, position)?,
-            });
-        }
-        scores.ok_or_else(|| candle_core::Error::Msg("nothing to read".to_owned()))
-    }
-
-    /// Forgets the tokens read so far, which frees the memory it kept them
-    /// in (its key-value cache).
-    pub(crate) fn forget(&mut self) {
-        match self {
-            Self::Qwen2(model) => model.forget(),
-        }
-    }
+/// How the weights of the model `config` describes are compressed, or `None`
+/// for plain ones: the method it names, or failing that how many bits a
+/// weight takes, as the hub's adapter tells it before a download.
+fn compression(config: &Value) -> Option<String> {
+    let declared = [
+        &config["quantization_config"],
+        &config["text_config"]["quantization_config"],
+    ];
+    let method = |one: &&Value| one["quant_method"].as_str().map(str::to_owned);
+    let bits = |one: &&Value| one["bits"].as_u64().map(|bits| format!("{bits}-bit"));
+    let method = declared.iter().find_map(method);
+    method.or_else(|| declared.iter().find_map(bits))
 }
 
 #[cfg(test)]
 mod tests {
+    use libria_domain::AttentionShape;
+    use serde_json::json;
+
     use super::*;
 
     /// The `config.json` of a tiny Qwen2 model: 2 layers, 4 attention
@@ -194,7 +180,7 @@ mod tests {
     fn a_qwen2_model_is_run_in_f16_within_the_context_it_was_trained_on() {
         let architecture = Architecture::from_config(TINY_QWEN2).unwrap();
 
-        assert!(matches!(architecture, Architecture::Qwen2(_)));
+        assert_eq!(architecture.family.model_type, "qwen2");
         assert_eq!(architecture.dtype(), DType::F16);
         assert_eq!(architecture.trained_context(), 64);
     }
@@ -228,6 +214,8 @@ mod tests {
                     kept_heads: 2,
                     head_size: 4,
                 },
+                sliding: None,
+                table_numbers: 0,
             }
         );
     }
@@ -249,7 +237,6 @@ mod tests {
                 "{name}"
             );
         }
-        assert_eq!(SUPPORTED_ARCHITECTURES, ["qwen2"]);
     }
 
     #[test]
@@ -259,6 +246,38 @@ mod tests {
         assert_eq!(
             Architecture::from_config(config).unwrap_err(),
             Reason::UnknownArchitecture("mamba".to_owned()).into()
+        );
+    }
+
+    #[test]
+    fn a_network_that_does_not_write_text_is_refused_by_its_class() {
+        for class in ["Qwen2ForSequenceClassification", "DFlash2DraftModel"] {
+            let config = TINY_QWEN2.replace("Qwen2ForCausalLM", class);
+
+            assert_eq!(
+                Architecture::from_config(&config).unwrap_err(),
+                Reason::UnknownArchitecture(class.to_owned()).into()
+            );
+        }
+    }
+
+    #[test]
+    fn compressed_weights_are_refused_by_the_name_of_their_method() {
+        // Some would load, as plain numbers, and the model write nonsense.
+        let refused = |config: Value| Architecture::from_config(&config.to_string()).unwrap_err();
+        let mut config: Value = serde_json::from_str(TINY_QWEN2).unwrap();
+        config["quantization_config"] = json!({ "quant_method": "fp8" });
+        assert_eq!(
+            refused(config),
+            Reason::UnsupportedQuantization("fp8".to_owned()).into()
+        );
+
+        // Beside the settings of the part that writes text.
+        let text = json!({ "quantization_config": { "quant_method": "awq" } });
+        let config = json!({ "model_type": "mistral3", "text_config": text });
+        assert_eq!(
+            refused(config),
+            Reason::UnsupportedQuantization("awq".to_owned()).into()
         );
     }
 

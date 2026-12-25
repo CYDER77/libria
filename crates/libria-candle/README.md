@@ -30,17 +30,17 @@ first one missing (`InferenceError::Unusable`, for `Reason::MissingFiles`):
 
 Then:
 
-- **Architectures**: a closed list, read from `model_type`. Only `qwen2`
-  (Qwen2 and Qwen2.5) for now, with a network of our own (`qwen2.rs`): a
-  workaround, since candle's cannot read a conversation in several blocks in
-  F16 and mixes up the places of the tokens past 2,048
-  ([ADR 0001](../../docs/adr/0001-safetensors-engine.md)); any
-  other is refused for `Reason::UnknownArchitecture`, which
-  names it. Each new family comes with a real-model test.
+- **Architectures**: a closed list of 21 (`families.rs`), read from
+  `model_type`; any other is refused for `Reason::UnknownArchitecture`, which
+  names it, and so is a network of a family listed that does not write text
+  (`architectures`). Weights compressed by any method are refused for
+  `Reason::UnsupportedQuantization`. See [The families](#the-families).
 - **Chat template**: the model's own Jinja template, run with
   [minijinja](https://github.com/mitsuhiko/minijinja) set up as Hugging
   Face's transformers runs it (`trim_blocks`, `lstrip_blocks`, Python's
-  string and dict methods, `raise_exception`, `tojson`). A model without
+  string and dict methods, `raise_exception`, `tojson`, `strftime_now` with
+  the date of the `Clock` port, in Greenwich, and `{% generation %}`, which
+  writes nothing). A model without
   a template is refused for `NoChatTemplate`; one that does not
   compile, or fails on a one-message conversation, with
   `UnsupportedChatTemplate`, both when the model loads; the reason goes
@@ -54,7 +54,10 @@ Then:
   largest one once more as stored (it is read, then converted), and for each
   token of the window, its keys and values in every layer, the same shared
   out to every head of one layer, and its scores against the 256 tokens read
-  at once. Qwen2.5-0.5B: 1.16 GiB, and 29.5 KiB per token. Measured with a
+  at once. The layers that look only so far back, or keep a table of fixed
+  size (Qwen3.5), count for what they keep at most, whatever the window; the
+  weights of the part that reads images are neither loaded nor counted.
+  Qwen2.5-0.5B: 1.16 GiB, and 29.5 KiB per token. Measured with a
   conversation of some 4,000 tokens: 1.92 GiB at the peak, the mapped weights
   file (0.92 GiB) included. The weights files are mapped, not
   read into memory: the system may drop their pages, so they are not
@@ -80,7 +83,8 @@ Then:
 - **Damaged weights**: a weights file with a wrong header or cut short is
   refused for `Reason::DamagedFile`, with the library's words as details,
   which name the file and not its folder.
-- **Precision**: weights are converted to F16 as they load. BF16, their
+- **Precision**: weights are converted to F16 as they load (to F32 for Gemma
+  2 and 3, known to outgrow it). BF16, their
   usual type, runs about five times slower on the CPU (ADR 0001). But F16
   holds nothing above 65,504, and some models go beyond: with
   [DeepSeek-R1-Distill-Qwen-1.5B](https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B)
@@ -100,16 +104,20 @@ Then:
   | DeepSeek-R1-Distill-Qwen-1.5B | F32 | 2.5 s (F16, no answer) | 4.2 s | 8.5 GiB (4.5 in F16) |
 - **Reasoning**: told from the answer by the marks `<think>` and
   `</think>`, which are left out, even when they come in pieces or when the
-  template opens the first one itself, as DeepSeek-R1's does. A template
-  that reads `enable_thinking` lets the user turn it off. It cannot be
-  ended before the model ends it, and has no budget.
+  template opens the first one itself, as DeepSeek-R1's does; or by whom Muse
+  addresses each part of its reply to (` to=self<|message|>`,
+  ` to=user<|message|>`). A template that reads `enable_thinking` lets the
+  user turn it off, and the levels of `reasoning_effort` it tells apart are
+  found by trying them. It cannot be ended before the model ends it, and has
+  no budget.
 - **Going on with a reply** its length had cut: the prompt ends with what
   was written of it, in its answer or in its reasoning.
 - Streams the reply as valid UTF-8 text: a character split between two
   tokens is held back until complete, and each token is decoded after
   the ones before it, so that SentencePiece-style decoders keep the space
   before a word.
-- Stops on one of the model's end tokens (from `config.json`,
+- Stops on one of the model's end tokens (from `config.json`, its
+  `text_config` included,
   `generation_config.json` and the tokenizer's `eos_token`), at
   `max_tokens`, when the context window is full, or when the caller
   cancels, between two tokens. A conversation that does not fit in the
@@ -120,6 +128,44 @@ Each reply re-reads the whole conversation, 256 tokens at a time. Speed
 measured on 2,048 tokens of Qwen2.5-0.5B in F16: 175 tokens/s by blocks of
 512, 170 by 256, 148 by 128, and 141 all at once, whose memory grows with the
 square of the length (15 GiB for 16,384 tokens).
+
+### The families
+
+One network of our own (`src/decoder`) runs them all, from a plan that
+`families.rs` writes from `config.json`: where the norms stand, what the
+heads share, how far back each layer looks, how the places are stretched
+(`places.rs`: linear, Llama 3, YaRN, LongRoPE), dense layers or experts,
+attention or gated delta network. candle-transformers has one network per
+family, but most go wrong in long conversations
+([ADR 0001](../../docs/adr/0001-safetensors-engine.md)).
+
+| `model_type` | What sets it apart | Real model tried |
+|---|---|---|
+| `llama` | the one the others are described from | SmolLM2-135M-Instruct |
+| `qwen2` | biases | Qwen2.5-0.5B-Instruct |
+| `qwen3`, `qwen3_moe` | norms on the queries and keys; experts | Qwen3-0.6B |
+| `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe`, `qwen3_5_moe_text` | three layers out of four keep a table of fixed size | Qwen3.5-0.8B |
+| `mistral`, `ministral3`, `mistral3`, `mixtral` | a sliding window for the first ones; YaRN; experts | Ministral-3-3B-Instruct-2512 |
+| `phi3` | fused matrices, LongRoPE | Phi-4-mini-instruct |
+| `smollm3` | a layer out of four told no place | SmolLM3-3B |
+| `gemma2`, `gemma3`, `gemma3_text` | norms around each part, softcaps, sliding layers, F32 | none |
+| `granite` | multipliers | none |
+| `olmo2`, `olmo3` | norms after each part | none |
+| `muse_glimmer` | gated heads, norms without weights | none |
+
+Each family is compared with Hugging Face's transformers 5.27.1
+(`src/reference.rs`) on a tiny network: read at once, in blocks, in F32 and
+in the type it loads in, within 0.001 in F32. `src/testdata/reference/write.py`
+writes the networks' settings and transformers' scores; the weights follow
+from a formula on their names, so the files stay small. On 2026-12-25 the
+names and sizes of the weights each network asks for were also compared, by
+hand, with the headers of the uncompressed models of these families in the
+census, and of Muse Glimmer 30B, Mixtral 8x7B, Gemma 2 and 3, Granite 3.3 and
+Olmo 3: all are there, and none is left unread.
+
+To add a family: its tiny network in `write.py`, which makes the tests of
+`reference.rs` fail, a function in `families.rs`, and a real model in
+`tests/families.rs`.
 
 ### Quantization at load
 
@@ -194,10 +240,10 @@ build was compiled for the ADR, not run: there is no NVIDIA GPU here.
 
 `cargo test -p libria-candle` (or `just test`) needs no model:
 
-- unit tests of each part: the folder checks, `config.json`, the Qwen2
-  network (against candle's, by blocks against at once, far places in F16
-  against F32), the recommended sampling, the chat
-  template (Qwen2.5's own, copied into `src/testdata`, Apache-2.0), the
+- unit tests of each part: the folder checks, `config.json`, the network of
+  each family (against transformers', by blocks against at once), far places
+  in F16 against F32, the recommended sampling, the chat templates (those of
+  real models, copied into `src/testdata`, Apache-2.0 or MIT), the
   end tokens, the memory estimate,
   the UTF-8 stream, the generation loop with a fake model, the sampler,
   the error translation;
@@ -214,7 +260,33 @@ build was compiled for the ADR, not run: there is no NVIDIA GPU here.
 `tests/thinking_model.rs`, ignored, runs the rules of a model that thinks
 on the one `LIBRIA_TEST_SAFETENSORS_THINKING_MODEL` names (`just
 test-thinking`), such as DeepSeek-R1-Distill-Qwen-1.5B (3.6 GB, MIT
-licence): about a minute, and 11 GB of memory at the peak.
+licence): about a minute, and 11 GB of memory at the peak. Qwen3-0.6B and
+SmolLM3-3B pass too. Not Qwen3.5-0.8B: at the temperature of 0 these rules
+ask for, so small a model goes round in circles once a near tie falls the
+other way. Its scores are right: on the 278 tokens of a reply of
+transformers, read one at a time, the network gives the same in F32, to the
+third decimal; in F16 it is at most 0.07 away, with no drift, where
+transformers in BF16 is 0.47 away.
+
+`tests/families.rs`, ignored, chats with one small real model per family
+(`just test-families`): two questions that follow each other, and for the
+smallest a word to find 3,000 tokens back. `LIBRIA_TEST_SAFETENSORS_FAMILIES`
+names the folder that holds them, each in a folder named as its repository.
+All are open to all; 25 GB on disk, some three minutes, 8 GB of memory at a
+time:
+
+| Repository | Licence | Size |
+|---|---|---|
+| [HuggingFaceTB/SmolLM2-135M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct) | Apache-2.0 | 0.3 GB |
+| [Qwen/Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B) | Apache-2.0 | 1.5 GB |
+| [Qwen/Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B) | Apache-2.0 | 1.8 GB |
+| [HuggingFaceTB/SmolLM3-3B](https://huggingface.co/HuggingFaceTB/SmolLM3-3B) | Apache-2.0 | 6.2 GB |
+| [microsoft/Phi-4-mini-instruct](https://huggingface.co/microsoft/Phi-4-mini-instruct) | MIT | 7.7 GB |
+| [mistralai/Ministral-3-3B-Instruct-2512-BF16](https://huggingface.co/mistralai/Ministral-3-3B-Instruct-2512-BF16) | Apache-2.0 | 7.7 GB |
+
+Each needs its `*.json` files, its `*.safetensors` and its
+`chat_template.jinja` when it has one. `just test-families qwen3_5` runs those
+of one family.
 
 The other ignored tests need a small safetensors chat model; this one is
 suggested:

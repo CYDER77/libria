@@ -3,6 +3,7 @@ use libria_domain::{ChatTemplate, EngineAbilities, ModelFormat};
 
 use crate::architecture::{LOADED_DTYPE, NETWORK_CLASSES, SUPPORTED_ARCHITECTURES};
 use crate::chat_template::ChatTemplate as JinjaTemplate;
+use crate::families::FAMILIES;
 use crate::memory::count;
 
 /// What this crate's candle engine can run, for the application to judge
@@ -43,8 +44,17 @@ impl EngineDescription for CandleDescription {
             tensor_type_numbers: Vec::new(),
             // The engine reads plain floats only.
             quantization_methods: Vec::new(),
-            // The few models that need F32 are only known once loaded.
+            // A model of another family may need F32 too, which is only known
+            // once it is loaded.
             loaded_number_bytes: Some(count(LOADED_DTYPE.size_in_bytes())),
+            loaded_number_bytes_of: FAMILIES
+                .iter()
+                .filter(|family| family.dtype != LOADED_DTYPE)
+                .map(|family| {
+                    let bytes = count(family.dtype.size_in_bytes());
+                    (family.model_type.to_owned(), bytes)
+                })
+                .collect(),
         }
     }
 
@@ -167,11 +177,16 @@ mod tests {
     }
 
     #[test]
-    fn the_abilities_name_the_class_of_network_that_writes_text() {
-        // The one of the tiny model the engine's tests load.
+    fn the_abilities_name_the_class_of_network_that_writes_text_in_each_family() {
         let abilities = CandleDescription::new().abilities();
 
-        assert_eq!(abilities.network_classes, ["Qwen2ForCausalLM"]);
+        for class in ["Qwen2ForCausalLM", "Mistral3ForConditionalGeneration"] {
+            assert!(abilities.network_classes.iter().any(|name| name == class));
+        }
+        assert_eq!(
+            abilities.network_classes.len(),
+            abilities.chat_architectures.len()
+        );
     }
 
     #[test]
@@ -181,10 +196,20 @@ mod tests {
 
         assert_eq!(abilities.loaded_number_bytes, Some(2));
         assert_eq!(
-            abilities.loaded_weights_bytes(4_000, Some(1_000)),
+            abilities.loaded_weights_bytes(4_000, Some(1_000), Some("qwen2")),
             2_000,
             "a thousand F32 numbers"
         );
+    }
+
+    #[test]
+    fn the_numbers_of_gemma_take_four_bytes() {
+        let abilities = CandleDescription::new().abilities();
+        let loaded = |name| abilities.loaded_weights_bytes(2_000, Some(1_000), Some(name));
+
+        assert_eq!(loaded("gemma2"), 4_000);
+        assert_eq!(loaded("gemma3_text"), 4_000);
+        assert_eq!(loaded("mistral"), 2_000);
     }
 
     #[test]

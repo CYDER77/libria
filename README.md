@@ -5,7 +5,7 @@ running locally. You pick a model (a GGUF file or a safetensors folder),
 open one or more conversations, and everything runs on your machine.
 
 **Status:** version 0.4.0 finds and downloads chat models from Hugging
-Face, in GGUF or in safetensors (Qwen2 and Qwen2.5 so far), keeps a
+Face, in GGUF or in safetensors (the usual families), keeps a
 library of the models on your computer, and holds several conversations
 with one of them, kept on your disk and listed in a sidebar, in English
 or French (see the [changelog](CHANGELOG.md)). Read the [known
@@ -73,8 +73,8 @@ rm ~/.local/share/applications/libria.desktop \
 
 LibrIA needs a **chat** (instruct) model, either a **GGUF** file, run
 by llama.cpp, or a **safetensors** model, a folder in Hugging Face's
-layout, run by candle (Qwen2 and Qwen2.5 only so far). Base models,
-which have no chat template, are refused with a message saying so.
+layout, run by candle ([the usual families](#which-models-load)). Base
+models, which have no chat template, are refused with a message saying so.
 
 For a first try, this small model is enough on any machine:
 
@@ -114,6 +114,36 @@ safetensors model takes about two bytes of memory per weight and writes
 more slowly than a `Q4_K_M` GGUF file of the same model. **Use a GGUF
 version**, under the files of a safetensors model, leads to its most
 downloaded ones.
+
+### Which models load
+
+- **GGUF**: the 153 architectures of chat models the pinned llama.cpp knows,
+  the newest among them (Qwen4, Muse Glimmer, Gemma 4, gpt-oss…).
+- **Safetensors**, uncompressed, when they fit in memory at two bytes per
+  weight (four for Gemma):
+
+  | Family (`model_type`) | Such as | Tried here on |
+  |---|---|---|
+  | `qwen2` | Qwen2.5, DeepSeek-R1-Distill-Qwen | Qwen2.5-0.5B-Instruct |
+  | `qwen3`, `qwen3_moe` | Qwen3, Qwen3-Coder-30B-A3B, DeepSeek-R1-0528-Qwen3-8B | Qwen3-0.6B |
+  | `qwen3_5`, `qwen3_5_moe` | Qwen3.5, Qwen3.6, Qwen3.8, Ornith | Qwen3.5-0.8B |
+  | `llama` | Llama 3, SmolLM2, TinyLlama, Hermes 3, MiniCPM5 | SmolLM2-135M-Instruct |
+  | `mistral`, `ministral3`, `mistral3` | Mistral 7B, Nemo, Small 3, Ministral 3 | Ministral-3-3B-Instruct |
+  | `mixtral` | Mixtral 8x7B | — |
+  | `phi3` | Phi-3, Phi-3.5, Phi-4 | Phi-4-mini-instruct |
+  | `smollm3` | SmolLM3 | SmolLM3-3B |
+  | `gemma2`, `gemma3`, `gemma3_text` | Gemma 2, Gemma 3 | — |
+  | `granite` | Granite 3 | — |
+  | `olmo2`, `olmo3` | OLMo 2, Olmo 3 | — |
+  | `muse_glimmer` | Muse Glimmer | — |
+
+  The families without a model tried were compared with Hugging Face's
+  transformers on tiny networks, and with the names and sizes of the weights
+  of published models, but no real one has chatted yet: it was too large for
+  the machine LibrIA is developed on, or not open to all. Of a model that
+  also reads images, LibrIA runs the part that writes text. Not in this list:
+  Qwen4, Gemma 4, gpt-oss, Nemotron-H, DeepSeek-V3 in safetensors; take
+  their GGUF versions.
 
 A model you already have works too: **My models**, **Import a GGUF
 file…** (the first one, for a model split into several, the others
@@ -165,10 +195,8 @@ Version 0.4.0 is deliberately small. In particular:
   beside it in **My models**.
 - **Models with restricted access need a Hugging Face account.** Accept
   their terms on their page, then give LibrIA a token of your account in
-  **Settings**. The official repositories of Llama, and most of Gemma's, hold
-  safetensors models of architectures LibrIA cannot run yet (only Qwen2 and
-  Qwen2.5 in that format), token or not: look for a GGUF version, such as
-  `google/gemma-3-1b-it-qat-q4_0-gguf`.
+  **Settings**. The official repositories of Llama and most of Gemma's are
+  such ones.
 - **An unfinished download is kept for three days.** A download left
   paused (or failed) after a restart waits for you to resume it; once no
   byte was written to it for three days, LibrIA deletes what arrived and
@@ -182,9 +210,9 @@ Version 0.4.0 is deliberately small. In particular:
 - **A full conversation cannot go on.** A reply cut by its length says so
   and continues with a button, but one that fills the context window only
   offers a new conversation.
-- **Safetensors models: Qwen2 and Qwen2.5 only.** Discover greys the
-  models of other architectures, and they are refused when
-  they load. So are compressed ones (GPTQ, AWQ, bitsandbytes, FP8, MLX…),
+- **Safetensors models: the usual families only** ([the
+  list](#which-models-load)). Discover greys the models of other
+  architectures, and they are refused when they load. So are compressed ones (GPTQ, AWQ, bitsandbytes, FP8, MLX…),
   whose GGUF versions it then offers, those their publishers say to be made
   from the same model. Safetensors weights are not quantized: a 7-billion-weight
   model needs about 15 GB of memory, and LibrIA refuses to load a model
@@ -225,6 +253,10 @@ Version 0.4.0 is deliberately small. In particular:
   LibrIA converts weights to, which only shows once they are loaded: they are
   loaded again in 32 bits, or refused if the memory lacks. Discover announces
   the 16-bit size.
+- **Discover's safetensors search misses the models that also read images**
+  (Ministral 3, Gemma 3, Qwen3.5…), unless their publisher files them under
+  writing text: it asks the hub for those alone. Download such a model by
+  other means, then **Import a safetensors folder…**.
 - **Safetensors models run on the CPU only.** `libria-candle` can use a
   GPU (its `cuda` and `metal` features), but the desktop app does not
   enable them yet.
@@ -308,7 +340,7 @@ The code follows a hexagonal (ports and adapters) architecture:
   [README](crates/libria-llama-server/README.md).
 - `crates/libria-candle`: inference adapter that runs safetensors models
   (Hugging Face's folders) with candle, on the CPU or, with the `cuda` or
-  `metal` feature, on the GPU. Qwen2 and Qwen2.5 only so far. See its
+  `metal` feature, on the GPU: a closed list of families. See its
   [README](crates/libria-candle/README.md).
 - `crates/libria-store`: storage adapter that keeps conversations, the
   library of model files and the unfinished downloads in a SQLite file,
@@ -353,6 +385,8 @@ just fetch-engine # download and verify the pinned llama-server again
 just test-model   # tests with a real model, read from LIBRIA_TEST_MODEL
 just test-safetensors  # tests with a real safetensors model folder,
                        # read from LIBRIA_TEST_SAFETENSORS_MODEL
+just test-families     # tests with a small real model of each safetensors
+                       # family, in LIBRIA_TEST_SAFETENSORS_FAMILIES
 just test-thinking     # tests with real models that think, read from
                        # LIBRIA_TEST_THINKING_MODEL (GGUF) and
                        # LIBRIA_TEST_SAFETENSORS_THINKING_MODEL
